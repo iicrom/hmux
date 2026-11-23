@@ -1,0 +1,974 @@
+use agent_hub::config::{AgentDefinition, HubConfig};
+use agent_hub::manager::SessionManager;
+use agent_hub::protocol::WsEnvelope;
+use agent_hub::server::build_router;
+use futures::StreamExt;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio_tungstenite::connect_async;
+
+const MOCK_AGENT_PY: &str = r#"#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+log_dir = os.environ["MOCK_LOG_DIR"]
+agent_tag = os.environ["MOCK_AGENT_TAG"]
+pid_file = os.path.join(log_dir, f"{agent_tag}_{os.getpid()}.pid")
+with open(pid_file, "w") as f:
+    f.write(str(os.getpid()))
+
+write_lock = threading.Lock()
+cancelled_sessions = set()
+pending_permissions = {}
+mcp_servers_seen = []
+
+def send(obj):
+    line = json.dumps(obj)
+    with write_lock:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+
+def log_event(name, data):
+    path = os.path.join(log_dir, f"{agent_tag}_events.jsonl")
+    with open(path, "a") as f:
+        f.write(json.dumps({"event": name, "data": data, "env": {
+            "depth": os.environ.get("AGENT_HUB_DEPTH"),
+            "max_depth": os.environ.get("AGENT_HUB_MAX_DEPTH"),
+            "token": os.environ.get("AGENT_HUB_SESSION_TOKEN"),
+            "call_stack": os.environ.get("AGENT_HUB_CALL_STACK"),
+            "internal_url": os.environ.get("AGENT_HUB_INTERNAL_URL"),
+        }}) + "\n")
+
+def handle_prompt(req_id, params):
+    session_id = params["sessionId"]
+    prompt_blocks = params.get("prompt", [])
+    text = "".join(b.get("text", "") for b in prompt_blocks if b.get("type") == "text")
+    log_event("prompt", {"sessionId": session_id, "text": text})
+
+    sys.stderr.write(f"[{agent_tag}] stderr: received prompt\n")
+    sys.stderr.flush()
+
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": f"Thinking about: {text[:40]}"}
+            }
+        }
+    })
+
+    if "ASK_PERMISSION" in text:
+        perm_req_id = f"perm-{req_id}"
+        ev = threading.Event()
+        holder = {"result": None}
+        pending_permissions[perm_req_id] = (ev, holder)
+        send({
+            "jsonrpc": "2.0",
+            "id": perm_req_id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": session_id,
+                "toolCall": {
+                    "toolCallId": "tc-1",
+                    "title": "Write test file",
+                    "kind": "edit",
+                    "status": "pending"
+                },
+                "options": [
+                    {"optionId": "allow_1", "name": "Allow Once", "kind": "allow_once"},
+                    {"optionId": "reject_1", "name": "Reject", "kind": "reject_once"}
+                ]
+            }
+        })
+        ev.wait(timeout=15)
+        outcome = (holder["result"] or {}).get("outcome", {})
+        reply_text = f"permission_outcome={outcome.get('outcome')}:{outcome.get('optionId')}"
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": reply_text}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        return
+
+    if "SLOW_WAIT" in text:
+        for _ in range(200):
+            if session_id in cancelled_sessions:
+                cancelled_sessions.discard(session_id)
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+                return
+            time.sleep(0.05)
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        return
+
+    if "DELEGATE_MCP" in text:
+        assert len(mcp_servers_seen) == 1, f"Expected 1 MCP server, got {mcp_servers_seen}"
+        srv = mcp_servers_seen[0]
+        mcp_env = os.environ.copy()
+        for item in srv.get("env", []):
+            mcp_env[item["name"]] = item["value"]
+        proc = subprocess.Popen(
+            [srv["command"]] + srv.get("args", []),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=mcp_env,
+        )
+        def mcp_rpc(mid, method, mparams=None):
+            msg = {"jsonrpc": "2.0", "id": mid, "method": method}
+            if mparams is not None:
+                msg["params"] = mparams
+            proc.stdin.write(json.dumps(msg) + "\n")
+            proc.stdin.flush()
+            progress_events = []
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    raise RuntimeError("MCP relay closed stdout unexpectedly")
+                parsed = json.loads(line)
+                if parsed.get("method") == "notifications/progress":
+                    progress_events.append(parsed)
+                    continue
+                if parsed.get("id") == mid:
+                    return parsed, progress_events
+
+        mcp_rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "mock"}})
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        proc.stdin.flush()
+
+        tools_resp, _ = mcp_rpc(2, "tools/list", {})
+        agents_resp, _ = mcp_rpc(3, "tools/call", {"name": "list_agents", "arguments": {}})
+        delegate_resp, progress = mcp_rpc(4, "tools/call", {
+            "name": "delegate_task",
+            "arguments": {"agent_id": "codex", "prompt": "Inspect repo safely"},
+            "_meta": {"progressToken": "tok-1"}
+        })
+        proc.stdin.close()
+        proc.wait(timeout=5)
+
+        summary = {
+            "tools": [t["name"] for t in tools_resp["result"]["tools"]],
+            "list_agents": json.loads(agents_resp["result"]["content"][0]["text"]),
+            "delegate": json.loads(delegate_resp["result"]["content"][0]["text"]),
+            "progress_count": len(progress),
+        }
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": json.dumps(summary)}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        return
+
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"[{agent_tag}] echo: {text}"}
+            }
+        }
+    })
+    send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    # Response to our outgoing request (e.g. session/request_permission)
+    if "method" not in msg and "id" in msg:
+        rid = msg["id"]
+        if rid in pending_permissions:
+            ev, holder = pending_permissions.pop(rid)
+            holder["result"] = msg.get("result")
+            ev.set()
+        continue
+
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        log_event("initialize", params)
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {},
+                "agentInfo": {"name": agent_tag, "version": "0.1"}
+            }
+        })
+    elif method == "session/new":
+        mcp_servers_seen = params.get("mcpServers", [])
+        log_event("session/new", params)
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": f"sess-{agent_tag}-{os.getpid()}"}
+        })
+    elif method == "session/prompt":
+        t = threading.Thread(target=handle_prompt, args=(req_id, params), daemon=True)
+        t.start()
+    elif method == "session/cancel":
+        sid = params.get("sessionId")
+        if sid:
+            cancelled_sessions.add(sid)
+        log_event("session/cancel", params)
+"#;
+
+fn write_mock_agent_script(dir: &Path) -> PathBuf {
+    let script = dir.join("mock_agent.py");
+    std::fs::write(&script, MOCK_AGENT_PY).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+    }
+    script
+}
+
+fn read_recorded_events(log_dir: &Path, tag: &str) -> Vec<Value> {
+    let path = log_dir.join(format!("{tag}_events.jsonl"));
+    if !path.exists() {
+        return Vec::new();
+    }
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn read_recorded_pids(log_dir: &Path) -> Vec<i32> {
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir(log_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|s| s.to_str()) == Some("pid")
+            && let Ok(raw) = std::fs::read_to_string(&p)
+            && let Ok(pid) = raw.trim().parse::<i32>()
+        {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+fn is_pid_alive(pid: i32) -> bool {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, test_kill_process};
+        if let Some(p) = Pid::from_raw(pid) {
+            return test_kill_process(p).is_ok();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+async fn start_test_server(
+    agents: Vec<AgentDefinition>,
+) -> (
+    String,
+    Arc<SessionManager>,
+    tokio::task::JoinHandle<()>,
+) {
+    let cfg = HubConfig {
+        bind: "127.0.0.1:0".to_string(),
+        agents,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let manager = SessionManager::new(cfg, format!("{base_url}/internal/mcp"));
+    manager
+        .set_relay_executable(Some(PathBuf::from(env!("CARGO_BIN_EXE_agent-hub"))))
+        .await;
+    let app = build_router(manager.clone(), None);
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (base_url, manager, handle)
+}
+
+#[tokio::test]
+async fn phase2_and_3_acp_lifecycle_permissions_cancel_and_no_orphans() {
+    let temp = TempDir::new().unwrap();
+    let log_dir = temp.path().join("logs");
+    let project_dir = temp.path().join("ordinary_project");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let script = write_mock_agent_script(temp.path());
+
+    let mut env_a = HashMap::new();
+    env_a.insert("MOCK_LOG_DIR".to_string(), log_dir.display().to_string());
+    env_a.insert("MOCK_AGENT_TAG".to_string(), "agent_a".to_string());
+
+    let mut env_b = HashMap::new();
+    env_b.insert("MOCK_LOG_DIR".to_string(), log_dir.display().to_string());
+    env_b.insert("MOCK_AGENT_TAG".to_string(), "agent_b".to_string());
+
+    let agents = vec![
+        AgentDefinition {
+            id: "agent_a".to_string(),
+            name: "Agent A".to_string(),
+            description: "Mock A".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: env_a,
+        },
+        AgentDefinition {
+            id: "agent_b".to_string(),
+            name: "Agent B".to_string(),
+            description: "Mock B".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: env_b,
+        },
+        AgentDefinition {
+            id: "missing_bin".to_string(),
+            name: "Missing".to_string(),
+            description: "Missing".to_string(),
+            command: "/definitely/does/not/exist/hmux-missing-binary".to_string(),
+            args: vec![],
+            env: HashMap::new(),
+        },
+    ];
+
+    let (base_url, manager, server_handle) = start_test_server(agents).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Connect WebSocket
+    let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
+    let (mut ws, _) = connect_async(&ws_url).await.unwrap();
+
+    // Verify NotFound executable error message is clear
+    let missing_resp = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({ "agent_id": "missing_bin", "cwd": project_dir }))
+        .send()
+        .await
+        .unwrap();
+    assert!(!missing_resp.status().is_success());
+    let missing_body: Value = missing_resp.json().await.unwrap();
+    assert!(
+        missing_body["error"]
+            .as_str()
+            .unwrap()
+            .contains("not found"),
+        "Expected clear NotFound error, got {missing_body}"
+    );
+
+    // Create two concurrent sessions
+    let s1: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({ "agent_id": "agent_a", "cwd": project_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let s2: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({ "agent_id": "agent_b", "cwd": project_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let tab1 = s1["tab_id"].as_str().unwrap().to_string();
+    let tab2 = s2["tab_id"].as_str().unwrap().to_string();
+    assert!(!s1["collaboration_enabled"].as_bool().unwrap());
+
+    // Verify initialize had fs/terminal disabled and ordinary project received mcpServers: []
+    let evs_a = read_recorded_events(&log_dir, "agent_a");
+    let init_ev = evs_a.iter().find(|e| e["event"] == "initialize").unwrap();
+    let caps = &init_ev["data"]["clientCapabilities"];
+    assert_eq!(caps["terminal"], json!(false));
+    assert_eq!(caps["fs"]["readTextFile"], json!(false));
+    assert_eq!(caps["fs"]["writeTextFile"], json!(false));
+
+    let new_ev = evs_a.iter().find(|e| e["event"] == "session/new").unwrap();
+    assert_eq!(new_ev["data"]["mcpServers"], json!([]));
+
+    // Trigger permission flow on tab1 and slow wait + cancel on tab2 concurrently
+    let resp_p1 = client
+        .post(format!("{base_url}/api/sessions/{tab1}/prompt"))
+        .json(&json!({ "text": "ASK_PERMISSION please" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_p1.status(), reqwest::StatusCode::ACCEPTED);
+
+    let resp_p2 = client
+        .post(format!("{base_url}/api/sessions/{tab2}/prompt"))
+        .json(&json!({ "text": "SLOW_WAIT" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_p2.status(), reqwest::StatusCode::ACCEPTED);
+
+    // Wait for permission_requested event on WS for tab1
+    let mut perm_request_id = None;
+    let mut saw_stderr_tab1 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_millis(500), ws.next()).await
+            && let tokio_tungstenite::tungstenite::Message::Text(txt) = msg
+        {
+            let env: WsEnvelope = serde_json::from_str(&txt).unwrap();
+            if env.tab_id == tab1 && matches!(env.event_type, agent_hub::protocol::WsEventType::AgentStderr) {
+                saw_stderr_tab1 = true;
+            }
+            if env.tab_id == tab1
+                && matches!(env.event_type, agent_hub::protocol::WsEventType::PermissionRequested)
+            {
+                perm_request_id = env.payload["request_id"].as_str().map(str::to_string);
+                break;
+            }
+        }
+    }
+    let req_id = perm_request_id.expect("Did not receive permission_requested on WebSocket");
+    assert!(saw_stderr_tab1, "Expected agent_stderr event for tab1");
+
+    // Approve permission
+    let approve_resp = client
+        .post(format!("{base_url}/api/permissions/{req_id}"))
+        .json(&json!({ "outcome": "selected", "option_id": "allow_1" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(approve_resp.status().is_success());
+
+    // Cancel tab2 while it is in SLOW_WAIT
+    let cancel_resp = client
+        .post(format!("{base_url}/api/sessions/{tab2}/cancel"))
+        .send()
+        .await
+        .unwrap();
+    assert!(cancel_resp.status().is_success());
+
+    // Wait for tab1 and tab2 to reach Idle via WS
+    let mut tab1_idle = false;
+    let mut tab2_idle = false;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline2 && !(tab1_idle && tab2_idle) {
+        if let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_millis(500), ws.next()).await
+            && let tokio_tungstenite::tungstenite::Message::Text(txt) = msg
+            && let Ok(env) = serde_json::from_str::<WsEnvelope>(&txt)
+            && matches!(env.event_type, agent_hub::protocol::WsEventType::SessionStatus)
+            && env.payload["status"] == json!("idle")
+        {
+            if env.tab_id == tab1 {
+                tab1_idle = true;
+            } else if env.tab_id == tab2 {
+                tab2_idle = true;
+            }
+        }
+    }
+    assert!(tab1_idle, "tab1 did not return to idle after permission approval");
+    assert!(tab2_idle, "tab2 did not return to idle after cancel");
+
+    // Verify in-memory event history captured tab1's permission_outcome response
+    let events_tab1: Vec<WsEnvelope> = client
+        .get(format!("{base_url}/api/sessions/{tab1}/events"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let joined = serde_json::to_string(&events_tab1).unwrap();
+    assert!(joined.contains("permission_outcome=selected:allow_1"));
+
+    // Shutdown all and verify zero orphan subprocesses
+    let pids = read_recorded_pids(&log_dir);
+    assert_eq!(pids.len(), 2);
+    manager.shutdown_all().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for pid in pids {
+        assert!(!is_pid_alive(pid), "Orphan process {pid} still alive!");
+    }
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn phase4_collaboration_mcp_relay_and_anti_recursion() {
+    let temp = TempDir::new().unwrap();
+    let log_dir = temp.path().join("logs");
+    let project_dir = temp.path().join("collab_project");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir_all(project_dir.join(".agents")).unwrap();
+    std::fs::write(
+        project_dir.join(".agents/hub.json"),
+        r#"{
+            "collaboration": {
+                "enabled": true,
+                "allowedSubAgents": ["codex"],
+                "maxDepth": 99,
+                "maxFanOut": 1,
+                "subAgentMode": "read-only"
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let script = write_mock_agent_script(temp.path());
+
+    let mut env_claude = HashMap::new();
+    env_claude.insert("MOCK_LOG_DIR".to_string(), log_dir.display().to_string());
+    env_claude.insert("MOCK_AGENT_TAG".to_string(), "claude".to_string());
+
+    let mut env_codex = HashMap::new();
+    env_codex.insert("MOCK_LOG_DIR".to_string(), log_dir.display().to_string());
+    env_codex.insert("MOCK_AGENT_TAG".to_string(), "codex".to_string());
+
+    let mut env_gemini = HashMap::new();
+    env_gemini.insert("MOCK_LOG_DIR".to_string(), log_dir.display().to_string());
+    env_gemini.insert("MOCK_AGENT_TAG".to_string(), "gemini".to_string());
+
+    let agents = vec![
+        AgentDefinition {
+            id: "claude".to_string(),
+            name: "Claude Code".to_string(),
+            description: "Main".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: env_claude,
+        },
+        AgentDefinition {
+            id: "codex".to_string(),
+            name: "Codex CLI".to_string(),
+            description: "Reviewer".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: env_codex,
+        },
+        AgentDefinition {
+            id: "gemini".to_string(),
+            name: "Gemini CLI".to_string(),
+            description: "Analyzer".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: env_gemini,
+        },
+    ];
+
+    let (base_url, manager, server_handle) = start_test_server(agents).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Start root claude session
+    let root: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({ "agent_id": "claude", "cwd": project_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let root_tab_id = root["tab_id"].as_str().unwrap().to_string();
+    assert_eq!(root["collaboration_enabled"], json!(true));
+
+    // Trigger DELEGATE_MCP which runs real `agent-hub mcp-relay` over stdio
+    let prompt_resp = client
+        .post(format!("{base_url}/api/sessions/{root_tab_id}/prompt"))
+        .json(&json!({ "text": "DELEGATE_MCP" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prompt_resp.status(), reqwest::StatusCode::ACCEPTED);
+
+    // Wait for root session to become idle after delegation completes
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let sessions: Vec<Value> = client
+            .get(format!("{base_url}/api/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let root_snap = sessions.iter().find(|s| s["tab_id"] == root_tab_id).unwrap();
+        if root_snap["status"] == "idle" && !root_snap["child_tab_ids"].as_array().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Timed out waiting for delegation completion"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Inspect child session created by delegation
+    let sessions: Vec<Value> = client
+        .get(format!("{base_url}/api/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let child_snap = sessions
+        .iter()
+        .find(|s| s["parent_tab_id"] == root_tab_id)
+        .expect("Expected nested child session");
+    assert_eq!(child_snap["agent_id"], "codex");
+    assert_eq!(child_snap["depth"], 1);
+    assert_eq!(child_snap["sub_agent_mode"], "read-only");
+    assert_eq!(child_snap["call_stack"], json!(["claude", "codex"]));
+
+    // Verify child received mcpServers: [] and read-only prompt prefix
+    let codex_events = read_recorded_events(&log_dir, "codex");
+    let codex_new = codex_events.iter().find(|e| e["event"] == "session/new").unwrap();
+    assert_eq!(codex_new["data"]["mcpServers"], json!([]));
+    assert_eq!(codex_new["env"]["depth"], "1");
+    assert_eq!(codex_new["env"]["max_depth"], "1");
+    let codex_prompt = codex_events.iter().find(|e| e["event"] == "prompt").unwrap();
+    assert!(
+        codex_prompt["data"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[Read-Only Sub-Agent Mode]")
+    );
+
+    // Verify root events contain delegation summary & progress heartbeats
+    let claude_events = read_recorded_events(&log_dir, "claude");
+    let claude_new = claude_events.iter().find(|e| e["event"] == "session/new").unwrap();
+    assert_eq!(claude_new["data"]["mcpServers"].as_array().unwrap().len(), 1);
+    let root_token = claude_new["env"]["token"].as_str().unwrap().to_string();
+    let child_token = codex_new["env"]["token"].as_str().unwrap().to_string();
+
+    let root_ws_events: Vec<WsEnvelope> = client
+        .get(format!("{base_url}/api/sessions/{root_tab_id}/events"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_joined = serde_json::to_string(&root_ws_events).unwrap();
+    assert!(ws_joined.contains("list_agents"));
+    assert!(ws_joined.contains("delegate_task"));
+    assert!(ws_joined.contains("[codex] echo:"));
+
+    // Layer-1 Anti-Recursion: run real `agent-hub mcp-relay` with depth=1, max_depth=1
+    let mut relay_child = Command::new(env!("CARGO_BIN_EXE_agent-hub"))
+        .arg("mcp-relay")
+        .env("AGENT_HUB_INTERNAL_URL", format!("{base_url}/internal/mcp"))
+        .env("AGENT_HUB_SESSION_TOKEN", &child_token)
+        .env("AGENT_HUB_DEPTH", "1")
+        .env("AGENT_HUB_MAX_DEPTH", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut relay_in = relay_child.stdin.take().unwrap();
+    let mut relay_out = BufReader::new(relay_child.stdout.take().unwrap()).lines();
+    relay_in
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n")
+        .await
+        .unwrap();
+    relay_in
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    relay_in.flush().await.unwrap();
+    drop(relay_in);
+    let _init_line = relay_out.next_line().await.unwrap().unwrap();
+    let tools_line = relay_out.next_line().await.unwrap().unwrap();
+    let tools_val: Value = serde_json::from_str(&tools_line).unwrap();
+    assert_eq!(tools_val["result"]["tools"], json!([]));
+    let _ = relay_child.wait().await;
+
+    // Layer-2 Anti-Recursion: using child_token directly against Bridge MUST return 403
+    let child_delegate_attempt = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &child_token)
+        .json(&json!({ "agent_id": "gemini", "prompt": "try escalate" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(child_delegate_attempt.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Allowlist check: root delegating to non-whitelisted "gemini" MUST return 403
+    let disallowed_attempt = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({ "agent_id": "gemini", "prompt": "not allowed" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disallowed_attempt.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Cycle check: root delegating to self "claude" MUST return 403
+    let self_attempt = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({ "agent_id": "claude", "prompt": "self loop" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(self_attempt.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // maxFanOut check: maxFanOut=1 and 1 child already active -> creating a 2nd child MUST return 429
+    let fanout_attempt = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({ "agent_id": "codex", "prompt": "second child" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fanout_attempt.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+    // Shutdown all and ensure zero orphan processes
+    let pids = read_recorded_pids(&log_dir);
+    assert_eq!(pids.len(), 2);
+    manager.shutdown_all().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for pid in pids {
+        assert!(!is_pid_alive(pid), "Orphan process {pid} still alive!");
+    }
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn phase3_and_4_cascade_cancel_close_and_project_check() {
+    let temp = TempDir::new().unwrap();
+    let log_dir = temp.path().join("logs");
+    let project_dir = temp.path().join("collab_project");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir_all(project_dir.join(".agents")).unwrap();
+    std::fs::write(
+        project_dir.join(".agents/hub.json"),
+        r#"{
+            "collaboration": {
+                "enabled": true,
+                "allowedSubAgents": ["codex"],
+                "maxDepth": 3,
+                "maxFanOut": 3,
+                "subAgentMode": "read-only"
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let script = write_mock_agent_script(temp.path());
+
+    let mut env_claude = HashMap::new();
+    env_claude.insert("MOCK_LOG_DIR".to_string(), log_dir.display().to_string());
+    env_claude.insert("MOCK_AGENT_TAG".to_string(), "claude".to_string());
+
+    let mut env_codex = HashMap::new();
+    env_codex.insert("MOCK_LOG_DIR".to_string(), log_dir.display().to_string());
+    env_codex.insert("MOCK_AGENT_TAG".to_string(), "codex".to_string());
+
+    let agents = vec![
+        AgentDefinition {
+            id: "claude".to_string(),
+            name: "Claude Code".to_string(),
+            description: "Main".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: env_claude,
+        },
+        AgentDefinition {
+            id: "codex".to_string(),
+            name: "Codex CLI".to_string(),
+            description: "Reviewer".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: env_codex,
+        },
+    ];
+
+    let (base_url, manager, server_handle) = start_test_server(agents).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Test GET /api/projects/check
+    let check: Value = client
+        .get(format!("{base_url}/api/projects/check"))
+        .query(&[("cwd", project_dir.to_str().unwrap())])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(check["collaboration_enabled"], true);
+    assert_eq!(check["max_depth"], 1);
+    assert_eq!(check["sub_agent_mode"], "read-only");
+
+    // Start root session
+    let root: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({ "agent_id": "claude", "cwd": project_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let root_tab_id = root["tab_id"].as_str().unwrap().to_string();
+
+    let claude_events = read_recorded_events(&log_dir, "claude");
+    let claude_new = claude_events.iter().find(|e| e["event"] == "session/new").unwrap();
+    let root_token = claude_new["env"]["token"].as_str().unwrap().to_string();
+
+    // Start a long-running child delegation via /internal/mcp/delegate (SLOW_WAIT)
+    let delegate_client = client.clone();
+    let delegate_url = format!("{base_url}/internal/mcp/delegate");
+    let delegate_task = tokio::spawn(async move {
+        let resp = delegate_client
+            .post(&delegate_url)
+            .header("X-Hub-Token", &root_token)
+            .json(&json!({ "agent_id": "codex", "prompt": "SLOW_WAIT" }))
+            .send()
+            .await
+            .unwrap();
+        resp.text().await.unwrap()
+    });
+
+    // Wait for child session to be created and running
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let child_tab_id = loop {
+        let sessions: Vec<Value> = client
+            .get(format!("{base_url}/api/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(child) = sessions.iter().find(|s| s["parent_tab_id"] == root_tab_id)
+            && child["status"] == "running"
+        {
+            break child["tab_id"].as_str().unwrap().to_string();
+        }
+        assert!(tokio::time::Instant::now() < deadline, "Child never started running");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // Cascade Cancel on root -> child should receive session/cancel and finish with status=cancelled
+    let cancel_res = client
+        .post(format!("{base_url}/api/sessions/{root_tab_id}/cancel"))
+        .send()
+        .await
+        .unwrap();
+    assert!(cancel_res.status().is_success());
+
+    let stream_text = tokio::time::timeout(Duration::from_secs(10), delegate_task)
+        .await
+        .expect("Delegation did not finish after cascade cancel")
+        .unwrap();
+    assert!(
+        stream_text.contains(r#""status":"cancelled""#),
+        "Expected cancelled result in stream: {stream_text}"
+    );
+
+    // Cascade Close on root -> both root and child removed and processes killed
+    let del_res = client
+        .delete(format!("{base_url}/api/sessions/{root_tab_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert!(del_res.status().is_success());
+
+    let remaining: Vec<Value> = client
+        .get(format!("{base_url}/api/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(remaining.is_empty(), "Expected 0 sessions after cascade close, got {remaining:?}");
+    let _ = child_tab_id;
+
+    let pids = read_recorded_pids(&log_dir);
+    assert_eq!(pids.len(), 2);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for pid in pids {
+        assert!(!is_pid_alive(pid), "Orphan process {pid} still alive after cascade close!");
+    }
+
+    let _ = manager;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn phase5_static_web_dir_serving() {
+    let temp = TempDir::new().unwrap();
+    std::fs::write(
+        temp.path().join("index.html"),
+        "<!doctype html><html><body>Hmux Test UI</body></html>",
+    )
+    .unwrap();
+
+    let cfg = HubConfig::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let manager = SessionManager::new(cfg, format!("{base_url}/internal/mcp"));
+    let app = build_router(manager, Some(temp.path().to_path_buf()));
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let body = client
+        .get(format!("{base_url}/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("Hmux Test UI"));
+
+    handle.abort();
+}

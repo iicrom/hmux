@@ -1,0 +1,345 @@
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+/// V0.1 hard ceiling on sub-agent recursion depth.
+pub const V0_1_MAX_DEPTH_CEILING: u8 = 1;
+pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:4321";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentDefinition {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HubConfig {
+    #[serde(default = "default_bind")]
+    pub bind: String,
+    #[serde(default)]
+    pub agents: Vec<AgentDefinition>,
+}
+
+fn default_bind() -> String {
+    DEFAULT_BIND_ADDR.to_string()
+}
+
+impl Default for HubConfig {
+    fn default() -> Self {
+        Self {
+            bind: default_bind(),
+            agents: vec![
+                AgentDefinition {
+                    id: "claude".to_string(),
+                    name: "Claude Code".to_string(),
+                    description: "擅长复杂代码重构、多文件修改与架构实现".to_string(),
+                    command: "/usr/local/bin/claude-agent-acp".to_string(),
+                    args: vec![],
+                    env: HashMap::new(),
+                },
+                AgentDefinition {
+                    id: "gemini".to_string(),
+                    name: "Gemini CLI".to_string(),
+                    description: "擅长超大上下文代码库分析、文档阅读与方案评审".to_string(),
+                    command: "/usr/local/bin/gemini".to_string(),
+                    args: vec!["--acp".to_string()],
+                    env: HashMap::new(),
+                },
+                AgentDefinition {
+                    id: "codex".to_string(),
+                    name: "Codex CLI".to_string(),
+                    description: "擅长精准代码补丁、单测编写与安全审查".to_string(),
+                    command: "/usr/local/bin/codex-acp".to_string(),
+                    args: vec![],
+                    env: HashMap::new(),
+                },
+            ],
+        }
+    }
+}
+
+impl HubConfig {
+    /// Validate and parse the bind address, enforcing loopback-only binding (`127.0.0.1` / `::1`).
+    pub fn validated_bind_addr(&self, override_bind: Option<&str>) -> Result<SocketAddr> {
+        let raw = override_bind.unwrap_or(&self.bind);
+        let addr: SocketAddr = raw
+            .parse()
+            .with_context(|| format!("Invalid bind address '{raw}' (expected host:port, e.g. 127.0.0.1:4321)"))?;
+        if !addr.ip().is_loopback() {
+            bail!(
+                "Refusing to bind non-loopback address '{addr}'. V0.1 strictly requires loopback binding (e.g. 127.0.0.1:4321)."
+            );
+        }
+        Ok(addr)
+    }
+
+    pub fn find_agent(&self, agent_id: &str) -> Option<&AgentDefinition> {
+        self.agents.iter().find(|a| a.id == agent_id)
+    }
+}
+
+pub fn default_global_config_path() -> Result<PathBuf> {
+    let home = dirs::home_dir().context("Could not determine home directory")?;
+    Ok(home.join(".agent-hub").join("agents.json"))
+}
+
+pub fn load_or_create_global_config(path: &Path) -> Result<HubConfig> {
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create config directory {}", parent.display())
+            })?;
+        }
+        let default_cfg = HubConfig::default();
+        let json = serde_json::to_string_pretty(&default_cfg)?;
+        std::fs::write(path, json)
+            .with_context(|| format!("Failed to write default config {}", path.display()))?;
+        return Ok(default_cfg);
+    }
+
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("Failed to read config {}", path.display()))?;
+    let cfg: HubConfig = serde_json::from_str(&raw)
+        .with_context(|| format!("Failed to parse config {}", path.display()))?;
+    Ok(cfg)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CollaborationConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub allowed_sub_agents: Option<Vec<String>>,
+    #[serde(default = "default_max_depth")]
+    pub max_depth: u8,
+    #[serde(default = "default_max_fan_out")]
+    pub max_fan_out: usize,
+    #[serde(default = "default_sub_agent_mode")]
+    pub sub_agent_mode: String,
+}
+
+fn default_max_depth() -> u8 {
+    V0_1_MAX_DEPTH_CEILING
+}
+
+fn default_max_fan_out() -> usize {
+    3
+}
+
+fn default_sub_agent_mode() -> String {
+    "read-only".to_string()
+}
+
+impl Default for CollaborationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowed_sub_agents: None,
+            max_depth: default_max_depth(),
+            max_fan_out: default_max_fan_out(),
+            sub_agent_mode: default_sub_agent_mode(),
+        }
+    }
+}
+
+impl CollaborationConfig {
+    pub fn disabled() -> Self {
+        Self::default()
+    }
+
+    /// Enforce V0.1 depth ceiling: `min(val, 1)`.
+    pub fn clamp_v0_1(&mut self) {
+        self.max_depth = self.max_depth.min(V0_1_MAX_DEPTH_CEILING);
+    }
+
+    /// Resolve the list of sub-agents allowed to be delegated from `self_agent_id`,
+    /// excluding any agent already present in `call_stack` (preventing cycles and self-calls).
+    pub fn allowed_agents_for<'a>(
+        &self,
+        self_agent_id: &str,
+        registered: &'a [AgentDefinition],
+        call_stack: &[String],
+    ) -> Vec<&'a AgentDefinition> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        registered
+            .iter()
+            .filter(|agent| {
+                if agent.id == self_agent_id || call_stack.iter().any(|c| c == &agent.id) {
+                    return false;
+                }
+                match &self.allowed_sub_agents {
+                    Some(whitelist) => whitelist.iter().any(|id| id == &agent.id),
+                    None => true,
+                }
+            })
+            .collect()
+    }
+
+    pub fn is_sub_agent_allowed(
+        &self,
+        self_agent_id: &str,
+        target_agent_id: &str,
+        registered: &[AgentDefinition],
+        call_stack: &[String],
+    ) -> bool {
+        self.allowed_agents_for(self_agent_id, registered, call_stack)
+            .into_iter()
+            .any(|a| a.id == target_agent_id)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ProjectHubFile {
+    #[serde(default)]
+    pub collaboration: CollaborationConfig,
+}
+
+/// Load `{cwd}/.agents/hub.json` if present. Missing file returns disabled collaboration.
+pub fn load_project_collaboration(cwd: &Path) -> Result<CollaborationConfig> {
+    let hub_path = cwd.join(".agents").join("hub.json");
+    if !hub_path.exists() {
+        return Ok(CollaborationConfig::disabled());
+    }
+    let raw = std::fs::read_to_string(&hub_path)
+        .with_context(|| format!("Failed to read {}", hub_path.display()))?;
+    let mut parsed: ProjectHubFile = serde_json::from_str(&raw)
+        .with_context(|| format!("Failed to parse {}", hub_path.display()))?;
+    parsed.collaboration.clamp_v0_1();
+    Ok(parsed.collaboration)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn missing_project_hub_json_returns_disabled() {
+        let dir = TempDir::new().unwrap();
+        let cfg = load_project_collaboration(dir.path()).unwrap();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.max_depth, 1);
+        assert_eq!(cfg.max_fan_out, 3);
+        assert_eq!(cfg.sub_agent_mode, "read-only");
+    }
+
+    #[test]
+    fn max_depth_above_one_is_clamped_to_one() {
+        let dir = TempDir::new().unwrap();
+        let agents_dir = dir.path().join(".agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            agents_dir.join("hub.json"),
+            r#"{
+                "collaboration": {
+                    "enabled": true,
+                    "allowedSubAgents": ["gemini", "codex"],
+                    "maxDepth": 5,
+                    "maxFanOut": 4,
+                    "subAgentMode": "read-only"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = load_project_collaboration(dir.path()).unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.max_depth, 1);
+        assert_eq!(cfg.max_fan_out, 4);
+        assert_eq!(
+            cfg.allowed_sub_agents,
+            Some(vec!["gemini".to_string(), "codex".to_string()])
+        );
+    }
+
+    #[test]
+    fn max_depth_zero_stays_zero() {
+        let dir = TempDir::new().unwrap();
+        let agents_dir = dir.path().join(".agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            agents_dir.join("hub.json"),
+            r#"{"collaboration": {"enabled": true, "maxDepth": 0}}"#,
+        )
+        .unwrap();
+
+        let cfg = load_project_collaboration(dir.path()).unwrap();
+        assert_eq!(cfg.max_depth, 0);
+    }
+
+    #[test]
+    fn allowed_sub_agents_whitelist_empty_and_omitted_rules() {
+        let registered = HubConfig::default().agents;
+
+        // Empty array => allows nobody
+        let empty_cfg = CollaborationConfig {
+            enabled: true,
+            allowed_sub_agents: Some(vec![]),
+            ..Default::default()
+        };
+        assert!(
+            empty_cfg
+                .allowed_agents_for("claude", &registered, &["claude".to_string()])
+                .is_empty()
+        );
+
+        // Omitted => allows all except self & call_stack
+        let omitted_cfg = CollaborationConfig {
+            enabled: true,
+            allowed_sub_agents: None,
+            ..Default::default()
+        };
+        let allowed_ids: Vec<&str> = omitted_cfg
+            .allowed_agents_for("claude", &registered, &["claude".to_string()])
+            .into_iter()
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(allowed_ids, vec!["gemini", "codex"]);
+
+        // Explicit list => filters and still prevents cycles
+        let explicit_cfg = CollaborationConfig {
+            enabled: true,
+            allowed_sub_agents: Some(vec!["claude".to_string(), "gemini".to_string()]),
+            ..Default::default()
+        };
+        let allowed_ids: Vec<&str> = explicit_cfg
+            .allowed_agents_for("claude", &registered, &["claude".to_string()])
+            .into_iter()
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(allowed_ids, vec!["gemini"]);
+    }
+
+    #[test]
+    fn global_config_is_created_when_missing_and_reloaded() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("nested").join("agents.json");
+        let created = load_or_create_global_config(&path).unwrap();
+        assert!(path.exists());
+        assert_eq!(created.bind, "127.0.0.1:4321");
+        assert_eq!(created.agents.len(), 3);
+
+        let reloaded = load_or_create_global_config(&path).unwrap();
+        assert_eq!(created, reloaded);
+    }
+
+    #[test]
+    fn bind_address_rejects_non_loopback() {
+        let mut cfg = HubConfig::default();
+        assert!(cfg.validated_bind_addr(None).is_ok());
+        cfg.bind = "0.0.0.0:4321".to_string();
+        assert!(cfg.validated_bind_addr(None).is_err());
+    }
+}

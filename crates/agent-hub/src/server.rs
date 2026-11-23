@@ -1,0 +1,366 @@
+use crate::config::load_project_collaboration;
+use crate::manager::SessionManager;
+use crate::protocol::{
+    CreateSessionRequest, InternalDelegateRequest, InternalDelegateStreamItem,
+    PermissionDecisionRequest, ProjectCheckResponse, SendPromptRequest,
+};
+use axum::body::Body;
+use axum::extract::ws::{Message, WebSocket};
+use axum::extract::{Path, Query, State, WebSocketUpgrade};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Json, Response};
+use axum::routing::{delete, get, post};
+use axum::Router;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio_stream::StreamExt;
+use tokio_stream::wrappers::{BroadcastStream, UnboundedReceiverStream};
+use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub manager: Arc<SessionManager>,
+}
+
+pub fn build_router(manager: Arc<SessionManager>, web_dir: Option<PathBuf>) -> Router {
+    let state = AppState { manager };
+
+    let api = Router::new()
+        .route("/api/agents", get(list_agents))
+        .route("/api/projects/check", get(check_project))
+        .route("/api/sessions", get(list_sessions).post(create_session))
+        .route("/api/sessions/{tab_id}", delete(close_session))
+        .route("/api/sessions/{tab_id}/events", get(get_session_events))
+        .route("/api/sessions/{tab_id}/prompt", post(send_prompt))
+        .route("/api/sessions/{tab_id}/cancel", post(cancel_session))
+        .route("/api/permissions/{request_id}", post(resolve_permission))
+        .route("/ws", get(ws_handler))
+        .route("/internal/mcp/agents", get(internal_mcp_agents))
+        .route("/internal/mcp/delegate", post(internal_mcp_delegate))
+        .layer(CorsLayer::permissive())
+        .with_state(state);
+
+    if let Some(dir) = resolve_web_dir(web_dir) {
+        let index = dir.join("index.html");
+        let service = ServeDir::new(dir).fallback(ServeFile::new(index));
+        api.fallback_service(service)
+    } else {
+        api.fallback(get(missing_web_ui))
+    }
+}
+
+pub fn resolve_web_dir(explicit: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(dir) = explicit
+        && dir.join("index.html").exists()
+    {
+        return Some(dir);
+    }
+    if let Ok(env_dir) = std::env::var("HMUX_WEB_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.join("index.html").exists() {
+            return Some(p);
+        }
+    }
+    let mut candidates = vec![PathBuf::from("web/dist")];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        candidates.push(exe_dir.join("web/dist"));
+        candidates.push(exe_dir.join("../web/dist"));
+        candidates.push(exe_dir.join("../../web/dist"));
+        candidates.push(exe_dir.join("../../../web/dist"));
+    }
+    let manifest_web = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/dist");
+    candidates.push(manifest_web);
+
+    candidates.into_iter().find(|p| p.join("index.html").exists())
+}
+
+async fn missing_web_ui() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html><html><body style="font-family:sans-serif;padding:2rem;background:#0f172a;color:#e2e8f0">
+        <h2>Hmux Agent Hub</h2>
+        <p>Static web UI bundle (<code>web/dist</code>) was not found. Run <code>npm run build</code> in <code>web/</code> or pass <code>--web-dir</code>.</p>
+        </body></html>"#,
+    )
+}
+
+fn json_error(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
+    (status, Json(json!({ "error": msg.into() })))
+}
+
+async fn list_agents(State(state): State<AppState>) -> Json<Value> {
+    let agents: Vec<Value> = state
+        .manager
+        .list_agents()
+        .await
+        .into_iter()
+        .map(|a| {
+            json!({
+                "id": a.id,
+                "name": a.name,
+                "description": a.description,
+                "command": a.command,
+            })
+        })
+        .collect();
+    Json(Value::Array(agents))
+}
+
+#[derive(Deserialize)]
+struct CheckProjectQuery {
+    cwd: PathBuf,
+}
+
+async fn check_project(Query(q): Query<CheckProjectQuery>) -> Json<ProjectCheckResponse> {
+    let exists = q.cwd.exists();
+    let is_dir = q.cwd.is_dir();
+
+    if !q.cwd.is_absolute() {
+        return Json(ProjectCheckResponse {
+            cwd: q.cwd,
+            exists,
+            is_dir,
+            collaboration_enabled: false,
+            allowed_sub_agents: None,
+            max_depth: 1,
+            max_fan_out: 3,
+            sub_agent_mode: "read-only".to_string(),
+            error: Some("Path must be absolute".to_string()),
+        });
+    }
+
+    if !exists || !is_dir {
+        return Json(ProjectCheckResponse {
+            cwd: q.cwd,
+            exists,
+            is_dir,
+            collaboration_enabled: false,
+            allowed_sub_agents: None,
+            max_depth: 1,
+            max_fan_out: 3,
+            sub_agent_mode: "read-only".to_string(),
+            error: Some("Directory does not exist".to_string()),
+        });
+    }
+
+    match load_project_collaboration(&q.cwd) {
+        Ok(cfg) => Json(ProjectCheckResponse {
+            cwd: q.cwd,
+            exists,
+            is_dir,
+            collaboration_enabled: cfg.enabled,
+            allowed_sub_agents: cfg.allowed_sub_agents,
+            max_depth: cfg.max_depth,
+            max_fan_out: cfg.max_fan_out,
+            sub_agent_mode: cfg.sub_agent_mode,
+            error: None,
+        }),
+        Err(err) => Json(ProjectCheckResponse {
+            cwd: q.cwd,
+            exists,
+            is_dir,
+            collaboration_enabled: false,
+            allowed_sub_agents: None,
+            max_depth: 1,
+            max_fan_out: 3,
+            sub_agent_mode: "read-only".to_string(),
+            error: Some(err.to_string()),
+        }),
+    }
+}
+
+async fn list_sessions(State(state): State<AppState>) -> Json<Value> {
+    let sessions = state.manager.list_sessions().await;
+    Json(serde_json::to_value(sessions).unwrap_or_else(|_| json!([])))
+}
+
+async fn get_session_events(
+    State(state): State<AppState>,
+    Path(tab_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state.manager.get_session_events(&tab_id).await {
+        Ok(events) => Ok(Json(serde_json::to_value(events).unwrap_or_else(|_| json!([])))),
+        Err(err) => Err(json_error(StatusCode::NOT_FOUND, err.to_string())),
+    }
+}
+
+async fn create_session(
+    State(state): State<AppState>,
+    Json(req): Json<CreateSessionRequest>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    match state
+        .manager
+        .create_root_session(&req.agent_id, req.cwd)
+        .await
+    {
+        Ok(snapshot) => Ok((
+            StatusCode::CREATED,
+            Json(serde_json::to_value(snapshot).unwrap_or(Value::Null)),
+        )),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("Unknown agent") || msg.contains("must be an absolute path") || msg.contains("does not exist") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            Err(json_error(status, msg))
+        }
+    }
+}
+
+async fn send_prompt(
+    State(state): State<AppState>,
+    Path(tab_id): Path<String>,
+    Json(req): Json<SendPromptRequest>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    if req.text.trim().is_empty() {
+        return Err(json_error(StatusCode::BAD_REQUEST, "Prompt text cannot be empty"));
+    }
+    match state.manager.send_prompt(&tab_id, req.text).await {
+        Ok(()) => Ok((StatusCode::ACCEPTED, Json(json!({ "ok": true })))),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else if msg.contains("cannot accept a prompt") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            Err(json_error(status, msg))
+        }
+    }
+}
+
+async fn cancel_session(
+    State(state): State<AppState>,
+    Path(tab_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state.manager.cancel_session(&tab_id).await {
+        Ok(()) => Ok(Json(json!({ "ok": true }))),
+        Err(err) => Err(json_error(StatusCode::NOT_FOUND, err.to_string())),
+    }
+}
+
+async fn close_session(
+    State(state): State<AppState>,
+    Path(tab_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state.manager.close_session(&tab_id).await {
+        Ok(()) => Ok(Json(json!({ "ok": true }))),
+        Err(err) => Err(json_error(StatusCode::NOT_FOUND, err.to_string())),
+    }
+}
+
+async fn resolve_permission(
+    State(state): State<AppState>,
+    Path(request_id): Path<String>,
+    Json(decision): Json<PermissionDecisionRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state.manager.resolve_permission(&request_id, decision).await {
+        Ok(()) => Ok(Json(json!({ "ok": true }))),
+        Err(err) => Err(json_error(StatusCode::NOT_FOUND, err.to_string())),
+    }
+}
+
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws_connection(socket, state))
+}
+
+async fn handle_ws_connection(mut socket: WebSocket, state: AppState) {
+    let mut rx = BroadcastStream::new(state.manager.subscribe());
+
+    loop {
+        tokio::select! {
+            item = rx.next() => {
+                match item {
+                    Some(Ok(envelope)) => {
+                        if let Ok(text) = serde_json::to_string(&envelope)
+                            && socket.send(Message::Text(text.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Some(Err(_lagged)) => {
+                        // Broadcast receiver lagged; continue receiving subsequent events.
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Ping(data))) => {
+                        if socket.send(Message::Pong(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => break,
+                }
+            }
+        }
+    }
+}
+
+fn extract_hub_token(headers: &HeaderMap) -> Result<&str, (StatusCode, Json<Value>)> {
+    headers
+        .get("X-Hub-Token")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| json_error(StatusCode::UNAUTHORIZED, "Missing X-Hub-Token header"))
+}
+
+async fn internal_mcp_agents(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let token = extract_hub_token(&headers)?;
+    match state.manager.internal_list_agents(token).await {
+        Ok(agents) => Ok(Json(serde_json::to_value(agents).unwrap_or_else(|_| json!([])))),
+        Err((code, msg)) => Err(json_error(
+            StatusCode::from_u16(code).unwrap_or(StatusCode::FORBIDDEN),
+            msg,
+        )),
+    }
+}
+
+async fn internal_mcp_delegate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<InternalDelegateRequest>,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    let token = extract_hub_token(&headers)?;
+    match state
+        .manager
+        .internal_delegate_task(token, req.agent_id, req.prompt, req.sub_session_id)
+        .await
+    {
+        Ok(rx) => {
+            let stream = UnboundedReceiverStream::new(rx).map(|item: InternalDelegateStreamItem| {
+                let mut line = serde_json::to_string(&item).unwrap_or_else(|_| {
+                    r#"{"type":"error","message":"serialization failed"}"#.to_string()
+                });
+                line.push('\n');
+                Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(line))
+            });
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Type", "application/x-ndjson")
+                .header("Cache-Control", "no-cache")
+                .body(Body::from_stream(stream))
+                .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok(resp)
+        }
+        Err((code, msg)) => Err(json_error(
+            StatusCode::from_u16(code).unwrap_or(StatusCode::FORBIDDEN),
+            msg,
+        )),
+    }
+}
