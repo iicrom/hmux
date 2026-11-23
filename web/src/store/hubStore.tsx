@@ -3,55 +3,144 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useReducer,
   useRef,
 } from "react";
 import type {
   AgentInfo,
   DebugLogEntry,
+  PaneTarget,
+  PendingPermissionItem,
   PermissionRequestPayload,
+  ResolvedTheme,
   SessionNotificationPayload,
   SessionSnapshot,
   TabStatus,
+  ThemeMode,
   TimelineItem,
   ToolCallData,
   WsEnvelope,
 } from "../types/protocol";
 
-interface HubState {
+const STORAGE_KEYS = {
+  THEME: "hmux.theme",
+  RECENT_CWDS: "hmux.recent_cwds",
+  SIDEBAR_WIDTH: "hmux.sidebar_width",
+  DRAWER_HEIGHT: "hmux.drawer_height",
+};
+
+function loadInitialThemeMode(): ThemeMode {
+  if (typeof window === "undefined") return "dark";
+  const saved = window.localStorage.getItem(STORAGE_KEYS.THEME);
+  if (saved === "light" || saved === "dark" || saved === "system") {
+    return saved;
+  }
+  return "dark";
+}
+
+function resolveTheme(mode: ThemeMode): ResolvedTheme {
+  if (mode === "light" || mode === "dark") return mode;
+  if (typeof window !== "undefined" && window.matchMedia) {
+    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  return "dark";
+}
+
+function loadRecentCwds(): string[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEYS.RECENT_CWDS);
+    if (!raw) return ["/Volumes/Untitled/Projects/hmux"];
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      const valid = parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+      return valid.length > 0 ? valid.slice(0, 8) : ["/Volumes/Untitled/Projects/hmux"];
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return ["/Volumes/Untitled/Projects/hmux"];
+}
+
+function loadNumberPref(key: string, fallback: number, min: number, max: number): number {
+  if (typeof window === "undefined") return fallback;
+  const val = Number(window.localStorage.getItem(key));
+  if (Number.isFinite(val) && val >= min && val <= max) return val;
+  return fallback;
+}
+
+export interface HubState {
   agents: AgentInfo[];
   sessions: Record<string, SessionSnapshot>;
   sessionOrder: string[];
   activeTabId: string | null;
+  secondaryTabId: string | null;
+  splitMode: boolean;
+  focusedPane: PaneTarget;
   timelines: Record<string, TimelineItem[]>;
   pendingPermissions: Record<string, PermissionRequestPayload[]>;
   logs: Record<string, DebugLogEntry[]>;
   wsConnected: boolean;
   drawerOpen: boolean;
+  drawerHeight: number;
+  sidebarWidth: number;
+  sidebarCollapsed: boolean;
   newModalOpen: boolean;
+  newModalTargetPane: PaneTarget;
+  approvalCenterOpen: boolean;
+  commandPaletteOpen: boolean;
+  themeMode: ThemeMode;
+  resolvedTheme: ResolvedTheme;
+  recentCwds: string[];
 }
+
+const initialThemeMode = loadInitialThemeMode();
 
 const initialState: HubState = {
   agents: [],
   sessions: {},
   sessionOrder: [],
   activeTabId: null,
+  secondaryTabId: null,
+  splitMode: false,
+  focusedPane: "primary",
   timelines: {},
   pendingPermissions: {},
   logs: {},
   wsConnected: false,
   drawerOpen: false,
+  drawerHeight: loadNumberPref(STORAGE_KEYS.DRAWER_HEIGHT, 240, 150, 560),
+  sidebarWidth: loadNumberPref(STORAGE_KEYS.SIDEBAR_WIDTH, 288, 220, 460),
+  sidebarCollapsed: false,
   newModalOpen: false,
+  newModalTargetPane: "primary",
+  approvalCenterOpen: false,
+  commandPaletteOpen: false,
+  themeMode: initialThemeMode,
+  resolvedTheme: resolveTheme(initialThemeMode),
+  recentCwds: loadRecentCwds(),
 };
 
 type Action =
   | { type: "SET_AGENTS"; agents: AgentInfo[] }
   | { type: "HYDRATE_SESSIONS"; sessions: SessionSnapshot[] }
   | { type: "HYDRATE_TAB_EVENTS"; tabId: string; events: WsEnvelope[] }
-  | { type: "SELECT_TAB"; tabId: string | null }
+  | { type: "SELECT_TAB"; tabId: string | null; pane?: PaneTarget }
+  | { type: "OPEN_IN_SPLIT"; tabId: string }
+  | { type: "SET_SPLIT_MODE"; enabled: boolean }
+  | { type: "SWAP_PANES" }
+  | { type: "SET_FOCUSED_PANE"; pane: PaneTarget }
   | { type: "SET_WS_CONNECTED"; connected: boolean }
   | { type: "SET_DRAWER_OPEN"; open: boolean }
-  | { type: "SET_NEW_MODAL_OPEN"; open: boolean }
+  | { type: "SET_DRAWER_HEIGHT"; height: number }
+  | { type: "SET_SIDEBAR_WIDTH"; width: number }
+  | { type: "SET_SIDEBAR_COLLAPSED"; collapsed: boolean }
+  | { type: "SET_NEW_MODAL_OPEN"; open: boolean; targetPane?: PaneTarget }
+  | { type: "SET_APPROVAL_CENTER_OPEN"; open: boolean }
+  | { type: "SET_COMMAND_PALETTE_OPEN"; open: boolean }
+  | { type: "SET_THEME_MODE"; mode: ThemeMode; resolved: ResolvedTheme }
+  | { type: "SET_RECENT_CWDS"; cwds: string[] }
   | { type: "APPEND_USER_PROMPT"; tabId: string; text: string }
   | { type: "CLEAR_LOGS"; tabId: string }
   | { type: "WS_EVENT"; envelope: WsEnvelope };
@@ -75,6 +164,33 @@ function appendLog(
   };
 }
 
+function ensureSubagentTimelineItem(
+  timelines: Record<string, TimelineItem[]>,
+  parentTabId: string,
+  childSnap: SessionSnapshot,
+  timestamp: number
+): Record<string, TimelineItem[]> {
+  const list = timelines[parentTabId] ?? [];
+  if (list.some((item) => item.kind === "subagent" && item.childTabId === childSnap.tab_id)) {
+    return timelines;
+  }
+  return {
+    ...timelines,
+    [parentTabId]: [
+      ...list,
+      {
+        id: nextId("subagent"),
+        kind: "subagent",
+        childTabId: childSnap.tab_id,
+        agentId: childSnap.agent_id,
+        agentName: childSnap.agent_name,
+        subAgentMode: childSnap.sub_agent_mode,
+        timestamp,
+      },
+    ],
+  };
+}
+
 function applyWsEnvelope(
   state: HubState,
   envelope: WsEnvelope,
@@ -86,25 +202,45 @@ function applyWsEnvelope(
     case "session_created": {
       const snap = payload as SessionSnapshot;
       const sessions = { ...state.sessions, [snap.tab_id]: snap };
-      if (snap.parent_tab_id && sessions[snap.parent_tab_id]) {
-        const parent = sessions[snap.parent_tab_id];
-        if (!parent.child_tab_ids.includes(snap.tab_id)) {
-          sessions[snap.parent_tab_id] = {
-            ...parent,
-            child_tab_ids: [...parent.child_tab_ids, snap.tab_id],
-          };
+      let timelines = state.timelines;
+
+      if (snap.parent_tab_id) {
+        if (sessions[snap.parent_tab_id]) {
+          const parent = sessions[snap.parent_tab_id];
+          if (!parent.child_tab_ids.includes(snap.tab_id)) {
+            sessions[snap.parent_tab_id] = {
+              ...parent,
+              child_tab_ids: [...parent.child_tab_ids, snap.tab_id],
+            };
+          }
         }
+        timelines = ensureSubagentTimelineItem(
+          timelines,
+          snap.parent_tab_id,
+          snap,
+          timestamp
+        );
       }
+
       const sessionOrder = state.sessionOrder.includes(snap.tab_id)
         ? state.sessionOrder
         : [...state.sessionOrder, snap.tab_id];
       const activeTabId =
         state.activeTabId ?? (snap.parent_tab_id === null ? snap.tab_id : state.activeTabId);
+
+      // If split mode is open without a secondary tab, and a child session spawns for activeTabId, auto-populate secondary pane
+      const secondaryTabId =
+        state.splitMode && !state.secondaryTabId && snap.parent_tab_id === activeTabId
+          ? snap.tab_id
+          : state.secondaryTabId;
+
       return {
         ...state,
         sessions,
         sessionOrder,
         activeTabId,
+        secondaryTabId,
+        timelines,
       };
     }
 
@@ -121,7 +257,8 @@ function applyWsEnvelope(
             [tab_id]: {
               ...existing,
               status: p.status,
-              error_message: p.error_message ?? (p.status === "error" ? existing.error_message : null),
+              error_message:
+                p.error_message ?? (p.status === "error" ? existing.error_message : null),
             },
           }
         : state.sessions;
@@ -235,7 +372,9 @@ function applyWsEnvelope(
         timelines = { ...state.timelines, [tab_id]: list };
       }
 
-      const summary = update?.sessionUpdate ? `session/update: ${update.sessionUpdate}` : "session/update";
+      const summary = update?.sessionUpdate
+        ? `session/update: ${update.sessionUpdate}`
+        : "session/update";
       const logs = appendLog(state.logs, tab_id, {
         id: nextId("log"),
         category: "acp",
@@ -325,7 +464,15 @@ function applyWsEnvelope(
       }
       const sessionOrder = state.sessionOrder.filter((id) => id !== tab_id);
       const activeTabId =
-        state.activeTabId === tab_id ? (sessionOrder[0] ?? null) : state.activeTabId;
+        state.activeTabId === tab_id
+          ? (state.secondaryTabId && state.secondaryTabId !== tab_id
+              ? state.secondaryTabId
+              : (sessionOrder[0] ?? null))
+          : state.activeTabId;
+      const secondaryTabId =
+        state.secondaryTabId === tab_id || state.secondaryTabId === activeTabId
+          ? null
+          : state.secondaryTabId;
       const pendingPermissions = { ...state.pendingPermissions };
       delete pendingPermissions[tab_id];
       return {
@@ -333,6 +480,7 @@ function applyWsEnvelope(
         sessions,
         sessionOrder,
         activeTabId,
+        secondaryTabId,
         pendingPermissions,
       };
     }
@@ -346,6 +494,7 @@ function reducer(state: HubState, action: Action): HubState {
   switch (action.type) {
     case "SET_AGENTS":
       return { ...state, agents: action.agents };
+
     case "HYDRATE_SESSIONS": {
       const sessions: Record<string, SessionSnapshot> = {};
       const order: string[] = [];
@@ -357,8 +506,13 @@ function reducer(state: HubState, action: Action): HubState {
         state.activeTabId && sessions[state.activeTabId]
           ? state.activeTabId
           : (order[0] ?? null);
-      return { ...state, sessions, sessionOrder: order, activeTabId };
+      const secondaryTabId =
+        state.secondaryTabId && sessions[state.secondaryTabId]
+          ? state.secondaryTabId
+          : null;
+      return { ...state, sessions, sessionOrder: order, activeTabId, secondaryTabId };
     }
+
     case "HYDRATE_TAB_EVENTS": {
       let next: HubState = {
         ...state,
@@ -371,16 +525,150 @@ function reducer(state: HubState, action: Action): HubState {
           next = applyWsEnvelope(next, env, true);
         }
       }
+      // Also ensure any known child sessions of this tab appear as subagent items
+      const session = next.sessions[action.tabId];
+      if (session && session.child_tab_ids.length > 0) {
+        for (const childId of session.child_tab_ids) {
+          const childSnap = next.sessions[childId];
+          if (childSnap) {
+            next = {
+              ...next,
+              timelines: ensureSubagentTimelineItem(
+                next.timelines,
+                action.tabId,
+                childSnap,
+                Date.now()
+              ),
+            };
+          }
+        }
+      }
       return next;
     }
-    case "SELECT_TAB":
-      return { ...state, activeTabId: action.tabId };
+
+    case "SELECT_TAB": {
+      const targetPane = action.pane ?? "primary";
+      if (targetPane === "secondary") {
+        return {
+          ...state,
+          splitMode: true,
+          secondaryTabId: action.tabId,
+          focusedPane: "secondary",
+        };
+      }
+      return {
+        ...state,
+        activeTabId: action.tabId,
+        focusedPane: "primary",
+      };
+    }
+
+    case "OPEN_IN_SPLIT": {
+      if (!state.activeTabId) {
+        return {
+          ...state,
+          activeTabId: action.tabId,
+          splitMode: true,
+          secondaryTabId: null,
+          focusedPane: "primary",
+        };
+      }
+      if (state.activeTabId === action.tabId) {
+        // Pick another candidate for secondary if possible, or open split with same/null
+        const candidate =
+          state.sessions[action.tabId]?.child_tab_ids[0] ??
+          state.sessions[action.tabId]?.parent_tab_id ??
+          state.sessionOrder.find((id) => id !== action.tabId) ??
+          null;
+        return {
+          ...state,
+          splitMode: true,
+          secondaryTabId: candidate,
+          focusedPane: "secondary",
+        };
+      }
+      return {
+        ...state,
+        splitMode: true,
+        secondaryTabId: action.tabId,
+        focusedPane: "secondary",
+      };
+    }
+
+    case "SET_SPLIT_MODE": {
+      if (!action.enabled) {
+        return {
+          ...state,
+          splitMode: false,
+          focusedPane: "primary",
+        };
+      }
+      let secondary = state.secondaryTabId;
+      if (!secondary || !state.sessions[secondary] || secondary === state.activeTabId) {
+        const active = state.activeTabId ? state.sessions[state.activeTabId] : undefined;
+        secondary =
+          active?.child_tab_ids[0] ??
+          active?.parent_tab_id ??
+          state.sessionOrder.find((id) => id !== state.activeTabId) ??
+          null;
+      }
+      return {
+        ...state,
+        splitMode: true,
+        secondaryTabId: secondary,
+      };
+    }
+
+    case "SWAP_PANES": {
+      if (!state.splitMode || !state.secondaryTabId) return state;
+      return {
+        ...state,
+        activeTabId: state.secondaryTabId,
+        secondaryTabId: state.activeTabId,
+      };
+    }
+
+    case "SET_FOCUSED_PANE":
+      return { ...state, focusedPane: action.pane };
+
     case "SET_WS_CONNECTED":
       return { ...state, wsConnected: action.connected };
+
     case "SET_DRAWER_OPEN":
       return { ...state, drawerOpen: action.open };
+
+    case "SET_DRAWER_HEIGHT":
+      return { ...state, drawerHeight: action.height };
+
+    case "SET_SIDEBAR_WIDTH":
+      return { ...state, sidebarWidth: action.width };
+
+    case "SET_SIDEBAR_COLLAPSED":
+      return { ...state, sidebarCollapsed: action.collapsed };
+
     case "SET_NEW_MODAL_OPEN":
-      return { ...state, newModalOpen: action.open };
+      return {
+        ...state,
+        newModalOpen: action.open,
+        newModalTargetPane: action.targetPane ?? "primary",
+      };
+
+    case "SET_APPROVAL_CENTER_OPEN":
+      return { ...state, approvalCenterOpen: action.open };
+
+    case "SET_COMMAND_PALETTE_OPEN":
+      return { ...state, commandPaletteOpen: action.open };
+
+    case "SET_THEME_MODE":
+      return {
+        ...state,
+        themeMode: action.mode,
+        resolvedTheme: action.resolved,
+      };
+
+    case "SET_RECENT_CWDS":
+      return { ...state, recentCwds: action.cwds };
+
     case "APPEND_USER_PROMPT": {
       const list = state.timelines[action.tabId] ?? [];
       return {
@@ -399,24 +687,45 @@ function reducer(state: HubState, action: Action): HubState {
         },
       };
     }
+
     case "CLEAR_LOGS":
       return {
         ...state,
         logs: { ...state.logs, [action.tabId]: [] },
       };
+
     case "WS_EVENT":
       return applyWsEnvelope(state, action.envelope, false);
+
     default:
       return state;
   }
 }
 
-interface HubContextValue {
+export interface HubContextValue {
   state: HubState;
-  selectTab: (tabId: string) => void;
+  allPendingPermissions: PendingPermissionItem[];
+  selectTab: (tabId: string, pane?: PaneTarget) => void;
+  openInSplit: (tabId: string) => void;
+  setSplitMode: (enabled: boolean) => void;
+  swapPanes: () => void;
+  setFocusedPane: (pane: PaneTarget) => void;
   setDrawerOpen: (open: boolean) => void;
-  setNewModalOpen: (open: boolean) => void;
-  createSession: (agentId: string, cwd: string) => Promise<SessionSnapshot>;
+  setDrawerHeight: (height: number) => void;
+  setSidebarWidth: (width: number) => void;
+  setSidebarCollapsed: (collapsed: boolean) => void;
+  setNewModalOpen: (open: boolean, targetPane?: PaneTarget) => void;
+  setApprovalCenterOpen: (open: boolean) => void;
+  setCommandPaletteOpen: (open: boolean) => void;
+  setThemeMode: (mode: ThemeMode) => void;
+  cycleThemeMode: () => void;
+  addRecentCwd: (cwd: string) => void;
+  removeRecentCwd: (cwd: string) => void;
+  createSession: (
+    agentId: string,
+    cwd: string,
+    targetPane?: PaneTarget
+  ) => Promise<SessionSnapshot>;
   sendPrompt: (tabId: string, text: string) => Promise<void>;
   cancelSession: (tabId: string) => Promise<void>;
   closeSession: (tabId: string) => Promise<void>;
@@ -432,6 +741,35 @@ const HubContext = createContext<HubContextValue | null>(null);
 export function HubProvider({ children }: { children: React.ReactNode }) {
   const [state, dispatch] = useReducer(reducer, initialState);
   const hydratedTabsRef = useRef<Set<string>>(new Set());
+
+  // Sync theme classes on <html>
+  useEffect(() => {
+    const apply = (mode: ThemeMode) => {
+      const resolved = resolveTheme(mode);
+      const root = document.documentElement;
+      if (resolved === "dark") {
+        root.classList.add("dark");
+        root.classList.remove("light");
+        root.style.colorScheme = "dark";
+      } else {
+        root.classList.add("light");
+        root.classList.remove("dark");
+        root.style.colorScheme = "light";
+      }
+      if (resolved !== state.resolvedTheme) {
+        dispatch({ type: "SET_THEME_MODE", mode, resolved });
+      }
+    };
+
+    apply(state.themeMode);
+
+    if (state.themeMode === "system" && typeof window !== "undefined" && window.matchMedia) {
+      const mql = window.matchMedia("(prefers-color-scheme: dark)");
+      const handler = () => apply("system");
+      mql.addEventListener("change", handler);
+      return () => mql.removeEventListener("change", handler);
+    }
+  }, [state.themeMode, state.resolvedTheme]);
 
   const hydrateTabEvents = useCallback(async (tabId: string) => {
     if (hydratedTabsRef.current.has(tabId)) return;
@@ -528,45 +866,143 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const selectTab = useCallback(
-    (tabId: string) => {
-      dispatch({ type: "SELECT_TAB", tabId });
+    (tabId: string, pane: PaneTarget = "primary") => {
+      dispatch({ type: "SELECT_TAB", tabId, pane });
       void hydrateTabEvents(tabId);
     },
     [hydrateTabEvents]
   );
 
+  const openInSplit = useCallback(
+    (tabId: string) => {
+      dispatch({ type: "OPEN_IN_SPLIT", tabId });
+      void hydrateTabEvents(tabId);
+    },
+    [hydrateTabEvents]
+  );
+
+  const setSplitMode = useCallback((enabled: boolean) => {
+    dispatch({ type: "SET_SPLIT_MODE", enabled });
+  }, []);
+
+  const swapPanes = useCallback(() => {
+    dispatch({ type: "SWAP_PANES" });
+  }, []);
+
+  const setFocusedPane = useCallback((pane: PaneTarget) => {
+    dispatch({ type: "SET_FOCUSED_PANE", pane });
+  }, []);
+
   const setDrawerOpen = useCallback((open: boolean) => {
     dispatch({ type: "SET_DRAWER_OPEN", open });
   }, []);
 
-  const setNewModalOpen = useCallback((open: boolean) => {
-    dispatch({ type: "SET_NEW_MODAL_OPEN", open });
+  const setDrawerHeight = useCallback((height: number) => {
+    const clamped = Math.max(150, Math.min(560, Math.round(height)));
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.DRAWER_HEIGHT, String(clamped));
+    } catch {
+      // ignore
+    }
+    dispatch({ type: "SET_DRAWER_HEIGHT", height: clamped });
   }, []);
 
-  const createSession = useCallback(async (agentId: string, cwd: string) => {
-    const res = await fetch("/api/sessions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ agent_id: agentId, cwd }),
-    });
-    const body = (await res.json()) as SessionSnapshot & { error?: string };
-    if (!res.ok) {
-      throw new Error(body.error ?? `Failed to create session (${res.status})`);
+  const setSidebarWidth = useCallback((width: number) => {
+    const clamped = Math.max(220, Math.min(460, Math.round(width)));
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.SIDEBAR_WIDTH, String(clamped));
+    } catch {
+      // ignore
     }
-    hydratedTabsRef.current.add(body.tab_id);
-    dispatch({
-      type: "WS_EVENT",
-      envelope: {
-        type: "session_created",
-        tab_id: body.tab_id,
-        parent_tab_id: body.parent_tab_id,
-        timestamp: Date.now(),
-        payload: body,
-      },
-    });
-    dispatch({ type: "SELECT_TAB", tabId: body.tab_id });
-    return body;
+    dispatch({ type: "SET_SIDEBAR_WIDTH", width: clamped });
   }, []);
+
+  const setSidebarCollapsed = useCallback((collapsed: boolean) => {
+    dispatch({ type: "SET_SIDEBAR_COLLAPSED", collapsed });
+  }, []);
+
+  const setNewModalOpen = useCallback((open: boolean, targetPane: PaneTarget = "primary") => {
+    dispatch({ type: "SET_NEW_MODAL_OPEN", open, targetPane });
+  }, []);
+
+  const setApprovalCenterOpen = useCallback((open: boolean) => {
+    dispatch({ type: "SET_APPROVAL_CENTER_OPEN", open });
+  }, []);
+
+  const setCommandPaletteOpen = useCallback((open: boolean) => {
+    dispatch({ type: "SET_COMMAND_PALETTE_OPEN", open });
+  }, []);
+
+  const setThemeMode = useCallback((mode: ThemeMode) => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.THEME, mode);
+    } catch {
+      // ignore
+    }
+    dispatch({ type: "SET_THEME_MODE", mode, resolved: resolveTheme(mode) });
+  }, []);
+
+  const cycleThemeMode = useCallback(() => {
+    const next: ThemeMode = state.resolvedTheme === "dark" ? "light" : "dark";
+    setThemeMode(next);
+  }, [state.resolvedTheme, setThemeMode]);
+
+  const addRecentCwd = useCallback(
+    (cwd: string) => {
+      const trimmed = cwd.trim();
+      if (!trimmed) return;
+      const next = [trimmed, ...state.recentCwds.filter((p) => p !== trimmed)].slice(0, 8);
+      try {
+        window.localStorage.setItem(STORAGE_KEYS.RECENT_CWDS, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      dispatch({ type: "SET_RECENT_CWDS", cwds: next });
+    },
+    [state.recentCwds]
+  );
+
+  const removeRecentCwd = useCallback(
+    (cwd: string) => {
+      const next = state.recentCwds.filter((p) => p !== cwd);
+      try {
+        window.localStorage.setItem(STORAGE_KEYS.RECENT_CWDS, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      dispatch({ type: "SET_RECENT_CWDS", cwds: next });
+    },
+    [state.recentCwds]
+  );
+
+  const createSession = useCallback(
+    async (agentId: string, cwd: string, targetPane: PaneTarget = "primary") => {
+      const res = await fetch("/api/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent_id: agentId, cwd }),
+      });
+      const body = (await res.json()) as SessionSnapshot & { error?: string };
+      if (!res.ok) {
+        throw new Error(body.error ?? `Failed to create session (${res.status})`);
+      }
+      addRecentCwd(cwd);
+      hydratedTabsRef.current.add(body.tab_id);
+      dispatch({
+        type: "WS_EVENT",
+        envelope: {
+          type: "session_created",
+          tab_id: body.tab_id,
+          parent_tab_id: body.parent_tab_id,
+          timestamp: Date.now(),
+          payload: body,
+        },
+      });
+      dispatch({ type: "SELECT_TAB", tabId: body.tab_id, pane: targetPane });
+      return body;
+    },
+    [addRecentCwd]
+  );
 
   const sendPrompt = useCallback(async (tabId: string, text: string) => {
     dispatch({ type: "APPEND_USER_PROMPT", tabId, text });
@@ -615,13 +1051,47 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     dispatch({ type: "CLEAR_LOGS", tabId });
   }, []);
 
+  const allPendingPermissions = useMemo<PendingPermissionItem[]>(() => {
+    const items: PendingPermissionItem[] = [];
+    for (const [tabId, list] of Object.entries(state.pendingPermissions)) {
+      if (!list || list.length === 0) continue;
+      const session = state.sessions[tabId];
+      const parentSession = session?.parent_tab_id
+        ? state.sessions[session.parent_tab_id]
+        : undefined;
+      for (const request of list) {
+        items.push({
+          tabId,
+          session,
+          parentSession,
+          request,
+        });
+      }
+    }
+    return items;
+  }, [state.pendingPermissions, state.sessions]);
+
   return (
     <HubContext.Provider
       value={{
         state,
+        allPendingPermissions,
         selectTab,
+        openInSplit,
+        setSplitMode,
+        swapPanes,
+        setFocusedPane,
         setDrawerOpen,
+        setDrawerHeight,
+        setSidebarWidth,
+        setSidebarCollapsed,
         setNewModalOpen,
+        setApprovalCenterOpen,
+        setCommandPaletteOpen,
+        setThemeMode,
+        cycleThemeMode,
+        addRecentCwd,
+        removeRecentCwd,
         createSession,
         sendPrompt,
         cancelSession,

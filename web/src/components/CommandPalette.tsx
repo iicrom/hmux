@@ -1,0 +1,306 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { useHub } from "../store/hubStore";
+import {
+  IconColumns,
+  IconMoon,
+  IconNetwork,
+  IconPlus,
+  IconSearch,
+  IconShieldAlert,
+  IconSun,
+  IconSwap,
+  IconTerminal,
+} from "./Icons";
+import { StatusDot } from "./StatusBadge";
+
+interface CommandItem {
+  id: string;
+  category: string;
+  title: string;
+  subtitle?: string;
+  icon: React.ReactNode;
+  action: () => void;
+}
+
+export const CommandPalette: React.FC = () => {
+  const {
+    state,
+    allPendingPermissions,
+    setCommandPaletteOpen,
+    selectTab,
+    openInSplit,
+    setSplitMode,
+    swapPanes,
+    setNewModalOpen,
+    setApprovalCenterOpen,
+    setDrawerOpen,
+    cycleThemeMode,
+    setSidebarCollapsed,
+    cancelSession,
+  } = useHub();
+
+  const [query, setQuery] = useState("");
+  const [selectedIndex, setSelectedIndex] = useState(0);
+
+  useEffect(() => {
+    if (state.commandPaletteOpen) {
+      setQuery("");
+      setSelectedIndex(0);
+    }
+  }, [state.commandPaletteOpen]);
+
+  const commands = useMemo<CommandItem[]>(() => {
+    const list: CommandItem[] = [];
+
+    // 1. Pending permissions quick actions
+    if (allPendingPermissions.length > 0) {
+      list.push({
+        id: "open-approval-center",
+        category: "审批",
+        title: `打开跨会话全局审批中心 (${allPendingPermissions.length} 项待处理)`,
+        subtitle: "一键审批所有主会话与子代理的权限请求 (Alt+A)",
+        icon: <IconShieldAlert size={15} className="text-amber-500" />,
+        action: () => setApprovalCenterOpen(true),
+      });
+    }
+
+    // 2. Active sessions switching & split view
+    for (const id of state.sessionOrder) {
+      const s = state.sessions[id];
+      if (!s) continue;
+      const folder = s.cwd.split("/").filter(Boolean).pop() || s.cwd;
+      list.push({
+        id: `switch-${s.tab_id}`,
+        category: "会话切换",
+        title: `切换主屏至: ${s.agent_name} (${folder})`,
+        subtitle: `${s.depth > 0 ? `子代理 D${s.depth} · ` : ""}${s.cwd}`,
+        icon: <StatusDot status={s.status} />,
+        action: () => selectTab(s.tab_id, "primary"),
+      });
+
+      list.push({
+        id: `split-${s.tab_id}`,
+        category: "分屏对比",
+        title: `在右侧副屏并列打开: ${s.agent_name} (${folder})`,
+        subtitle: `同屏对比查看 ${s.cwd}`,
+        icon: <IconColumns size={14} className="text-indigo-500" />,
+        action: () => openInSplit(s.tab_id),
+      });
+    }
+
+    // 3. Global Workbench Commands
+    list.push({
+      id: "new-session",
+      category: "工作台命令",
+      title: "新建 ACP Agent 会话",
+      subtitle: "选择本地 Agent 与工作目录启动新会话 (Alt+N)",
+      icon: <IconPlus size={15} className="text-indigo-500" />,
+      action: () => setNewModalOpen(true, "primary"),
+    });
+
+    list.push({
+      id: "toggle-split",
+      category: "工作台命令",
+      title: state.splitMode ? "关闭双屏并列视图" : "开启左右双屏并列视图",
+      subtitle: "将主会话与子代理左右并排对比 (Alt+S)",
+      icon: <IconColumns size={15} />,
+      action: () => setSplitMode(!state.splitMode),
+    });
+
+    if (state.splitMode && state.secondaryTabId) {
+      list.push({
+        id: "swap-panes",
+        category: "工作台命令",
+        title: "交换主屏与副屏会话",
+        subtitle: "左右互换当前展示的两个会话",
+        icon: <IconSwap size={15} />,
+        action: () => swapPanes(),
+      });
+    }
+
+    list.push({
+      id: "toggle-theme",
+      category: "工作台命令",
+      title: `切换 明亮 / 暗黑 主题 (当前: ${state.resolvedTheme === "dark" ? "暗黑 Dark" : "明亮 Light"})`,
+      subtitle: "一键切换自适应工作台配色 (Alt+T)",
+      icon:
+        state.resolvedTheme === "dark" ? (
+          <IconSun size={15} className="text-amber-400" />
+        ) : (
+          <IconMoon size={15} className="text-indigo-500" />
+        ),
+      action: () => cycleThemeMode(),
+    });
+
+    list.push({
+      id: "toggle-drawer",
+      category: "工作台命令",
+      title: state.drawerOpen ? "收起底部 ACP 调试日志抽屉" : "展开底部 ACP 调试日志抽屉",
+      subtitle: "查看实时 ACP JSON 事件流与 Stderr 输出 (Alt+L)",
+      icon: <IconTerminal size={15} />,
+      action: () => setDrawerOpen(!state.drawerOpen),
+    });
+
+    list.push({
+      id: "toggle-sidebar",
+      category: "工作台命令",
+      title: state.sidebarCollapsed ? "展开左侧会话树栏" : "收起左侧会话树栏",
+      subtitle: "释放更多水平空间给双屏并列视图 (Alt+B)",
+      icon: <IconNetwork size={15} />,
+      action: () => setSidebarCollapsed(!state.sidebarCollapsed),
+    });
+
+    if (state.activeTabId && state.sessions[state.activeTabId]) {
+      const active = state.sessions[state.activeTabId];
+      if (active.status === "running" || active.status === "waiting_permission") {
+        list.push({
+          id: "cancel-active",
+          category: "会话控制",
+          title: `停止当前会话 (${active.agent_name})`,
+          subtitle: "发送 session/cancel 并级联取消所有活跃子代理",
+          icon: <IconShieldAlert size={15} className="text-rose-500" />,
+          action: () => void cancelSession(active.tab_id),
+        });
+      }
+    }
+
+    return list;
+  }, [
+    allPendingPermissions.length,
+    state.sessionOrder,
+    state.sessions,
+    state.splitMode,
+    state.secondaryTabId,
+    state.resolvedTheme,
+    state.drawerOpen,
+    state.sidebarCollapsed,
+    state.activeTabId,
+    setApprovalCenterOpen,
+    selectTab,
+    openInSplit,
+    setNewModalOpen,
+    setSplitMode,
+    swapPanes,
+    cycleThemeMode,
+    setDrawerOpen,
+    setSidebarCollapsed,
+    cancelSession,
+  ]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return commands;
+    return commands.filter(
+      (c) =>
+        c.title.toLowerCase().includes(q) ||
+        c.category.toLowerCase().includes(q) ||
+        (c.subtitle && c.subtitle.toLowerCase().includes(q))
+    );
+  }, [commands, query]);
+
+  useEffect(() => {
+    setSelectedIndex(0);
+  }, [query]);
+
+  if (!state.commandPaletteOpen) return null;
+
+  const executeItem = (item: CommandItem | undefined) => {
+    if (!item) return;
+    setCommandPaletteOpen(false);
+    item.action();
+  };
+
+  return (
+    <div
+      onClick={() => setCommandPaletteOpen(false)}
+      className="fixed inset-0 z-50 flex items-start justify-center bg-[var(--bg-backdrop)] pt-20 p-4 backdrop-blur-xs"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            setSelectedIndex((i) => (filtered.length > 0 ? (i + 1) % filtered.length : 0));
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            setSelectedIndex((i) =>
+              filtered.length > 0 ? (i - 1 + filtered.length) % filtered.length : 0
+            );
+          } else if (e.key === "Enter") {
+            e.preventDefault();
+            executeItem(filtered[selectedIndex]);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            setCommandPaletteOpen(false);
+          }
+        }}
+        className="hmux-float w-full max-w-xl overflow-hidden rounded-2xl border"
+      >
+        <div className="flex items-center border-b border-[var(--border-subtle)] px-3.5 py-2.5">
+          <IconSearch size={16} className="mr-2.5 text-[var(--text-muted)]" />
+          <input
+            type="text"
+            autoFocus
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="输入命令、Agent 名称或工作目录快速跳转..."
+            className="w-full bg-transparent text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none"
+          />
+          <kbd className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+            ESC
+          </kbd>
+        </div>
+
+        <div className="max-h-80 overflow-y-auto p-2">
+          {filtered.length === 0 ? (
+            <div className="py-8 text-center text-xs text-[var(--text-muted)]">
+              未找到匹配的命令或会话
+            </div>
+          ) : (
+            filtered.map((item, idx) => {
+              const active = idx === selectedIndex;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onMouseEnter={() => setSelectedIndex(idx)}
+                  onClick={() => executeItem(item)}
+                  className={`flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left text-xs transition-colors ${
+                    active
+                      ? "bg-indigo-600 text-white"
+                      : "text-[var(--text-primary)] hover:bg-[var(--bg-surface)]"
+                  }`}
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <span className="shrink-0">{item.icon}</span>
+                    <div className="min-w-0">
+                      <div className="truncate font-medium">{item.title}</div>
+                      {item.subtitle && (
+                        <div
+                          className={`truncate text-[11px] ${
+                            active ? "text-indigo-100" : "text-[var(--text-muted)]"
+                          }`}
+                        >
+                          {item.subtitle}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <span
+                    className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                      active
+                        ? "bg-indigo-500 text-white"
+                        : "bg-[var(--bg-surface)] text-[var(--text-muted)]"
+                    }`}
+                  >
+                    {item.category}
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

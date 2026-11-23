@@ -1,186 +1,165 @@
-import { useState } from "react";
-import { ChatStream } from "./components/ChatStream";
+import React, { useEffect, useRef, useState } from "react";
+import { CommandPalette } from "./components/CommandPalette";
+import { GlobalApprovalCenter } from "./components/GlobalApprovalCenter";
 import { LogDrawer } from "./components/LogDrawer";
 import { NewSessionModal } from "./components/NewSessionModal";
-import { PermissionBar } from "./components/PermissionBar";
+import { SessionPane } from "./components/SessionPane";
 import { SidebarTree } from "./components/SidebarTree";
+import { TopWorkspaceBar } from "./components/TopWorkspaceBar";
 import { useHub } from "./store/hubStore";
 
 export default function App() {
-  const { state, sendPrompt, cancelSession, closeSession, setNewModalOpen } = useHub();
-  const [input, setInput] = useState("");
-  const [sendError, setSendError] = useState<string | null>(null);
-  const [notifPerm, setNotifPerm] = useState<NotificationPermission | "unsupported">(
-    typeof window !== "undefined" && "Notification" in window
-      ? window.Notification.permission
-      : "unsupported"
-  );
+  const {
+    state,
+    setCommandPaletteOpen,
+    setNewModalOpen,
+    setSplitMode,
+    setApprovalCenterOpen,
+    setDrawerOpen,
+    setSidebarCollapsed,
+    cycleThemeMode,
+  } = useHub();
 
-  const activeSession = state.activeTabId ? state.sessions[state.activeTabId] : undefined;
-  const activeTimeline = state.activeTabId ? (state.timelines[state.activeTabId] ?? []) : [];
+  const [splitRatio, setSplitRatio] = useState(0.5);
+  const stageRef = useRef<HTMLDivElement | null>(null);
 
-  const handleRequestNotif = async () => {
-    if (typeof window !== "undefined" && "Notification" in window) {
-      const perm = await window.Notification.requestPermission();
-      setNotifPerm(perm);
-    }
+  // Global keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      // Cmd+K or Ctrl+K -> Command Palette
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandPaletteOpen(!state.commandPaletteOpen);
+        return;
+      }
+
+      // Alt+N -> New Session Modal
+      if (e.altKey && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        setNewModalOpen(true, "primary");
+        return;
+      }
+
+      // Alt+S -> Toggle Split View
+      if (e.altKey && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        setSplitMode(!state.splitMode);
+        return;
+      }
+
+      // Alt+A -> Toggle Global Approval Center
+      if (e.altKey && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        setApprovalCenterOpen(!state.approvalCenterOpen);
+        return;
+      }
+
+      // Alt+L -> Toggle Log Drawer
+      if (e.altKey && e.key.toLowerCase() === "l") {
+        e.preventDefault();
+        setDrawerOpen(!state.drawerOpen);
+        return;
+      }
+
+      // Alt+B -> Toggle Sidebar
+      if (e.altKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setSidebarCollapsed(!state.sidebarCollapsed);
+        return;
+      }
+
+      // Alt+T -> Cycle Light/Dark Theme
+      if (e.altKey && e.key.toLowerCase() === "t") {
+        e.preventDefault();
+        cycleThemeMode();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    state.commandPaletteOpen,
+    state.splitMode,
+    state.approvalCenterOpen,
+    state.drawerOpen,
+    state.sidebarCollapsed,
+    setCommandPaletteOpen,
+    setNewModalOpen,
+    setSplitMode,
+    setApprovalCenterOpen,
+    setDrawerOpen,
+    setSidebarCollapsed,
+    cycleThemeMode,
+  ]);
+
+  const startSplitResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const container = stageRef.current;
+    if (!container) return;
+
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const ratio = (moveEvent.clientX - rect.left) / rect.width;
+      setSplitRatio(Math.max(0.25, Math.min(0.75, ratio)));
+    };
+
+    const onMouseUp = () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
   };
-
-  const handleSend = async () => {
-    if (!activeSession || !input.trim()) return;
-    setSendError(null);
-    const text = input;
-    setInput("");
-    try {
-      await sendPrompt(activeSession.tab_id, text);
-    } catch (err) {
-      setSendError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const canSend = activeSession?.status === "idle" && input.trim().length > 0;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#090d16] text-slate-100">
-      <SidebarTree />
+    <div className="hmux-app-bg flex h-screen w-screen flex-col overflow-hidden">
+      {/* Top Global Workbench Bar */}
+      <TopWorkspaceBar />
 
-      <main className="flex min-w-0 flex-1 flex-col">
-        {/* Top Status Bar */}
-        <header className="flex h-13 shrink-0 items-center justify-between border-b border-slate-800 bg-slate-950/70 px-5">
-          {activeSession ? (
-            <div className="flex min-w-0 items-center gap-3">
-              <span className="font-semibold text-slate-100">{activeSession.agent_name}</span>
-              <span
-                className="truncate rounded bg-slate-900 px-2 py-0.5 font-mono text-xs text-slate-400"
-                title={activeSession.cwd}
-              >
-                {activeSession.cwd}
-              </span>
-              {activeSession.depth === 0 ? (
-                <span
-                  className={`rounded px-2 py-0.5 text-xs ${
-                    activeSession.collaboration_enabled
-                      ? "bg-indigo-500/20 text-indigo-300"
-                      : "bg-slate-800 text-slate-400"
-                  }`}
-                >
-                  {activeSession.collaboration_enabled ? "协作已启用 (Depth 0)" : "普通项目"}
-                </span>
-              ) : (
-                <span className="rounded bg-amber-500/20 px-2 py-0.5 text-xs text-amber-300">
-                  子会话 · {activeSession.sub_agent_mode ?? "read-only"} (Depth{" "}
-                  {activeSession.depth})
-                </span>
-              )}
-              {activeSession.error_message && (
-                <span className="truncate text-xs text-rose-400" title={activeSession.error_message}>
-                  {activeSession.error_message}
-                </span>
-              )}
+      {/* Main Middle Area: Sidebar + Primary/Secondary Split Stage */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <SidebarTree />
+
+        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          <div ref={stageRef} className="flex min-h-0 flex-1 overflow-hidden">
+            {/* Primary Pane */}
+            <div
+              style={{
+                width: state.splitMode ? `${splitRatio * 100}%` : "100%",
+              }}
+              className="flex min-w-0 flex-col overflow-hidden"
+            >
+              <SessionPane tabId={state.activeTabId} pane="primary" />
             </div>
-          ) : (
-            <div className="text-sm text-slate-400">Hmux 本地多 Agent 聚合控制台</div>
-          )}
 
-          <div className="flex shrink-0 items-center gap-2">
-            {notifPerm === "default" && (
-              <button
-                type="button"
-                onClick={() => void handleRequestNotif()}
-                className="rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800"
-              >
-                开启桌面通知
-              </button>
-            )}
-            {activeSession && (
+            {/* Split Divider & Secondary Pane */}
+            {state.splitMode && (
               <>
-                <button
-                  type="button"
-                  onClick={() => void cancelSession(activeSession.tab_id)}
-                  disabled={
-                    activeSession.status !== "running" &&
-                    activeSession.status !== "waiting_permission"
-                  }
-                  className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-40"
+                <div
+                  onMouseDown={startSplitResize}
+                  className="w-1.5 shrink-0 cursor-col-resize border-x border-[var(--border-subtle)] bg-[var(--bg-surface)] transition-colors hover:bg-indigo-500/60"
+                  title="拖拽调节左右分屏比例"
+                />
+                <div
+                  style={{ width: `${(1 - splitRatio) * 100}%` }}
+                  className="flex min-w-0 flex-col overflow-hidden"
                 >
-                  停止
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void closeSession(activeSession.tab_id)}
-                  className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
-                >
-                  关闭
-                </button>
+                  <SessionPane tabId={state.secondaryTabId} pane="secondary" />
+                </div>
               </>
             )}
           </div>
-        </header>
 
-        {/* Main Chat Area */}
-        {activeSession ? (
-          <>
-            <ChatStream items={activeTimeline} />
-            <PermissionBar tabId={activeSession.tab_id} />
+          {/* Bottom Resizable ACP & Stderr Log Drawer */}
+          <LogDrawer />
+        </main>
+      </div>
 
-            {/* Prompt Input */}
-            <div className="border-t border-slate-800/80 bg-slate-950/60 px-5 py-3">
-              {sendError && (
-                <div className="mb-2 rounded border border-rose-500/40 bg-rose-950/40 px-3 py-1.5 text-xs text-rose-200">
-                  {sendError}
-                </div>
-              )}
-              <div className="flex items-end gap-2">
-                <textarea
-                  rows={2}
-                  value={input}
-                  onChange={(e) => setInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey) {
-                      e.preventDefault();
-                      void handleSend();
-                    }
-                  }}
-                  placeholder={
-                    activeSession.status === "idle"
-                      ? "输入消息 (Enter 发送，Shift+Enter 换行)..."
-                      : `当前会话状态: ${activeSession.status}`
-                  }
-                  disabled={activeSession.status !== "idle"}
-                  className="flex-1 resize-none rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2.5 text-sm text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none disabled:opacity-50"
-                />
-                <button
-                  type="button"
-                  disabled={!canSend}
-                  onClick={() => void handleSend()}
-                  className="h-10 rounded-xl bg-indigo-600 px-4 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
-                >
-                  发送
-                </button>
-              </div>
-            </div>
-          </>
-        ) : (
-          <div className="flex flex-1 flex-col items-center justify-center gap-3 text-slate-400">
-            <div className="text-lg font-medium text-slate-200">
-              欢迎使用 Hmux Local ACP Multiplexer
-            </div>
-            <p className="text-xs text-slate-500">
-              在左侧边栏新建一个或多个 ACP Agent 会话，支持嵌套子代理协作与统一审批
-            </p>
-            <button
-              type="button"
-              onClick={() => setNewModalOpen(true)}
-              className="mt-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500"
-            >
-              + 新建会话
-            </button>
-          </div>
-        )}
-
-        <LogDrawer tabId={state.activeTabId} />
-      </main>
-
+      {/* Overlays & Modals */}
+      <GlobalApprovalCenter />
+      <CommandPalette />
       <NewSessionModal />
     </div>
   );

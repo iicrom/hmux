@@ -1,5 +1,43 @@
-import React, { useState } from "react";
-import type { ToolCallData } from "../types/protocol";
+import React, { useMemo, useState } from "react";
+import { useHub } from "../store/hubStore";
+import type { SessionSnapshot, ToolCallData } from "../types/protocol";
+import {
+  IconCheck,
+  IconChevronDown,
+  IconChevronRight,
+  IconColumns,
+  IconCopy,
+  IconNetwork,
+  IconShieldAlert,
+} from "./Icons";
+import { StatusPill } from "./StatusBadge";
+
+function CopyButton({ text, label = "复制" }: { text: string; label?: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={(e) => void handleCopy(e)}
+      className="inline-flex items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-panel)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+      title={label}
+    >
+      {copied ? <IconCheck size={11} className="text-emerald-500" /> : <IconCopy size={11} />}
+      <span>{copied ? "已复制" : label}</span>
+    </button>
+  );
+}
 
 function DiffBlock({
   path,
@@ -10,76 +48,381 @@ function DiffBlock({
   oldText?: string | null;
   newText: string;
 }) {
-  const oldLines = oldText ? oldText.split("\n") : [];
-  const newLines = newText.split("\n");
+  const [viewMode, setViewMode] = useState<"unified" | "split">("unified");
+  const oldLines = useMemo(() => (oldText ? oldText.split("\n") : []), [oldText]);
+  const newLines = useMemo(() => newText.split("\n"), [newText]);
 
   return (
-    <div className="mt-2 overflow-hidden rounded border border-slate-700 bg-slate-950 text-xs font-mono">
-      <div className="border-b border-slate-800 bg-slate-900/90 px-2.5 py-1 text-slate-300">
-        {path}
-      </div>
-      <div className="max-h-64 overflow-auto p-2 leading-5">
-        {oldLines.map((line, i) => (
-          <div key={`old-${i}`} className="bg-rose-950/40 px-1.5 text-rose-300">
-            - {line}
+    <div className="mt-2 overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] text-xs font-mono">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="truncate font-semibold text-[var(--text-primary)]">{path}</span>
+          <span className="rounded bg-emerald-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+            +{newLines.length}
+          </span>
+          {oldLines.length > 0 && (
+            <span className="rounded bg-rose-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-rose-600 dark:text-rose-400">
+              -{oldLines.length}
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 font-sans">
+          <div className="flex rounded border border-[var(--border-default)] bg-[var(--bg-panel)] p-0.5 text-[10px]">
+            <button
+              type="button"
+              onClick={() => setViewMode("unified")}
+              className={`rounded px-1.5 py-0.5 ${
+                viewMode === "unified"
+                  ? "bg-indigo-600 text-white"
+                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              合并视图
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("split")}
+              className={`rounded px-1.5 py-0.5 ${
+                viewMode === "split"
+                  ? "bg-indigo-600 text-white"
+                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              左右对比
+            </button>
           </div>
-        ))}
-        {newLines.map((line, i) => (
-          <div key={`new-${i}`} className="bg-emerald-950/35 px-1.5 text-emerald-300">
-            + {line}
-          </div>
-        ))}
+          <CopyButton text={newText} label="复制新内容" />
+        </div>
       </div>
+
+      {viewMode === "unified" ? (
+        <div className="max-h-72 overflow-auto py-1.5 text-[11px] leading-5">
+          {oldLines.map((line, i) => (
+            <div
+              key={`old-${i}`}
+              className="flex bg-[var(--diff-del-bg)] px-2 text-[var(--diff-del-text)]"
+            >
+              <span className="w-8 shrink-0 select-none text-right pr-2 opacity-50">
+                {i + 1}
+              </span>
+              <span className="w-4 shrink-0 select-none">-</span>
+              <span className="whitespace-pre-wrap break-all">{line}</span>
+            </div>
+          ))}
+          {newLines.map((line, i) => (
+            <div
+              key={`new-${i}`}
+              className="flex bg-[var(--diff-add-bg)] px-2 text-[var(--diff-add-text)]"
+            >
+              <span className="w-8 shrink-0 select-none text-right pr-2 opacity-50">
+                {i + 1}
+              </span>
+              <span className="w-4 shrink-0 select-none">+</span>
+              <span className="whitespace-pre-wrap break-all">{line}</span>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="grid max-h-72 grid-cols-2 divide-x divide-[var(--border-subtle)] overflow-auto text-[11px] leading-5">
+          <div className="overflow-x-auto py-1.5">
+            {oldLines.length === 0 ? (
+              <div className="px-3 py-4 text-center font-sans text-[var(--text-muted)]">
+                (新文件 / 无旧内容)
+              </div>
+            ) : (
+              oldLines.map((line, i) => (
+                <div
+                  key={`split-old-${i}`}
+                  className="flex bg-[var(--diff-del-bg)] px-2 text-[var(--diff-del-text)]"
+                >
+                  <span className="w-7 shrink-0 select-none pr-2 text-right opacity-50">
+                    {i + 1}
+                  </span>
+                  <span className="whitespace-pre-wrap break-all">{line}</span>
+                </div>
+              ))
+            )}
+          </div>
+          <div className="overflow-x-auto py-1.5">
+            {newLines.map((line, i) => (
+              <div
+                key={`split-new-${i}`}
+                className="flex bg-[var(--diff-add-bg)] px-2 text-[var(--diff-add-text)]"
+              >
+                <span className="w-7 shrink-0 select-none pr-2 text-right opacity-50">
+                  {i + 1}
+                </span>
+                <span className="whitespace-pre-wrap break-all">{line}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
-export const ToolCard: React.FC<{ tool: ToolCallData }> = ({ tool }) => {
+/**
+ * Try to extract delegation info (sub_session_id, agent_id, prompt, final_response)
+ * from a tool call if it is a Loopback MCP `delegate_task` call.
+ */
+function parseDelegationDetails(
+  tool: ToolCallData,
+  parentSession: SessionSnapshot | undefined,
+  sessions: Record<string, SessionSnapshot>
+): {
+  isDelegation: boolean;
+  targetAgentId?: string;
+  delegatedPrompt?: string;
+  subSessionId?: string;
+  finalResponse?: string;
+  matchedChild?: SessionSnapshot;
+} {
+  const titleLower = (tool.title ?? "").toLowerCase();
+  const nameLower = (tool.name ?? "").toLowerCase();
+  let isDelegation =
+    titleLower.includes("delegate_task") || nameLower.includes("delegate_task");
+
+  let targetAgentId: string | undefined;
+  let delegatedPrompt: string | undefined;
+  let subSessionId: string | undefined;
+  let finalResponse: string | undefined;
+
+  if (tool.rawInput && typeof tool.rawInput === "object") {
+    const inp = tool.rawInput as Record<string, unknown>;
+    if (typeof inp.agent_id === "string") {
+      targetAgentId = inp.agent_id;
+      isDelegation = true;
+    }
+    if (typeof inp.prompt === "string") {
+      delegatedPrompt = inp.prompt;
+    }
+    if (typeof inp.sub_session_id === "string") {
+      subSessionId = inp.sub_session_id;
+    }
+  }
+
+  // Also check content text or rawOutput for {"sub_session_id": "...", "final_response": "..."}
+  const inspectResultJson = (val: unknown) => {
+    if (!val) return;
+    if (typeof val === "string") {
+      try {
+        const parsed = JSON.parse(val) as Record<string, unknown>;
+        if (typeof parsed.sub_session_id === "string") {
+          subSessionId = parsed.sub_session_id;
+          isDelegation = true;
+        }
+        if (typeof parsed.final_response === "string") {
+          finalResponse = parsed.final_response;
+        }
+      } catch {
+        // not JSON
+      }
+    } else if (typeof val === "object") {
+      const obj = val as Record<string, unknown>;
+      if (typeof obj.sub_session_id === "string") {
+        subSessionId = obj.sub_session_id;
+        isDelegation = true;
+      }
+      if (typeof obj.final_response === "string") {
+        finalResponse = obj.final_response;
+      }
+    }
+  };
+
+  inspectResultJson(tool.rawOutput);
+  for (const item of tool.content ?? []) {
+    if (item.type === "content" && item.content && typeof item.content === "object") {
+      const textVal = (item.content as { text?: unknown }).text;
+      if (typeof textVal === "string") {
+        inspectResultJson(textVal);
+      }
+    }
+  }
+
+  let matchedChild: SessionSnapshot | undefined;
+  if (subSessionId && sessions[subSessionId]) {
+    matchedChild = sessions[subSessionId];
+  } else if (isDelegation && parentSession) {
+    // Match by targetAgentId among parent's children, or pick the latest child
+    const children = parentSession.child_tab_ids
+      .map((id) => sessions[id])
+      .filter((c): c is SessionSnapshot => Boolean(c));
+    if (targetAgentId) {
+      matchedChild =
+        children.find((c) => c.agent_id === targetAgentId) ?? children[children.length - 1];
+    } else if (children.length === 1) {
+      matchedChild = children[0];
+    }
+  }
+
+  return {
+    isDelegation,
+    targetAgentId,
+    delegatedPrompt,
+    subSessionId: subSessionId ?? matchedChild?.tab_id,
+    finalResponse,
+    matchedChild,
+  };
+}
+
+export const ToolCard: React.FC<{ tool: ToolCallData; sessionTabId?: string }> = ({
+  tool,
+  sessionTabId,
+}) => {
+  const { state, selectTab, openInSplit, setApprovalCenterOpen } = useHub();
   const [expanded, setExpanded] = useState(false);
+
+  const parentSession = sessionTabId ? state.sessions[sessionTabId] : undefined;
+  const delegation = useMemo(
+    () => parseDelegationDetails(tool, parentSession, state.sessions),
+    [tool, parentSession, state.sessions]
+  );
 
   const statusColor =
     tool.status === "completed"
-      ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+      ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border-emerald-500/30"
       : tool.status === "failed"
-        ? "bg-rose-500/15 text-rose-300 border-rose-500/30"
+        ? "bg-rose-500/15 text-rose-600 dark:text-rose-300 border-rose-500/30"
         : tool.status === "in_progress"
-          ? "bg-sky-500/15 text-sky-300 border-sky-500/30"
-          : "bg-slate-700/40 text-slate-300 border-slate-600/40";
+          ? "bg-sky-500/15 text-sky-600 dark:text-sky-300 border-sky-500/30"
+          : "bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-default)]";
 
   const hasDiff = (tool.content ?? []).some((c) => c.type === "diff");
+  const childSession = delegation.matchedChild;
+  const childPendingCount = childSession
+    ? (state.pendingPermissions[childSession.tab_id] ?? []).length
+    : 0;
+  const childTimeline = childSession ? (state.timelines[childSession.tab_id] ?? []) : [];
+  const latestChildAssistant = [...childTimeline]
+    .reverse()
+    .find((item) => item.kind === "assistant");
 
   return (
-    <div className="rounded-lg border border-slate-800 bg-slate-900/70 text-sm">
+    <div
+      className={`hmux-elevated overflow-hidden rounded-xl border text-sm transition-all ${
+        delegation.isDelegation
+          ? "border-indigo-500/40 bg-indigo-500/[0.04]"
+          : "border-[var(--border-default)]"
+      }`}
+    >
+      {/* Header Row */}
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left hover:bg-slate-800/40"
+        className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-[var(--bg-surface)]"
       >
         <div className="flex min-w-0 items-center gap-2">
-          <span className="text-xs text-slate-500">{expanded ? "▾" : "▸"}</span>
-          <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[11px] font-mono text-slate-300">
-            {tool.kind ?? "tool"}
+          <span className="text-[var(--text-muted)]">
+            {expanded ? <IconChevronDown size={14} /> : <IconChevronRight size={14} />}
           </span>
-          <span className="truncate font-medium text-slate-200">{tool.title}</span>
+
+          {delegation.isDelegation ? (
+            <span className="inline-flex items-center gap-1 rounded-md bg-indigo-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-indigo-600 dark:text-indigo-300">
+              <IconNetwork size={12} />
+              <span>MCP · delegate_task</span>
+            </span>
+          ) : (
+            <span className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+              {tool.kind ?? "tool"}
+            </span>
+          )}
+
+          <span className="truncate font-medium text-[var(--text-primary)]">{tool.title}</span>
+
           {hasDiff && (
-            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-600 dark:text-amber-300">
               DIFF
             </span>
           )}
         </div>
-        <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[11px] ${statusColor}`}>
+
+        <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${statusColor}`}>
           {tool.status ?? "pending"}
         </span>
       </button>
 
+      {/* Embedded Sub-Agent Collaboration Card if this is a delegation tool call */}
+      {delegation.isDelegation && (
+        <div className="border-t border-indigo-500/25 bg-[var(--bg-panel-alt)] px-3.5 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="font-semibold text-indigo-600 dark:text-indigo-300">
+                ↳ 委派子代理: {childSession?.agent_name ?? delegation.targetAgentId ?? "Sub-Agent"}
+              </span>
+              {childSession && <StatusPill status={childSession.status} />}
+              {childSession?.sub_agent_mode && (
+                <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-600 dark:text-amber-300">
+                  {childSession.sub_agent_mode}
+                </span>
+              )}
+            </div>
+
+            {childSession && (
+              <div className="flex items-center gap-1.5">
+                {childPendingCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setApprovalCenterOpen(true)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2 py-1 text-[11px] font-semibold text-slate-950 shadow-xs hover:bg-amber-400"
+                  >
+                    <IconShieldAlert size={12} />
+                    <span>审批子代理 ({childPendingCount})</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => openInSplit(childSession.tab_id)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-600 transition-colors hover:bg-indigo-500/25 dark:text-indigo-300"
+                >
+                  <IconColumns size={12} />
+                  <span>分屏并列查看</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => selectTab(childSession.tab_id, "primary")}
+                  className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
+                >
+                  切换查看
+                </button>
+              </div>
+            )}
+          </div>
+
+          {delegation.delegatedPrompt && (
+            <div className="mt-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-2.5 py-1.5 text-[var(--text-secondary)]">
+              <span className="mr-1.5 font-medium text-[var(--text-muted)]">委派指令:</span>
+              <span className="line-clamp-2">{delegation.delegatedPrompt}</span>
+            </div>
+          )}
+
+          {(delegation.finalResponse ||
+            (latestChildAssistant && latestChildAssistant.kind === "assistant")) && (
+            <div className="mt-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-2.5 py-1.5 text-[var(--text-secondary)]">
+              <div className="mb-0.5 text-[10px] font-medium text-[var(--text-muted)]">
+                子代理实时输出预览:
+              </div>
+              <div className="line-clamp-3 whitespace-pre-wrap text-[11px]">
+                {delegation.finalResponse ??
+                  (latestChildAssistant && latestChildAssistant.kind === "assistant"
+                    ? latestChildAssistant.text
+                    : "")}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Expanded Details or Diff Content */}
       {(expanded || hasDiff) && (
-        <div className="border-t border-slate-800/80 px-3 py-2.5 text-xs text-slate-300 space-y-2">
+        <div className="space-y-2.5 border-t border-[var(--border-subtle)] bg-[var(--bg-panel-alt)] px-3.5 py-2.5 text-xs text-[var(--text-secondary)]">
           {tool.locations && tool.locations.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
               {tool.locations.map((loc, idx) => (
                 <span
                   key={idx}
-                  className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-slate-300"
+                  className="rounded border border-[var(--border-default)] bg-[var(--bg-panel)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]"
                 >
                   {loc.path}
                   {loc.line ? `:${loc.line}` : ""}
@@ -101,14 +444,19 @@ export const ToolCard: React.FC<{ tool: ToolCallData }> = ({ tool }) => {
             }
             if (item.type === "content" && item.content && typeof item.content === "object") {
               const block = item.content as { text?: string };
-              if (block.text) {
+              if (block.text && expanded) {
                 return (
-                  <pre
-                    key={idx}
-                    className="max-h-48 overflow-auto rounded bg-slate-950 p-2 font-mono text-[11px] text-slate-300"
-                  >
-                    {block.text}
-                  </pre>
+                  <div key={idx} className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                        Content Output
+                      </span>
+                      <CopyButton text={block.text} />
+                    </div>
+                    <pre className="max-h-52 overflow-auto rounded-lg border border-[var(--border-default)] bg-[var(--bg-code)] p-2.5 font-mono text-[11px] text-slate-200">
+                      {block.text}
+                    </pre>
+                  </div>
                 );
               }
             }
@@ -116,18 +464,28 @@ export const ToolCard: React.FC<{ tool: ToolCallData }> = ({ tool }) => {
           })}
 
           {expanded && tool.rawInput !== undefined && tool.rawInput !== null && (
-            <div>
-              <div className="mb-1 text-[11px] text-slate-500">Input</div>
-              <pre className="max-h-40 overflow-auto rounded bg-slate-950 p-2 font-mono text-[11px] text-slate-400">
+            <div className="space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                  Input Arguments
+                </span>
+                <CopyButton text={JSON.stringify(tool.rawInput, null, 2)} />
+              </div>
+              <pre className="max-h-44 overflow-auto rounded-lg border border-[var(--border-default)] bg-[var(--bg-code)] p-2.5 font-mono text-[11px] text-slate-300">
                 {JSON.stringify(tool.rawInput, null, 2)}
               </pre>
             </div>
           )}
 
           {expanded && tool.rawOutput !== undefined && tool.rawOutput !== null && (
-            <div>
-              <div className="mb-1 text-[11px] text-slate-500">Output</div>
-              <pre className="max-h-40 overflow-auto rounded bg-slate-950 p-2 font-mono text-[11px] text-slate-400">
+            <div className="space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                  Raw Output
+                </span>
+                <CopyButton text={JSON.stringify(tool.rawOutput, null, 2)} />
+              </div>
+              <pre className="max-h-44 overflow-auto rounded-lg border border-[var(--border-default)] bg-[var(--bg-code)] p-2.5 font-mono text-[11px] text-slate-300">
                 {JSON.stringify(tool.rawOutput, null, 2)}
               </pre>
             </div>

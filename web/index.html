@@ -3,12 +3,32 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark" />
     <meta
       name="description"
-      content="Hmux V0.1 — local ACP agent multiplexer console"
+      content="Hmux V0.1 — Local ACP Agent Multiplexer Workbench"
     />
-    <title>Hmux · Local ACP Console</title>
+    <title>Hmux · Local ACP Multiplexer</title>
+    <script>
+      (function () {
+        try {
+          var mode = localStorage.getItem("hmux.theme") || "dark";
+          var isDark =
+            mode === "dark" ||
+            (mode === "system" &&
+              window.matchMedia("(prefers-color-scheme: dark)").matches);
+          var root = document.documentElement;
+          if (isDark) {
+            root.classList.add("dark");
+            root.classList.remove("light");
+            root.style.colorScheme = "dark";
+          } else {
+            root.classList.add("light");
+            root.classList.remove("dark");
+            root.style.colorScheme = "light";
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

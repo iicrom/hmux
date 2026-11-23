@@ -6,6 +6,10 @@ export type TabStatus =
   | "error"
   | "closed";
 
+export type ThemeMode = "dark" | "light" | "system";
+export type ResolvedTheme = "dark" | "light";
+export type PaneTarget = "primary" | "secondary";
+
 export interface AgentInfo {
   id: string;
   name: string;
@@ -163,6 +167,13 @@ export interface PermissionRequestPayload {
   is_read_only_subagent: boolean;
 }
 
+export interface PendingPermissionItem {
+  tabId: string;
+  session: SessionSnapshot | undefined;
+  parentSession: SessionSnapshot | undefined;
+  request: PermissionRequestPayload;
+}
+
 export type TimelineItem =
   | {
       id: string;
@@ -193,6 +204,15 @@ export type TimelineItem =
       kind: "plan";
       entries: PlanEntry[];
       markdown?: string;
+      timestamp: number;
+    }
+  | {
+      id: string;
+      kind: "subagent";
+      childTabId: string;
+      agentId: string;
+      agentName: string;
+      subAgentMode: string | null;
       timestamp: number;
     };
 
