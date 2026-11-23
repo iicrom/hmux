@@ -47,11 +47,11 @@ impl Default for HubConfig {
                     env: HashMap::new(),
                 },
                 AgentDefinition {
-                    id: "gemini".to_string(),
-                    name: "Gemini CLI".to_string(),
+                    id: "agy".to_string(),
+                    name: "Antigravity CLI".to_string(),
                     description: "擅长超大上下文代码库分析、文档阅读与方案评审".to_string(),
-                    command: "/usr/local/bin/gemini".to_string(),
-                    args: vec!["--acp".to_string()],
+                    command: "agy".to_string(),
+                    args: vec!["acp".to_string()],
                     env: HashMap::new(),
                 },
                 AgentDefinition {
@@ -245,7 +245,7 @@ mod tests {
             r#"{
                 "collaboration": {
                     "enabled": true,
-                    "allowedSubAgents": ["gemini", "codex"],
+                    "allowedSubAgents": ["agy", "codex"],
                     "maxDepth": 5,
                     "maxFanOut": 4,
                     "subAgentMode": "read-only"
@@ -260,7 +260,7 @@ mod tests {
         assert_eq!(cfg.max_fan_out, 4);
         assert_eq!(
             cfg.allowed_sub_agents,
-            Some(vec!["gemini".to_string(), "codex".to_string()])
+            Some(vec!["agy".to_string(), "codex".to_string()])
         );
     }
 
@@ -306,12 +306,12 @@ mod tests {
             .into_iter()
             .map(|a| a.id.as_str())
             .collect();
-        assert_eq!(allowed_ids, vec!["gemini", "codex"]);
+        assert_eq!(allowed_ids, vec!["agy", "codex"]);
 
         // Explicit list => filters and still prevents cycles
         let explicit_cfg = CollaborationConfig {
             enabled: true,
-            allowed_sub_agents: Some(vec!["claude".to_string(), "gemini".to_string()]),
+            allowed_sub_agents: Some(vec!["claude".to_string(), "agy".to_string()]),
             ..Default::default()
         };
         let allowed_ids: Vec<&str> = explicit_cfg
@@ -319,7 +319,7 @@ mod tests {
             .into_iter()
             .map(|a| a.id.as_str())
             .collect();
-        assert_eq!(allowed_ids, vec!["gemini"]);
+        assert_eq!(allowed_ids, vec!["agy"]);
     }
 
     #[test]

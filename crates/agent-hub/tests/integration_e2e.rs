@@ -564,9 +564,9 @@ async fn phase4_collaboration_mcp_relay_and_anti_recursion() {
     env_codex.insert("MOCK_LOG_DIR".to_string(), log_dir.display().to_string());
     env_codex.insert("MOCK_AGENT_TAG".to_string(), "codex".to_string());
 
-    let mut env_gemini = HashMap::new();
-    env_gemini.insert("MOCK_LOG_DIR".to_string(), log_dir.display().to_string());
-    env_gemini.insert("MOCK_AGENT_TAG".to_string(), "gemini".to_string());
+    let mut env_agy = HashMap::new();
+    env_agy.insert("MOCK_LOG_DIR".to_string(), log_dir.display().to_string());
+    env_agy.insert("MOCK_AGENT_TAG".to_string(), "agy".to_string());
 
     let agents = vec![
         AgentDefinition {
@@ -586,12 +586,12 @@ async fn phase4_collaboration_mcp_relay_and_anti_recursion() {
             env: env_codex,
         },
         AgentDefinition {
-            id: "gemini".to_string(),
-            name: "Gemini CLI".to_string(),
+            id: "agy".to_string(),
+            name: "Antigravity CLI".to_string(),
             description: "Analyzer".to_string(),
             command: script.display().to_string(),
             args: vec![],
-            env: env_gemini,
+            env: env_agy,
         },
     ];
 
@@ -728,17 +728,17 @@ async fn phase4_collaboration_mcp_relay_and_anti_recursion() {
     let child_delegate_attempt = client
         .post(format!("{base_url}/internal/mcp/delegate"))
         .header("X-Hub-Token", &child_token)
-        .json(&json!({ "agent_id": "gemini", "prompt": "try escalate" }))
+        .json(&json!({ "agent_id": "agy", "prompt": "try escalate" }))
         .send()
         .await
         .unwrap();
     assert_eq!(child_delegate_attempt.status(), reqwest::StatusCode::FORBIDDEN);
 
-    // Allowlist check: root delegating to non-whitelisted "gemini" MUST return 403
+    // Allowlist check: root delegating to non-whitelisted "agy" MUST return 403
     let disallowed_attempt = client
         .post(format!("{base_url}/internal/mcp/delegate"))
         .header("X-Hub-Token", &root_token)
-        .json(&json!({ "agent_id": "gemini", "prompt": "not allowed" }))
+        .json(&json!({ "agent_id": "agy", "prompt": "not allowed" }))
         .send()
         .await
         .unwrap();

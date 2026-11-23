@@ -7,7 +7,7 @@
 ## 1. 项目定位与 V0.1 严格边界
 
 ### 1.1 核心目标
-构建一个基于 **Rust ACP SDK** 的本地多 Agent 聚合网关与单窗口控制台（Local ACP Multiplexer），将用户本机已安装的各类 ACP 编程 Agent（Claude Code、Gemini CLI、Codex CLI、OpenCode 等）统一收纳至同一前端界面中并行运行，并通过**方案 A（项目级按需动态注入 Loopback MCP）**支持受控的子 Agent 协作。
+构建一个基于 **Rust ACP SDK** 的本地多 Agent 聚合网关与单窗口控制台（Local ACP Multiplexer），将用户本机已安装的各类 ACP 编程 Agent（Claude Code、Antigravity CLI、Codex CLI、OpenCode 等）统一收纳至同一前端界面中并行运行，并通过**方案 A（项目级按需动态注入 Loopback MCP）**支持受控的子 Agent 协作。
 
 ### 1.2 V0.1 核心范围（In-Scope）
 * **单二进制双模式 Rust 服务（`agent-hub`）**：
@@ -80,11 +80,11 @@ agent-hub/
       "env": {}
     },
     {
-      "id": "gemini",
-      "name": "Gemini CLI",
+      "id": "agy",
+      "name": "Antigravity CLI",
       "description": "擅长超大上下文代码库分析、文档阅读与方案评审",
-      "command": "/usr/local/bin/gemini",
-      "args": ["--acp"],
+      "command": "agy",
+      "args": ["acp"],
       "env": {}
     },
     {
@@ -106,7 +106,7 @@ agent-hub/
 {
   "collaboration": {
     "enabled": true,
-    "allowedSubAgents": ["gemini", "codex"],
+    "allowedSubAgents": ["agy", "codex"],
     "maxDepth": 1,
     "maxFanOut": 3,
     "subAgentMode": "read-only"
