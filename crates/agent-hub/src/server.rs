@@ -4,7 +4,7 @@ use crate::manager::SessionManager;
 use crate::protocol::{
     AgentUpsertRequest, CreateSessionRequest, FsBreadcrumb, FsBrowseEntry, FsBrowseResponse,
     FsMkdirRequest, FsRootShortcut, InternalDelegateRequest, InternalDelegateStreamItem,
-    PermissionDecisionRequest, ProjectCheckResponse, SendPromptRequest,
+    PermissionDecisionRequest, ProjectCheckResponse, SendPromptRequest, SetConfigOptionRequest,
 };
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket};
@@ -40,6 +40,7 @@ pub fn build_router(manager: Arc<SessionManager>, web_dir: Option<PathBuf>) -> R
         .route("/api/sessions/{tab_id}", delete(close_session))
         .route("/api/sessions/{tab_id}/events", get(get_session_events))
         .route("/api/sessions/{tab_id}/prompt", post(send_prompt))
+        .route("/api/sessions/{tab_id}/config", post(set_session_config))
         .route("/api/sessions/{tab_id}/cancel", post(cancel_session))
         .route("/api/permissions/{request_id}", post(resolve_permission))
         .route("/ws", get(ws_handler))
@@ -535,6 +536,40 @@ async fn send_prompt(
                 StatusCode::NOT_FOUND
             } else if msg.contains("cannot accept a prompt") {
                 StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            Err(json_error(status, msg))
+        }
+    }
+}
+
+async fn set_session_config(
+    State(state): State<AppState>,
+    Path(tab_id): Path<String>,
+    Json(req): Json<SetConfigOptionRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let config_id = req.config_id.trim().to_string();
+    if config_id.is_empty() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "config_id cannot be empty",
+        ));
+    }
+    match state
+        .manager
+        .set_config_option(&tab_id, config_id, req.value.into())
+        .await
+    {
+        Ok(config_options) => Ok(Json(json!({ "config_options": config_options }))),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else if msg.contains("is not active") {
+                StatusCode::CONFLICT
+            } else if msg.contains("Failed to set config option") {
+                StatusCode::BAD_REQUEST
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
             };

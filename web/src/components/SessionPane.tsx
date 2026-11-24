@@ -19,6 +19,12 @@ import {
   IconX,
 } from "./Icons";
 import { PermissionBar } from "./PermissionBar";
+import {
+  SessionConfigBar,
+  findEffortOption,
+  findModelOption,
+  findOptionDisplayName,
+} from "./SessionConfigBar";
 import { StatusDot, StatusPill } from "./StatusBadge";
 
 export const SessionPane: React.FC<{
@@ -180,6 +186,12 @@ export const SessionPane: React.FC<{
     session.status === "running" || session.status === "waiting_permission";
 
   const agentDef = state.agents.find((a) => a.id === session.agent_id);
+  const activeModelLabel = findOptionDisplayName(
+    findModelOption(session.config_options)
+  );
+  const activeEffortLabel = findOptionDisplayName(
+    findEffortOption(session.config_options)
+  );
   const contextWindow = session.context_window ?? agentDef?.context_window ?? null;
   const contextUsed =
     session.context_used ??
@@ -228,6 +240,20 @@ export const SessionPane: React.FC<{
           </span>
 
           <StatusPill status={session.status} />
+
+          {activeModelLabel && (
+            <span
+              className="hidden items-center gap-1 rounded-md border border-indigo-500/25 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-600 md:inline-flex dark:text-indigo-300"
+              title={`当前模型: ${activeModelLabel}${
+                activeEffortLabel ? ` · Effort: ${activeEffortLabel}` : ""
+              }`}
+            >
+              <span className="max-w-[160px] truncate">{activeModelLabel}</span>
+              {activeEffortLabel && (
+                <span className="opacity-75">· {activeEffortLabel}</span>
+              )}
+            </span>
+          )}
 
           {/* Parent Session Breadcrumb if this is a sub-agent */}
           {parentSession ? (
@@ -581,6 +607,8 @@ export const SessionPane: React.FC<{
 
       {/* Prompt Input Composer */}
       <div className="hmux-panel border-t px-4 py-3">
+        <SessionConfigBar session={session} onError={setSendError} />
+
         {sendError && (
           <div className="mb-2 flex items-center justify-between rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-500">
             <span>{sendError}</span>

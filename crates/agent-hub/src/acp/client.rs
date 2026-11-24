@@ -5,7 +5,8 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     CancelNotification, ClientCapabilities, ContentBlock, EnvVariable, InitializeRequest,
     McpServer, McpServerStdio, NewSessionRequest, PromptRequest, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SessionNotification, StopReason,
+    RequestPermissionRequest, RequestPermissionResponse, SessionConfigId, SessionConfigOption,
+    SessionConfigOptionValue, SessionNotification, SetSessionConfigOptionRequest, StopReason,
     TextContent,
 };
 use agent_client_protocol::{Agent, ByteStreams, Client};
@@ -27,18 +28,34 @@ pub enum TurnEvent {
     Heartbeat(String),
 }
 
+#[derive(Debug, Clone)]
+pub struct SessionInitInfo {
+    pub acp_session_id: String,
+    pub config_options: Vec<SessionConfigOption>,
+}
+
 pub enum AgentCommand {
     Prompt {
         text: String,
         observer: Option<TurnObserver>,
         reply: oneshot::Sender<Result<StopReason, String>>,
     },
+    SetConfigOption {
+        config_id: String,
+        value: SessionConfigOptionValue,
+        reply: oneshot::Sender<Result<Vec<SessionConfigOption>, String>>,
+    },
     Cancel,
     Close,
 }
 
 pub trait SessionCallbacks: Send + Sync + 'static {
-    fn on_initialized(&self, tab_id: &str, acp_session_id: String);
+    fn on_initialized(
+        &self,
+        tab_id: &str,
+        acp_session_id: String,
+        config_options: Vec<SessionConfigOption>,
+    );
     fn on_status(
         &self,
         tab_id: &str,
@@ -78,7 +95,7 @@ pub struct RunningSessionHandle {
     pub child: Arc<tokio::sync::Mutex<tokio::process::Child>>,
     pub cmd_tx: mpsc::Sender<AgentCommand>,
     pub close_notify: Arc<Notify>,
-    pub init_rx: oneshot::Receiver<Result<String, String>>,
+    pub init_rx: oneshot::Receiver<Result<SessionInitInfo, String>>,
 }
 
 /// Spawn the ACP agent subprocess, connect via `agent_client_protocol::Client.v1()`,
@@ -97,7 +114,7 @@ pub async fn start_acp_session(
     let child = spawned.child.clone();
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<AgentCommand>(32);
     let close_notify = Arc::new(Notify::new());
-    let (init_tx, init_rx) = oneshot::channel::<Result<String, String>>();
+    let (init_tx, init_rx) = oneshot::channel::<Result<SessionInitInfo, String>>();
 
     let active_observer: Arc<Mutex<Option<TurnObserver>>> = Arc::new(Mutex::new(None));
 
@@ -200,9 +217,17 @@ pub async fn start_acp_session(
                 };
 
                 let acp_session_id = new_resp.session_id.clone();
-                cb_conn.on_initialized(&tab_conn, acp_session_id.to_string());
+                let config_options = new_resp.config_options.unwrap_or_default();
+                cb_conn.on_initialized(
+                    &tab_conn,
+                    acp_session_id.to_string(),
+                    config_options.clone(),
+                );
                 if let Some(tx) = init_tx_opt.take() {
-                    let _ = tx.send(Ok(acp_session_id.to_string()));
+                    let _ = tx.send(Ok(SessionInitInfo {
+                        acp_session_id: acp_session_id.to_string(),
+                        config_options,
+                    }));
                 }
                 cb_conn.on_status(&tab_conn, TabStatus::Idle, None, None, None);
 
@@ -253,6 +278,37 @@ pub async fn start_acp_session(
                                         *observer_conn.lock().await = None;
                                         let msg = format!("Failed to dispatch prompt: {err}");
                                         cb_conn.on_status(&tab_conn, TabStatus::Error, Some(msg), None, None);
+                                    }
+                                }
+                                Some(AgentCommand::SetConfigOption {
+                                    config_id,
+                                    value,
+                                    reply,
+                                }) => {
+                                    let req = SetSessionConfigOptionRequest::new(
+                                        acp_session_id.clone(),
+                                        SessionConfigId::new(config_id),
+                                        value,
+                                    );
+                                    let sent = cx.send_request(req);
+                                    let spawn_res = cx.spawn(async move {
+                                        match sent.block_task().await {
+                                            Ok(resp) => {
+                                                let _ = reply.send(Ok(resp.config_options));
+                                            }
+                                            Err(err) => {
+                                                let _ = reply.send(Err(format!(
+                                                    "Failed to set config option: {err}"
+                                                )));
+                                            }
+                                        }
+                                        Ok(())
+                                    });
+                                    if let Err(err) = spawn_res {
+                                        tracing::warn!(
+                                            tab_id = %tab_conn,
+                                            "Failed to dispatch set_config_option: {err}"
+                                        );
                                     }
                                 }
                                 Some(AgentCommand::Cancel) => {

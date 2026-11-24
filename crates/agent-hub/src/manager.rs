@@ -1,5 +1,6 @@
 use crate::acp::client::{
-    AgentCommand, SessionCallbacks, SessionLaunchParams, TurnEvent, TurnObserver, start_acp_session,
+    AgentCommand, SessionCallbacks, SessionInitInfo, SessionLaunchParams, TurnEvent, TurnObserver,
+    start_acp_session,
 };
 use crate::acp::process::{AgentProcessSpec, terminate_process_tree};
 use crate::config::{
@@ -12,7 +13,7 @@ use crate::protocol::{
 };
 use agent_client_protocol::v1::schema::{
     PermissionOptionId, RequestPermissionOutcome, RequestPermissionRequest,
-    SelectedPermissionOutcome, SessionNotification,
+    SelectedPermissionOutcome, SessionConfigOption, SessionConfigOptionValue, SessionNotification,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -50,6 +51,7 @@ struct SessionNode {
     context_window: Option<u64>,
     session_cost: Option<SessionCost>,
     token_usage: Option<TokenUsageBreakdown>,
+    config_options: Vec<SessionConfigOption>,
     child: Option<Arc<Mutex<Child>>>,
     cmd_tx: Option<mpsc::Sender<AgentCommand>>,
     close_notify: Option<Arc<Notify>>,
@@ -76,6 +78,7 @@ impl SessionNode {
             context_window: self.context_window,
             session_cost: self.session_cost.clone(),
             token_usage: self.token_usage.clone(),
+            config_options: self.config_options.clone(),
         }
     }
 }
@@ -97,6 +100,7 @@ enum ManagerCallbackMsg {
     Initialized {
         tab_id: String,
         acp_session_id: String,
+        config_options: Vec<SessionConfigOption>,
     },
     Status {
         tab_id: String,
@@ -160,10 +164,12 @@ impl SessionManager {
             ManagerCallbackMsg::Initialized {
                 tab_id,
                 acp_session_id,
+                config_options,
             } => {
                 let mut sessions = self.sessions.write().await;
                 if let Some(node) = sessions.get_mut(&tab_id) {
                     node.acp_session_id = Some(acp_session_id);
+                    node.config_options = config_options;
                     if node.status == TabStatus::Starting {
                         node.status = TabStatus::Idle;
                     }
@@ -176,7 +182,14 @@ impl SessionManager {
                 stop_reason,
                 usage,
             } => {
-                let (parent_tab_id, acp_session_id, context_used, context_window, token_usage) = {
+                let (
+                    parent_tab_id,
+                    acp_session_id,
+                    context_used,
+                    context_window,
+                    token_usage,
+                    config_options,
+                ) = {
                     let mut sessions = self.sessions.write().await;
                     if let Some(node) = sessions.get_mut(&tab_id) {
                         node.status = status;
@@ -194,6 +207,7 @@ impl SessionManager {
                             node.context_used,
                             node.context_window,
                             node.token_usage.clone(),
+                            node.config_options.clone(),
                         )
                     } else {
                         return;
@@ -211,6 +225,7 @@ impl SessionManager {
                         "context_used": context_used,
                         "context_window": context_window,
                         "token_usage": token_usage,
+                        "config_options": config_options,
                     }),
                 ))
                 .await;
@@ -219,22 +234,31 @@ impl SessionManager {
                 let parent_tab_id = {
                     let mut sessions = self.sessions.write().await;
                     if let Some(node) = sessions.get_mut(&tab_id) {
-                        if let Some(update) = raw_json.get("update")
-                            && update.get("sessionUpdate").and_then(|v| v.as_str())
-                                == Some("usage_update")
-                        {
-                            if let Some(used) = update.get("used").and_then(|v| v.as_u64()) {
-                                node.context_used = Some(used);
-                            }
-                            if let Some(size) = update.get("size").and_then(|v| v.as_u64())
-                                && size > 0
+                        if let Some(update) = raw_json.get("update") {
+                            let update_kind =
+                                update.get("sessionUpdate").and_then(|v| v.as_str());
+                            if update_kind == Some("usage_update") {
+                                if let Some(used) = update.get("used").and_then(|v| v.as_u64()) {
+                                    node.context_used = Some(used);
+                                }
+                                if let Some(size) = update.get("size").and_then(|v| v.as_u64())
+                                    && size > 0
+                                {
+                                    node.context_window = Some(size);
+                                }
+                                if let Some(cost_val) = update.get("cost")
+                                    && let Ok(cost) =
+                                        serde_json::from_value::<SessionCost>(cost_val.clone())
+                                {
+                                    node.session_cost = Some(cost);
+                                }
+                            } else if update_kind == Some("config_option_update")
+                                && let Some(opts_val) = update.get("configOptions")
+                                && let Ok(opts) = serde_json::from_value::<Vec<SessionConfigOption>>(
+                                    opts_val.clone(),
+                                )
                             {
-                                node.context_window = Some(size);
-                            }
-                            if let Some(cost_val) = update.get("cost")
-                                && let Ok(cost) = serde_json::from_value::<SessionCost>(cost_val.clone())
-                            {
-                                node.session_cost = Some(cost);
+                                node.config_options = opts;
                             }
                         }
                         node.parent_tab_id.clone()
@@ -574,6 +598,7 @@ impl SessionManager {
             context_window: agent.context_window,
             session_cost: None,
             token_usage: None,
+            config_options: Vec::new(),
             child: Some(handle.child),
             cmd_tx: Some(handle.cmd_tx),
             close_notify: Some(handle.close_notify),
@@ -613,13 +638,17 @@ impl SessionManager {
         };
 
         match tokio::time::timeout(wait_budget, &mut init_rx).await {
-            Ok(Ok(Ok(acp_session_id))) => {
+            Ok(Ok(Ok(SessionInitInfo {
+                acp_session_id,
+                config_options,
+            }))) => {
                 let snapshot = {
                     let mut sessions = self.sessions.write().await;
                     let node = sessions
                         .get_mut(&tab_id)
                         .context("Session disappeared during startup")?;
                     node.acp_session_id = Some(acp_session_id);
+                    node.config_options = config_options;
                     if node.status == TabStatus::Starting {
                         node.status = TabStatus::Idle;
                     }
@@ -645,10 +674,14 @@ impl SessionManager {
                 let parent_bg = parent_tab_id.clone();
                 tokio::spawn(async move {
                     match init_rx.await {
-                        Ok(Ok(acp_session_id)) => {
+                        Ok(Ok(SessionInitInfo {
+                            acp_session_id,
+                            config_options,
+                        })) => {
                             let mut sessions = mgr.sessions.write().await;
                             if let Some(node) = sessions.get_mut(&tab_bg) {
                                 node.acp_session_id = Some(acp_session_id);
+                                node.config_options = config_options;
                                 if node.status == TabStatus::Starting {
                                     node.status = TabStatus::Idle;
                                 }
@@ -743,6 +776,68 @@ impl SessionManager {
             .await
             .map_err(|_| anyhow::anyhow!("Session '{tab_id}' command loop closed"))?;
         Ok(())
+    }
+
+    /// Update an ACP session configuration option (e.g. model, thought_level / effort, mode).
+    pub async fn set_config_option(
+        &self,
+        tab_id: &str,
+        config_id: String,
+        value: SessionConfigOptionValue,
+    ) -> Result<Vec<SessionConfigOption>> {
+        let cmd_tx = {
+            let sessions = self.sessions.read().await;
+            let node = sessions
+                .get(tab_id)
+                .with_context(|| format!("Session '{tab_id}' not found"))?;
+            if node.status == TabStatus::Closed || node.status == TabStatus::Error {
+                bail!("Session '{tab_id}' is not active ({:?})", node.status);
+            }
+            node.cmd_tx
+                .clone()
+                .context("Session command channel not ready")?
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        cmd_tx
+            .send(AgentCommand::SetConfigOption {
+                config_id,
+                value,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("Session '{tab_id}' command loop closed"))?;
+
+        let updated = tokio::time::timeout(Duration::from_secs(15), reply_rx)
+            .await
+            .map_err(|_| anyhow::anyhow!("Timed out waiting for ACP session/set_config_option"))?
+            .map_err(|_| anyhow::anyhow!("Session '{tab_id}' closed before updating config"))?
+            .map_err(|err_msg| anyhow::anyhow!("{err_msg}"))?;
+
+        let parent_tab_id = {
+            let mut sessions = self.sessions.write().await;
+            if let Some(node) = sessions.get_mut(tab_id) {
+                node.config_options = updated.clone();
+                node.parent_tab_id.clone()
+            } else {
+                None
+            }
+        };
+
+        self.emit_event(WsEnvelope::new(
+            WsEventType::SessionUpdate,
+            tab_id,
+            parent_tab_id,
+            json!({
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": updated,
+                }
+            }),
+        ))
+        .await;
+
+        Ok(updated)
     }
 
     /// Resolve a pending `session/request_permission` request.
@@ -1250,13 +1345,19 @@ struct ManagerCallbacks {
 }
 
 impl SessionCallbacks for ManagerCallbacks {
-    fn on_initialized(&self, tab_id: &str, acp_session_id: String) {
+    fn on_initialized(
+        &self,
+        tab_id: &str,
+        acp_session_id: String,
+        config_options: Vec<SessionConfigOption>,
+    ) {
         let _ = self
             .manager
             .callback_tx
             .send(ManagerCallbackMsg::Initialized {
                 tab_id: tab_id.to_string(),
                 acp_session_id,
+                config_options,
             });
     }
 

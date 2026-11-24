@@ -31,6 +31,34 @@ write_lock = threading.Lock()
 cancelled_sessions = set()
 pending_permissions = {}
 mcp_servers_seen = []
+mock_config_state = {"model": "model-alpha", "effort": "medium"}
+
+def build_mock_config_options():
+    return [
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": mock_config_state["model"],
+            "options": [
+                {"value": "model-alpha", "name": "Model Alpha"},
+                {"value": "model-beta", "name": "Model Beta", "description": "Faster reasoning model"},
+            ],
+        },
+        {
+            "id": "effort",
+            "name": "Effort",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": mock_config_state["effort"],
+            "options": [
+                {"value": "low", "name": "Low"},
+                {"value": "medium", "name": "Medium"},
+                {"value": "high", "name": "High"},
+            ],
+        },
+    ]
 
 def send(obj):
     line = json.dumps(obj)
@@ -273,11 +301,40 @@ for raw_line in sys.stdin:
         slow_delay = float(os.environ.get("MOCK_SLOW_NEW_SEC", "0"))
         if slow_delay > 0:
             time.sleep(slow_delay)
+        result = {"sessionId": f"sess-{agent_tag}-{os.getpid()}"}
+        if os.environ.get("MOCK_CONFIG_OPTIONS") == "1":
+            mock_config_state["model"] = "model-alpha"
+            mock_config_state["effort"] = "medium"
+            result["configOptions"] = build_mock_config_options()
         send({
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {"sessionId": f"sess-{agent_tag}-{os.getpid()}"}
+            "result": result
         })
+    elif method == "session/set_config_option":
+        log_event("session/set_config_option", params)
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "model" and val in ("model-alpha", "model-beta"):
+            mock_config_state["model"] = val
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"configOptions": build_mock_config_options()}
+            })
+        elif cid == "effort" and val in ("low", "medium", "high"):
+            mock_config_state["effort"] = val
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"configOptions": build_mock_config_options()}
+            })
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": f"Invalid config option: {cid}={val}"}
+            })
     elif method == "session/prompt":
         t = threading.Thread(target=handle_prompt, args=(req_id, params), daemon=True)
         t.start()
@@ -1264,6 +1321,118 @@ async fn agent_crud_persistence_fs_browse_and_context_window() {
     assert_eq!(del_res.status(), reqwest::StatusCode::OK);
     let persisted_after = agent_hub::config::load_or_create_global_config(&cfg_path).unwrap();
     assert!(persisted_after.agents.is_empty());
+
+    manager.shutdown_all().await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn session_config_options_model_and_effort_roundtrip() {
+    let temp = TempDir::new().unwrap();
+    let log_dir = temp.path().join("logs");
+    let project_dir = temp.path().join("repo_cfg");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let script = write_mock_agent_script(temp.path());
+
+    let mut env_map = HashMap::new();
+    env_map.insert("MOCK_LOG_DIR".to_string(), log_dir.display().to_string());
+    env_map.insert("MOCK_AGENT_TAG".to_string(), "cfg_agent".to_string());
+    env_map.insert("MOCK_CONFIG_OPTIONS".to_string(), "1".to_string());
+
+    let agents = vec![AgentDefinition {
+        id: "cfg_agent".to_string(),
+        name: "Config Agent".to_string(),
+        description: "Test model & effort config options".to_string(),
+        command: script.display().to_string(),
+        args: vec![],
+        env: env_map,
+        context_window: None,
+    }];
+
+    let (base_url, manager, server_handle) = start_test_server(agents).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
+    let (mut ws_stream, _) = connect_async(&ws_url).await.unwrap();
+
+    let snap: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({ "agent_id": "cfg_agent", "cwd": project_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tab_id = snap["tab_id"].as_str().unwrap().to_string();
+    let initial_opts = snap["config_options"].as_array().unwrap();
+    assert_eq!(initial_opts.len(), 2);
+    assert_eq!(initial_opts[0]["id"], "model");
+    assert_eq!(initial_opts[0]["currentValue"], "model-alpha");
+    assert_eq!(initial_opts[1]["id"], "effort");
+    assert_eq!(initial_opts[1]["currentValue"], "medium");
+
+    // Switch model
+    let model_res = client
+        .post(format!("{base_url}/api/sessions/{tab_id}/config"))
+        .json(&json!({ "config_id": "model", "value": "model-beta" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(model_res.status(), reqwest::StatusCode::OK);
+    let model_body: Value = model_res.json().await.unwrap();
+    assert_eq!(model_body["config_options"][0]["currentValue"], "model-beta");
+
+    // Switch effort
+    let effort_res = client
+        .post(format!("{base_url}/api/sessions/{tab_id}/config"))
+        .json(&json!({ "config_id": "effort", "value": "high" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(effort_res.status(), reqwest::StatusCode::OK);
+    let effort_body: Value = effort_res.json().await.unwrap();
+    assert_eq!(effort_body["config_options"][1]["currentValue"], "high");
+
+    // Verify invalid value returns 400 and preserves previous values
+    let invalid_res = client
+        .post(format!("{base_url}/api/sessions/{tab_id}/config"))
+        .json(&json!({ "config_id": "effort", "value": "invalid-val" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_res.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Verify GET /api/sessions reflects updated model and effort
+    let sessions: Vec<Value> = client
+        .get(format!("{base_url}/api/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let current = sessions.iter().find(|s| s["tab_id"] == tab_id).unwrap();
+    assert_eq!(current["config_options"][0]["currentValue"], "model-beta");
+    assert_eq!(current["config_options"][1]["currentValue"], "high");
+
+    // Verify WS broadcast received config_option_update
+    let mut saw_effort_update = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) =
+            tokio::time::timeout(Duration::from_millis(500), ws_stream.next()).await
+            && let Ok(env) = serde_json::from_str::<WsEnvelope>(&txt)
+            && env.tab_id == tab_id
+            && env.payload["update"]["sessionUpdate"] == "config_option_update"
+            && env.payload["update"]["configOptions"][1]["currentValue"] == "high"
+        {
+            saw_effort_update = true;
+            break;
+        }
+    }
+    assert!(saw_effort_update, "Expected config_option_update WS event");
 
     manager.shutdown_all().await;
     server_handle.abort();

@@ -15,6 +15,7 @@ import type {
   PendingPermissionItem,
   PermissionRequestPayload,
   ResolvedTheme,
+  SessionConfigOption,
   SessionCost,
   SessionNotificationPayload,
   SessionSnapshot,
@@ -148,6 +149,7 @@ type Action =
   | { type: "SET_THEME_MODE"; mode: ThemeMode; resolved: ResolvedTheme }
   | { type: "SET_RECENT_CWDS"; cwds: string[] }
   | { type: "APPEND_USER_PROMPT"; tabId: string; text: string }
+  | { type: "SET_SESSION_CONFIG_OPTIONS"; tabId: string; configOptions: SessionConfigOption[] }
   | { type: "CLEAR_LOGS"; tabId: string }
   | { type: "WS_EVENT"; envelope: WsEnvelope };
 
@@ -220,6 +222,10 @@ function applyWsEnvelope(
                 : snap.status,
             acp_session_id: snap.acp_session_id ?? existing.acp_session_id,
             error_message: snap.error_message ?? existing.error_message,
+            config_options:
+              snap.config_options && snap.config_options.length > 0
+                ? snap.config_options
+                : (existing.config_options ?? []),
           }
         : snap;
       const sessions = { ...state.sessions, [snap.tab_id]: mergedSnap };
@@ -274,6 +280,7 @@ function applyWsEnvelope(
         context_used?: number | null;
         context_window?: number | null;
         token_usage?: TokenUsageBreakdown | null;
+        config_options?: SessionConfigOption[];
       };
       const existing = state.sessions[tab_id];
       const sessions = existing
@@ -291,6 +298,10 @@ function applyWsEnvelope(
                 p.context_window !== undefined ? p.context_window : existing.context_window,
               token_usage:
                 p.token_usage !== undefined ? p.token_usage : existing.token_usage,
+              config_options:
+                p.config_options !== undefined
+                  ? p.config_options
+                  : existing.config_options,
             },
           }
         : state.sessions;
@@ -333,6 +344,18 @@ function applyWsEnvelope(
                     : existing.context_window,
                 session_cost:
                   usageUpd.cost !== undefined ? usageUpd.cost : existing.session_cost,
+              },
+            };
+          }
+        } else if (kind === "config_option_update") {
+          const cfgUpd = update as { configOptions?: SessionConfigOption[] };
+          const existing = state.sessions[tab_id];
+          if (existing && Array.isArray(cfgUpd.configOptions)) {
+            sessions = {
+              ...state.sessions,
+              [tab_id]: {
+                ...existing,
+                config_options: cfgUpd.configOptions,
               },
             };
           }
@@ -747,6 +770,21 @@ function reducer(state: HubState, action: Action): HubState {
       };
     }
 
+    case "SET_SESSION_CONFIG_OPTIONS": {
+      const existing = state.sessions[action.tabId];
+      if (!existing) return state;
+      return {
+        ...state,
+        sessions: {
+          ...state.sessions,
+          [action.tabId]: {
+            ...existing,
+            config_options: action.configOptions,
+          },
+        },
+      };
+    }
+
     case "CLEAR_LOGS":
       return {
         ...state,
@@ -791,6 +829,11 @@ export interface HubContextValue {
     targetPane?: PaneTarget
   ) => Promise<SessionSnapshot>;
   sendPrompt: (tabId: string, text: string) => Promise<void>;
+  setConfigOption: (
+    tabId: string,
+    configId: string,
+    value: string | boolean
+  ) => Promise<SessionConfigOption[]>;
   cancelSession: (tabId: string) => Promise<void>;
   closeSession: (tabId: string) => Promise<void>;
   resolvePermission: (
@@ -1141,6 +1184,27 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const setConfigOption = useCallback(
+    async (tabId: string, configId: string, value: string | boolean) => {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(tabId)}/config`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ config_id: configId, value }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        config_options?: SessionConfigOption[];
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(body.error ?? `Failed to update config option (${res.status})`);
+      }
+      const configOptions = body.config_options ?? [];
+      dispatch({ type: "SET_SESSION_CONFIG_OPTIONS", tabId, configOptions });
+      return configOptions;
+    },
+    []
+  );
+
   const cancelSession = useCallback(async (tabId: string) => {
     await fetch(`/api/sessions/${encodeURIComponent(tabId)}/cancel`, {
       method: "POST",
@@ -1223,6 +1287,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         deleteAgent,
         createSession,
         sendPrompt,
+        setConfigOption,
         cancelSession,
         closeSession,
         resolvePermission,

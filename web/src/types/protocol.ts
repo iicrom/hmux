@@ -85,6 +85,45 @@ export interface ProjectCheckResponse {
   error: string | null;
 }
 
+export interface SessionConfigSelectOption {
+  value: string;
+  name: string;
+  description?: string | null;
+}
+
+export interface SessionConfigSelectGroup {
+  group: string;
+  name: string;
+  options: SessionConfigSelectOption[];
+}
+
+export type SessionConfigOptionCategory =
+  | "mode"
+  | "model"
+  | "model_config"
+  | "speed"
+  | "thought_level"
+  | string;
+
+export type SessionConfigOption =
+  | {
+      id: string;
+      name: string;
+      description?: string | null;
+      category?: SessionConfigOptionCategory | null;
+      type: "select";
+      currentValue: string;
+      options: SessionConfigSelectOption[] | SessionConfigSelectGroup[];
+    }
+  | {
+      id: string;
+      name: string;
+      description?: string | null;
+      category?: SessionConfigOptionCategory | null;
+      type: "boolean";
+      currentValue: boolean;
+    };
+
 export interface SessionSnapshot {
   tab_id: string;
   parent_tab_id: string | null;
@@ -104,6 +143,7 @@ export interface SessionSnapshot {
   context_window?: number | null;
   session_cost?: SessionCost | null;
   token_usage?: TokenUsageBreakdown | null;
+  config_options?: SessionConfigOption[];
 }
 
 export type WsEventType =
@@ -201,6 +241,10 @@ export type SessionUpdatePayload =
       used: number;
       size: number;
       cost?: SessionCost | null;
+    }
+  | {
+      sessionUpdate: "config_option_update";
+      configOptions: SessionConfigOption[];
     }
   | {
       sessionUpdate: string;

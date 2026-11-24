@@ -1,3 +1,4 @@
+use agent_client_protocol::v1::schema::{SessionConfigOption, SessionConfigOptionValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -66,6 +67,8 @@ pub struct SessionSnapshot {
     pub session_cost: Option<SessionCost>,
     #[serde(default)]
     pub token_usage: Option<TokenUsageBreakdown>,
+    #[serde(default)]
+    pub config_options: Vec<SessionConfigOption>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +119,28 @@ pub struct CreateSessionRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendPromptRequest {
     pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ConfigOptionInputValue {
+    Bool(bool),
+    Str(String),
+}
+
+impl From<ConfigOptionInputValue> for SessionConfigOptionValue {
+    fn from(val: ConfigOptionInputValue) -> Self {
+        match val {
+            ConfigOptionInputValue::Bool(b) => SessionConfigOptionValue::boolean(b),
+            ConfigOptionInputValue::Str(s) => SessionConfigOptionValue::value_id(s),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetConfigOptionRequest {
+    pub config_id: String,
+    pub value: ConfigOptionInputValue,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
