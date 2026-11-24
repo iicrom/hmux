@@ -1,5 +1,5 @@
 use crate::acp::process::{AgentProcessSpec, spawn_agent_process, terminate_process_tree};
-use crate::protocol::TabStatus;
+use crate::protocol::{TabStatus, TokenUsageBreakdown};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
@@ -39,7 +39,14 @@ pub enum AgentCommand {
 
 pub trait SessionCallbacks: Send + Sync + 'static {
     fn on_initialized(&self, tab_id: &str, acp_session_id: String);
-    fn on_status(&self, tab_id: &str, status: TabStatus, error: Option<String>, stop_reason: Option<String>);
+    fn on_status(
+        &self,
+        tab_id: &str,
+        status: TabStatus,
+        error: Option<String>,
+        stop_reason: Option<String>,
+        usage: Option<TokenUsageBreakdown>,
+    );
     fn on_session_update(&self, tab_id: &str, notif: &SessionNotification, raw_json: Value);
     fn on_stderr(&self, tab_id: &str, line: String);
     fn on_permission_request(
@@ -197,7 +204,7 @@ pub async fn start_acp_session(
                 if let Some(tx) = init_tx_opt.take() {
                     let _ = tx.send(Ok(acp_session_id.to_string()));
                 }
-                cb_conn.on_status(&tab_conn, TabStatus::Idle, None, None);
+                cb_conn.on_status(&tab_conn, TabStatus::Idle, None, None, None);
 
                 // Step 3: command loop
                 loop {
@@ -206,7 +213,7 @@ pub async fn start_acp_session(
                             match cmd {
                                 Some(AgentCommand::Prompt { text, observer, reply }) => {
                                     *observer_conn.lock().await = observer;
-                                    cb_conn.on_status(&tab_conn, TabStatus::Running, None, None);
+                                    cb_conn.on_status(&tab_conn, TabStatus::Running, None, None, None);
 
                                     let prompt_req = PromptRequest::new(
                                         acp_session_id.clone(),
@@ -223,12 +230,20 @@ pub async fn start_acp_session(
                                         match result {
                                             Ok(resp) => {
                                                 let reason = format!("{:?}", resp.stop_reason);
-                                                cb_done.on_status(&tab_done, TabStatus::Idle, None, Some(reason));
+                                                let usage = resp.usage.map(|u| TokenUsageBreakdown {
+                                                    total_tokens: u.total_tokens,
+                                                    input_tokens: u.input_tokens,
+                                                    output_tokens: u.output_tokens,
+                                                    thought_tokens: u.thought_tokens,
+                                                    cached_read_tokens: u.cached_read_tokens,
+                                                    cached_write_tokens: u.cached_write_tokens,
+                                                });
+                                                cb_done.on_status(&tab_done, TabStatus::Idle, None, Some(reason), usage);
                                                 let _ = reply.send(Ok(resp.stop_reason));
                                             }
                                             Err(err) => {
                                                 let msg = format!("Prompt failed: {err}");
-                                                cb_done.on_status(&tab_done, TabStatus::Error, Some(msg.clone()), None);
+                                                cb_done.on_status(&tab_done, TabStatus::Error, Some(msg.clone()), None, None);
                                                 let _ = reply.send(Err(msg));
                                             }
                                         }
@@ -237,7 +252,7 @@ pub async fn start_acp_session(
                                     if let Err(err) = spawn_res {
                                         *observer_conn.lock().await = None;
                                         let msg = format!("Failed to dispatch prompt: {err}");
-                                        cb_conn.on_status(&tab_conn, TabStatus::Error, Some(msg), None);
+                                        cb_conn.on_status(&tab_conn, TabStatus::Error, Some(msg), None, None);
                                     }
                                 }
                                 Some(AgentCommand::Cancel) => {
@@ -269,7 +284,7 @@ pub async fn start_acp_session(
             Ok(()) => None,
             Err(err) => {
                 let msg = format!("ACP connection error: {err}");
-                cb_task.on_status(&tab_id_task, TabStatus::Error, Some(msg.clone()), None);
+                cb_task.on_status(&tab_id_task, TabStatus::Error, Some(msg.clone()), None, None);
                 Some(msg)
             }
         };

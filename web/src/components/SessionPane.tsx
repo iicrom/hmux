@@ -1,16 +1,19 @@
 import React, { useState } from "react";
 import { useHub } from "../store/hubStore";
 import type { PaneTarget, SessionSnapshot } from "../types/protocol";
+import { formatContextSize } from "./AgentsConfigModal";
 import { ChatStream } from "./ChatStream";
 import {
   IconCheck,
   IconColumns,
   IconCopy,
   IconFolder,
+  IconGauge,
   IconNetwork,
   IconPlus,
   IconSend,
   IconShieldAlert,
+  IconSliders,
   IconStop,
   IconSwap,
   IconX,
@@ -30,6 +33,7 @@ export const SessionPane: React.FC<{
     swapPanes,
     setFocusedPane,
     setNewModalOpen,
+    setAgentsModalOpen,
     setApprovalCenterOpen,
     sendPrompt,
     cancelSession,
@@ -39,6 +43,7 @@ export const SessionPane: React.FC<{
   const [input, setInput] = useState("");
   const [sendError, setSendError] = useState<string | null>(null);
   const [cwdCopied, setCwdCopied] = useState(false);
+  const [ctxDetailOpen, setCtxDetailOpen] = useState(false);
 
   const session = tabId ? state.sessions[tabId] : undefined;
   const timeline = tabId ? (state.timelines[tabId] ?? []) : [];
@@ -174,6 +179,26 @@ export const SessionPane: React.FC<{
   const isBusy =
     session.status === "running" || session.status === "waiting_permission";
 
+  const agentDef = state.agents.find((a) => a.id === session.agent_id);
+  const contextWindow = session.context_window ?? agentDef?.context_window ?? null;
+  const contextUsed =
+    session.context_used ??
+    (session.token_usage
+      ? session.token_usage.input_tokens + session.token_usage.output_tokens
+      : null);
+  const contextPct =
+    contextUsed !== null && contextWindow && contextWindow > 0
+      ? Math.min(100, Math.round((contextUsed / contextWindow) * 100))
+      : null;
+  const contextBarColor =
+    contextPct === null
+      ? "bg-indigo-500"
+      : contextPct >= 85
+        ? "bg-rose-500"
+        : contextPct >= 60
+          ? "bg-amber-500"
+          : "bg-emerald-500";
+
   return (
     <section
       onClick={() => setFocusedPane(pane)}
@@ -249,6 +274,141 @@ export const SessionPane: React.FC<{
               <IconCopy size={10} className="shrink-0 opacity-60" />
             )}
           </button>
+
+          {/* Context Window Pill & Popover */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setCtxDetailOpen((v) => !v);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] transition-colors hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
+              title="查看 Context Window 与 Token 用量详情"
+            >
+              <IconGauge size={11} className="shrink-0 text-indigo-500" />
+              <span className="font-mono">
+                {contextUsed !== null && contextWindow
+                  ? `${formatContextSize(contextUsed)} / ${formatContextSize(contextWindow)}`
+                  : contextWindow
+                    ? `0 / ${formatContextSize(contextWindow)}`
+                    : contextUsed !== null
+                      ? `${formatContextSize(contextUsed)} tok`
+                      : "Ctx --"}
+              </span>
+              {contextWindow && (
+                <span className="h-1.5 w-10 overflow-hidden rounded-full bg-[var(--bg-panel)]">
+                  <span
+                    className={`block h-full transition-all duration-300 ${contextBarColor}`}
+                    style={{ width: `${contextPct ?? 0}%` }}
+                  />
+                </span>
+              )}
+              {contextPct !== null && (
+                <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                  {contextPct}%
+                </span>
+              )}
+            </button>
+
+            {ctxDetailOpen && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="hmux-float absolute top-full left-0 z-40 mt-1.5 w-72 rounded-xl border p-3.5 text-xs"
+              >
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 font-bold text-[var(--text-primary)]">
+                    <IconGauge size={13} className="text-indigo-500" />
+                    <span>Context Window</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCtxDetailOpen(false)}
+                    className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    <IconX size={13} />
+                  </button>
+                </div>
+
+                {contextWindow ? (
+                  <>
+                    <div className="mb-1 flex items-center justify-between font-mono text-[11px]">
+                      <span className="text-[var(--text-secondary)]">
+                        {(contextUsed ?? 0).toLocaleString()} /{" "}
+                        {contextWindow.toLocaleString()} tokens
+                      </span>
+                      <span className="font-semibold text-[var(--text-primary)]">
+                        {contextPct ?? 0}%
+                      </span>
+                    </div>
+                    <div className="mb-2.5 h-2 w-full overflow-hidden rounded-full bg-[var(--bg-surface)]">
+                      <div
+                        className={`h-full transition-all duration-300 ${contextBarColor}`}
+                        style={{ width: `${contextPct ?? 0}%` }}
+                      />
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      剩余可用:{" "}
+                      <span className="font-mono text-[var(--text-secondary)]">
+                        {Math.max(0, contextWindow - (contextUsed ?? 0)).toLocaleString()}
+                      </span>{" "}
+                      tokens
+                    </div>
+                  </>
+                ) : (
+                  <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                    尚未收到 ACP <code className="font-mono">usage_update</code>{" "}
+                    且当前 Agent 未配置默认 Context Window 上限。
+                  </p>
+                )}
+
+                {session.token_usage && (
+                  <div className="mt-2.5 space-y-1 border-t border-[var(--border-subtle)] pt-2 text-[11px]">
+                    <div className="font-semibold text-[var(--text-secondary)]">
+                      累计 Token 明细
+                    </div>
+                    <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 font-mono text-[var(--text-muted)]">
+                      <span>Input: {session.token_usage.input_tokens.toLocaleString()}</span>
+                      <span>Output: {session.token_usage.output_tokens.toLocaleString()}</span>
+                      {session.token_usage.thought_tokens != null && (
+                        <span>
+                          Thought: {session.token_usage.thought_tokens.toLocaleString()}
+                        </span>
+                      )}
+                      {session.token_usage.cached_read_tokens != null && (
+                        <span>
+                          Cache Read:{" "}
+                          {session.token_usage.cached_read_tokens.toLocaleString()}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {session.session_cost && (
+                  <div className="mt-2 flex items-center justify-between border-t border-[var(--border-subtle)] pt-2 text-[11px]">
+                    <span className="text-[var(--text-muted)]">会话累计费用</span>
+                    <span className="font-mono font-semibold text-[var(--text-primary)]">
+                      {session.session_cost.amount.toFixed(4)}{" "}
+                      {session.session_cost.currency}
+                    </span>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCtxDetailOpen(false);
+                    setAgentsModalOpen(true);
+                  }}
+                  className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <IconSliders size={12} />
+                  <span>在 Agents 配置中调整窗口大小</span>
+                </button>
+              </div>
+            )}
+          </div>
 
           {session.error_message && (
             <span

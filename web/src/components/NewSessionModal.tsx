@@ -1,12 +1,16 @@
 import React, { useEffect, useState } from "react";
 import { useHub } from "../store/hubStore";
 import type { ProjectCheckResponse } from "../types/protocol";
+import { formatContextSize } from "./AgentsConfigModal";
+import { DirectoryPickerModal } from "./DirectoryPickerModal";
 import {
   IconCheck,
   IconColumns,
   IconCpu,
   IconFolder,
+  IconGauge,
   IconNetwork,
+  IconSliders,
   IconX,
 } from "./Icons";
 
@@ -14,19 +18,21 @@ export const NewSessionModal: React.FC = () => {
   const {
     state,
     setNewModalOpen,
+    setAgentsModalOpen,
     createSession,
     removeRecentCwd,
   } = useHub();
 
   const [agentId, setAgentId] = useState("");
   const [cwd, setCwd] = useState("");
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [projectCheck, setProjectCheck] = useState<ProjectCheckResponse | null>(null);
   const [checking, setChecking] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (state.agents.length > 0 && !agentId) {
+    if (state.agents.length > 0 && (!agentId || !state.agents.some((a) => a.id === agentId))) {
       const preferred =
         state.agents.find((a) => a.installed !== false) ?? state.agents[0];
       setAgentId(preferred.id);
@@ -75,7 +81,7 @@ export const NewSessionModal: React.FC = () => {
       return;
     }
     if (!cwd.trim()) {
-      setError("请输入项目工作目录的本机绝对路径");
+      setError("请通过目录选择对话框选择项目工作目录");
       return;
     }
     setSubmitting(true);
@@ -129,9 +135,22 @@ export const NewSessionModal: React.FC = () => {
         <form onSubmit={(e) => void handleSubmit(e)} className="mt-4 space-y-4">
           {/* Visual Agent Card Selector */}
           <div>
-            <label className="mb-1.5 block text-xs font-semibold text-[var(--text-secondary)]">
-              1. 选择编程 Agent
-            </label>
+            <div className="mb-1.5 flex items-center justify-between">
+              <label className="text-xs font-semibold text-[var(--text-secondary)]">
+                1. 选择编程 Agent
+              </label>
+              <button
+                type="button"
+                onClick={() => {
+                  setNewModalOpen(false);
+                  setAgentsModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-medium text-indigo-500 transition-colors hover:bg-indigo-500/10"
+              >
+                <IconSliders size={11} />
+                <span>配置 / 添加 Agent</span>
+              </button>
+            </div>
             <div className="grid max-h-48 grid-cols-1 gap-2 overflow-y-auto sm:grid-cols-2">
               {state.agents.map((a) => {
                 const selected = a.id === agentId;
@@ -171,12 +190,23 @@ export const NewSessionModal: React.FC = () => {
                         {a.description}
                       </p>
                     </div>
-                    <div
-                      className="mt-2 truncate font-mono text-[10px] text-indigo-500"
-                      title={a.resolved_path ?? a.command}
-                    >
-                      $ {a.resolved_path ?? a.command}{" "}
-                      {a.args && a.args.length > 0 ? a.args.join(" ") : ""}
+                    <div className="mt-2 flex items-center justify-between gap-2">
+                      <div
+                        className="min-w-0 truncate font-mono text-[10px] text-indigo-500"
+                        title={a.resolved_path ?? a.command}
+                      >
+                        $ {a.resolved_path ?? a.command}{" "}
+                        {a.args && a.args.length > 0 ? a.args.join(" ") : ""}
+                      </div>
+                      {a.context_window && a.context_window > 0 && (
+                        <span
+                          className="inline-flex shrink-0 items-center gap-0.5 rounded bg-[var(--bg-panel)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-secondary)]"
+                          title={`Context Window: ${a.context_window.toLocaleString()} tokens`}
+                        >
+                          <IconGauge size={10} className="text-indigo-500" />
+                          <span>{formatContextSize(a.context_window)}</span>
+                        </span>
+                      )}
                     </div>
                   </button>
                 );
@@ -184,23 +214,41 @@ export const NewSessionModal: React.FC = () => {
             </div>
           </div>
 
-          {/* Working Directory Input & Recent Chips */}
+          {/* Working Directory Dialog Selector & Recent Chips */}
           <div>
             <label className="mb-1.5 block text-xs font-semibold text-[var(--text-secondary)]">
-              2. 项目工作目录绝对路径 (cwd)
+              2. 选择项目工作目录 (cwd)
             </label>
-            <div className="relative">
-              <IconFolder
-                size={15}
-                className="pointer-events-none absolute top-2.5 left-3 text-[var(--text-muted)]"
-              />
-              <input
-                type="text"
-                value={cwd}
-                onChange={(e) => setCwd(e.target.value)}
-                placeholder="/Volumes/Untitled/Projects/my-repo"
-                className="hmux-input w-full rounded-xl border py-2 pr-3 pl-9 font-mono text-xs"
-              />
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPickerOpen(true)}
+                className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-2 text-left transition-colors hover:border-indigo-500/50 hover:bg-[var(--bg-surface-hover)]"
+                title={cwd || "点击打开工作目录选择对话框"}
+              >
+                <IconFolder size={16} className="shrink-0 text-indigo-500" />
+                {cwd ? (
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                      {cwd.split("/").filter(Boolean).pop() || cwd}
+                    </div>
+                    <div className="truncate font-mono text-[11px] text-[var(--text-muted)]">
+                      {cwd}
+                    </div>
+                  </div>
+                ) : (
+                  <span className="text-xs text-[var(--text-muted)]">
+                    点击打开文件夹选择对话框...
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPickerOpen(true)}
+                className="shrink-0 rounded-xl border border-indigo-500/40 bg-indigo-500/10 px-3.5 py-2.5 text-xs font-semibold text-indigo-600 transition-colors hover:bg-indigo-500/20 dark:text-indigo-300"
+              >
+                浏览选择...
+              </button>
             </div>
 
             {state.recentCwds.length > 0 && (
@@ -301,6 +349,13 @@ export const NewSessionModal: React.FC = () => {
           </div>
         </form>
       </div>
+
+      <DirectoryPickerModal
+        open={pickerOpen}
+        initialPath={cwd}
+        onClose={() => setPickerOpen(false)}
+        onSelect={(selectedPath) => setCwd(selectedPath)}
+      />
     </div>
   );
 };

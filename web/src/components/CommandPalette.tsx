@@ -7,6 +7,7 @@ import {
   IconPlus,
   IconSearch,
   IconShieldAlert,
+  IconSliders,
   IconSun,
   IconSwap,
   IconTerminal,
@@ -32,6 +33,7 @@ export const CommandPalette: React.FC = () => {
     setSplitMode,
     swapPanes,
     setNewModalOpen,
+    setAgentsModalOpen,
     setApprovalCenterOpen,
     setDrawerOpen,
     cycleThemeMode,
@@ -96,6 +98,15 @@ export const CommandPalette: React.FC = () => {
       subtitle: "选择本地 Agent 与工作目录启动新会话 (Alt+N)",
       icon: <IconPlus size={15} className="text-indigo-500" />,
       action: () => setNewModalOpen(true, "primary"),
+    });
+
+    list.push({
+      id: "manage-agents",
+      category: "工作台命令",
+      title: "打开 Agents 配置菜单 (添加 / 编辑 / Context Window)",
+      subtitle: "管理本地 ACP Agent 命令、参数、环境变量与 Context Window (Alt+G)",
+      icon: <IconSliders size={15} className="text-indigo-500" />,
+      action: () => setAgentsModalOpen(true),
     });
 
     list.push({
@@ -179,6 +190,7 @@ export const CommandPalette: React.FC = () => {
     selectTab,
     openInSplit,
     setNewModalOpen,
+    setAgentsModalOpen,
     setSplitMode,
     swapPanes,
     cycleThemeMode,

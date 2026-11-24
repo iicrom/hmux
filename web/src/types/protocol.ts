@@ -16,8 +16,61 @@ export interface AgentInfo {
   description: string;
   command: string;
   args?: string[];
+  env?: Record<string, string>;
+  context_window?: number | null;
   installed?: boolean;
   resolved_path?: string | null;
+}
+
+export interface AgentUpsertPayload {
+  id: string;
+  name: string;
+  description: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  context_window: number | null;
+}
+
+export interface SessionCost {
+  amount: number;
+  currency: string;
+}
+
+export interface TokenUsageBreakdown {
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  thought_tokens?: number | null;
+  cached_read_tokens?: number | null;
+  cached_write_tokens?: number | null;
+}
+
+export interface FsBrowseEntry {
+  name: string;
+  path: string;
+  is_git_repo: boolean;
+  has_hub_config: boolean;
+}
+
+export interface FsRootShortcut {
+  name: string;
+  path: string;
+}
+
+export interface FsBreadcrumb {
+  name: string;
+  path: string;
+}
+
+export interface FsBrowseResponse {
+  current_path: string;
+  parent_path: string | null;
+  breadcrumbs: FsBreadcrumb[];
+  entries: FsBrowseEntry[];
+  roots: FsRootShortcut[];
+  is_git_repo: boolean;
+  has_hub_config: boolean;
 }
 
 export interface ProjectCheckResponse {
@@ -47,6 +100,10 @@ export interface SessionSnapshot {
   status: TabStatus;
   error_message: string | null;
   pid?: number | null;
+  context_used?: number | null;
+  context_window?: number | null;
+  session_cost?: SessionCost | null;
+  token_usage?: TokenUsageBreakdown | null;
 }
 
 export type WsEventType =
@@ -138,6 +195,12 @@ export type SessionUpdatePayload =
         content?: string;
         path?: string;
       };
+    }
+  | {
+      sessionUpdate: "usage_update";
+      used: number;
+      size: number;
+      cost?: SessionCost | null;
     }
   | {
       sessionUpdate: string;

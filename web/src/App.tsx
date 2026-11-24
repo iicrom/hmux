@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { AgentsConfigModal } from "./components/AgentsConfigModal";
 import { CommandPalette } from "./components/CommandPalette";
 import { GlobalApprovalCenter } from "./components/GlobalApprovalCenter";
 import { LogDrawer } from "./components/LogDrawer";
@@ -13,6 +14,7 @@ export default function App() {
     state,
     setCommandPaletteOpen,
     setNewModalOpen,
+    setAgentsModalOpen,
     setSplitMode,
     setApprovalCenterOpen,
     setDrawerOpen,
@@ -37,6 +39,13 @@ export default function App() {
       if (e.altKey && e.key.toLowerCase() === "n") {
         e.preventDefault();
         setNewModalOpen(true, "primary");
+        return;
+      }
+
+      // Alt+G -> Agents Config Modal
+      if (e.altKey && e.key.toLowerCase() === "g") {
+        e.preventDefault();
+        setAgentsModalOpen(!state.agentsModalOpen);
         return;
       }
 
@@ -79,12 +88,14 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     state.commandPaletteOpen,
+    state.agentsModalOpen,
     state.splitMode,
     state.approvalCenterOpen,
     state.drawerOpen,
     state.sidebarCollapsed,
     setCommandPaletteOpen,
     setNewModalOpen,
+    setAgentsModalOpen,
     setSplitMode,
     setApprovalCenterOpen,
     setDrawerOpen,
@@ -161,6 +172,7 @@ export default function App() {
       <GlobalApprovalCenter />
       <CommandPalette />
       <NewSessionModal />
+      <AgentsConfigModal />
     </div>
   );
 }

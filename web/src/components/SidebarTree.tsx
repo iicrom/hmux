@@ -8,6 +8,7 @@ import {
   IconNetwork,
   IconPlus,
   IconSearch,
+  IconSliders,
   IconStop,
   IconX,
 } from "./Icons";
@@ -21,6 +22,7 @@ export const SidebarTree: React.FC = () => {
     selectTab,
     openInSplit,
     setNewModalOpen,
+    setAgentsModalOpen,
     cancelSession,
     closeSession,
     setSidebarWidth,
@@ -361,13 +363,24 @@ export const SidebarTree: React.FC = () => {
             <IconCpu size={12} />
             <span>已注册 Agent ({state.agents.length})</span>
           </span>
-          <button
-            type="button"
-            onClick={() => setNewModalOpen(true, "primary")}
-            className="font-medium text-indigo-500 hover:underline"
-          >
-            + 启动
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setAgentsModalOpen(true)}
+              className="inline-flex items-center gap-0.5 font-medium text-[var(--text-secondary)] hover:text-indigo-500"
+              title="打开 Agents 配置菜单"
+            >
+              <IconSliders size={11} />
+              <span>配置</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setNewModalOpen(true, "primary")}
+              className="font-medium text-indigo-500 hover:underline"
+            >
+              + 启动
+            </button>
+          </div>
         </div>
         <div className="flex flex-wrap gap-1">
           {state.agents.map((agent) => (
@@ -376,7 +389,7 @@ export const SidebarTree: React.FC = () => {
               type="button"
               onClick={() => setNewModalOpen(true, "primary")}
               className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
-              title={`${agent.name}: ${agent.description} (${agent.command})`}
+              title={`${agent.name}: ${agent.description} (${agent.command})${agent.context_window ? ` · Context: ${agent.context_window.toLocaleString()}` : ""}`}
             >
               {agent.name}
             </button>

@@ -1,8 +1,9 @@
-use crate::config::load_project_collaboration;
+use crate::config::{AgentDefinition, load_project_collaboration};
 use crate::discovery::resolve_executable_in_path;
 use crate::manager::SessionManager;
 use crate::protocol::{
-    CreateSessionRequest, InternalDelegateRequest, InternalDelegateStreamItem,
+    AgentUpsertRequest, CreateSessionRequest, FsBreadcrumb, FsBrowseEntry, FsBrowseResponse,
+    FsMkdirRequest, FsRootShortcut, InternalDelegateRequest, InternalDelegateStreamItem,
     PermissionDecisionRequest, ProjectCheckResponse, SendPromptRequest,
 };
 use axum::body::Body;
@@ -10,7 +11,7 @@ use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Path, Query, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Json, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::Router;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,7 +31,10 @@ pub fn build_router(manager: Arc<SessionManager>, web_dir: Option<PathBuf>) -> R
     let state = AppState { manager };
 
     let api = Router::new()
-        .route("/api/agents", get(list_agents))
+        .route("/api/agents", get(list_agents).post(create_agent))
+        .route("/api/agents/{agent_id}", put(update_agent).delete(delete_agent))
+        .route("/api/fs/browse", get(browse_directory))
+        .route("/api/fs/mkdir", post(create_directory))
         .route("/api/projects/check", get(check_project))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/{tab_id}", delete(close_session))
@@ -93,26 +97,323 @@ fn json_error(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<V
     (status, Json(json!({ "error": msg.into() })))
 }
 
+fn agent_to_json(a: &AgentDefinition) -> Value {
+    let resolved = resolve_executable_in_path(&a.command);
+    json!({
+        "id": a.id,
+        "name": a.name,
+        "description": a.description,
+        "command": a.command,
+        "args": a.args,
+        "env": a.env,
+        "context_window": a.context_window,
+        "installed": resolved.is_some(),
+        "resolved_path": resolved.map(|p| p.display().to_string()),
+    })
+}
+
 async fn list_agents(State(state): State<AppState>) -> Json<Value> {
     let agents: Vec<Value> = state
         .manager
         .list_agents()
         .await
-        .into_iter()
-        .map(|a| {
-            let resolved = resolve_executable_in_path(&a.command);
-            json!({
-                "id": a.id,
-                "name": a.name,
-                "description": a.description,
-                "command": a.command,
-                "args": a.args,
-                "installed": resolved.is_some(),
-                "resolved_path": resolved.map(|p| p.display().to_string()),
-            })
-        })
+        .iter()
+        .map(agent_to_json)
         .collect();
     Json(Value::Array(agents))
+}
+
+async fn create_agent(
+    State(state): State<AppState>,
+    Json(req): Json<AgentUpsertRequest>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    let def = AgentDefinition {
+        id: req.id,
+        name: req.name,
+        description: req.description,
+        command: req.command,
+        args: req.args,
+        env: req.env,
+        context_window: req.context_window,
+    };
+    match state.manager.add_agent(def).await {
+        Ok(created) => Ok((StatusCode::CREATED, Json(agent_to_json(&created)))),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("already exists") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            Err(json_error(status, msg))
+        }
+    }
+}
+
+async fn update_agent(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+    Json(req): Json<AgentUpsertRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let def = AgentDefinition {
+        id: agent_id.clone(),
+        name: req.name,
+        description: req.description,
+        command: req.command,
+        args: req.args,
+        env: req.env,
+        context_window: req.context_window,
+    };
+    match state.manager.update_agent(&agent_id, def).await {
+        Ok(updated) => Ok(Json(agent_to_json(&updated))),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            Err(json_error(status, msg))
+        }
+    }
+}
+
+async fn delete_agent(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state.manager.delete_agent(&agent_id).await {
+        Ok(()) => Ok(Json(json!({ "ok": true }))),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            Err(json_error(status, msg))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct FsBrowseQuery {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    show_hidden: bool,
+}
+
+fn collect_fs_roots() -> Vec<FsRootShortcut> {
+    let mut roots = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    let mut push_root = |name: String, path: PathBuf| {
+        if path.is_dir() && seen.insert(path.clone()) {
+            roots.push(FsRootShortcut { name, path });
+        }
+    };
+
+    if let Some(home) = dirs::home_dir() {
+        push_root("主目录 (~)".to_string(), home.clone());
+        for (label, sub) in [
+            ("Projects", "Projects"),
+            ("Developer", "Developer"),
+            ("Workspace", "Workspace"),
+            ("桌面 (Desktop)", "Desktop"),
+            ("文稿 (Documents)", "Documents"),
+        ] {
+            push_root(label.to_string(), home.join(sub));
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        let name = cwd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| format!("当前工作区 ({n})"))
+            .unwrap_or_else(|| "当前工作区".to_string());
+        push_root(name, cwd);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let volumes = std::path::Path::new("/Volumes");
+        if volumes.is_dir()
+            && let Ok(read_dir) = std::fs::read_dir(volumes)
+        {
+            let mut vol_paths: Vec<PathBuf> = read_dir
+                .filter_map(|e| e.ok().map(|entry| entry.path()))
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| !n.starts_with('.'))
+                            .unwrap_or(false)
+                })
+                .collect();
+            vol_paths.sort();
+            for vp in vol_paths {
+                let label = vp
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Volume")
+                    .to_string();
+                push_root(format!("磁盘 · {label}"), vp);
+            }
+        }
+    }
+
+    push_root("根目录 (/)".to_string(), PathBuf::from("/"));
+    roots
+}
+
+fn build_breadcrumbs(path: &std::path::Path) -> Vec<FsBreadcrumb> {
+    let mut crumbs = Vec::new();
+    let mut acc = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir => {
+                acc.push(std::path::MAIN_SEPARATOR_STR);
+                crumbs.push(FsBreadcrumb {
+                    name: "/".to_string(),
+                    path: acc.clone(),
+                });
+            }
+            std::path::Component::Prefix(prefix) => {
+                acc.push(prefix.as_os_str());
+                crumbs.push(FsBreadcrumb {
+                    name: prefix.as_os_str().to_string_lossy().to_string(),
+                    path: acc.clone(),
+                });
+            }
+            std::path::Component::Normal(part) => {
+                acc.push(part);
+                crumbs.push(FsBreadcrumb {
+                    name: part.to_string_lossy().to_string(),
+                    path: acc.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+    crumbs
+}
+
+async fn browse_directory(
+    Query(q): Query<FsBrowseQuery>,
+) -> Result<Json<FsBrowseResponse>, (StatusCode, Json<Value>)> {
+    let raw_target = match q.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => dirs::home_dir()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("/")),
+    };
+
+    if !raw_target.is_absolute() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Directory path must be absolute",
+        ));
+    }
+
+    if !raw_target.exists() || !raw_target.is_dir() {
+        return Err(json_error(
+            StatusCode::NOT_FOUND,
+            format!("Directory '{}' does not exist", raw_target.display()),
+        ));
+    }
+
+    let current_path = std::fs::canonicalize(&raw_target).unwrap_or(raw_target);
+    let parent_path = current_path.parent().map(|p| p.to_path_buf());
+    let breadcrumbs = build_breadcrumbs(&current_path);
+
+    let read_dir = std::fs::read_dir(&current_path).map_err(|e| {
+        json_error(
+            StatusCode::FORBIDDEN,
+            format!("Cannot read directory '{}': {e}", current_path.display()),
+        )
+    })?;
+
+    let mut entries = Vec::new();
+    for entry_res in read_dir {
+        let Ok(entry) = entry_res else { continue };
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !q.show_hidden && name.starts_with('.') {
+            continue;
+        }
+        let is_git_repo = path.join(".git").exists();
+        let has_hub_config = path.join(".agents").join("hub.json").is_file();
+        entries.push(FsBrowseEntry {
+            name,
+            path,
+            is_git_repo,
+            has_hub_config,
+        });
+    }
+
+    entries.sort_by_key(|a| a.name.to_lowercase());
+    entries.truncate(500);
+
+    let is_git_repo = current_path.join(".git").exists();
+    let has_hub_config = current_path.join(".agents").join("hub.json").is_file();
+    let roots = collect_fs_roots();
+
+    Ok(Json(FsBrowseResponse {
+        current_path,
+        parent_path,
+        breadcrumbs,
+        entries,
+        roots,
+        is_git_repo,
+        has_hub_config,
+    }))
+}
+
+async fn create_directory(
+    Json(req): Json<FsMkdirRequest>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    if !req.parent_path.is_absolute() || !req.parent_path.is_dir() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Parent path must be an existing absolute directory",
+        ));
+    }
+    let name = req.name.trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return Err(json_error(StatusCode::BAD_REQUEST, "Invalid folder name"));
+    }
+
+    let target = req.parent_path.join(name);
+    if target.exists() {
+        return Err(json_error(
+            StatusCode::CONFLICT,
+            format!("Folder '{}' already exists", target.display()),
+        ));
+    }
+
+    std::fs::create_dir(&target).map_err(|e| {
+        json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to create folder '{}': {e}", target.display()),
+        )
+    })?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "path": target })),
+    ))
 }
 
 #[derive(Deserialize)]

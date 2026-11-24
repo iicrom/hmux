@@ -186,6 +186,45 @@ def handle_prompt(req_id, params):
         send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
         return
 
+    if "REPORT_USAGE" in text:
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 42000,
+                    "size": 200000,
+                    "cost": {"amount": 0.15, "currency": "USD"}
+                }
+            }
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"[{agent_tag}] usage reported"}
+                }
+            }
+        })
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {
+                    "totalTokens": 42000,
+                    "inputTokens": 40000,
+                    "outputTokens": 2000
+                }
+            }
+        })
+        return
+
     send({
         "jsonrpc": "2.0",
         "method": "session/update",
@@ -356,6 +395,7 @@ async fn phase2_and_3_acp_lifecycle_permissions_cancel_and_no_orphans() {
             command: script.display().to_string(),
             args: vec![],
             env: env_a,
+            context_window: None,
         },
         AgentDefinition {
             id: "agent_b".to_string(),
@@ -364,6 +404,7 @@ async fn phase2_and_3_acp_lifecycle_permissions_cancel_and_no_orphans() {
             command: script.display().to_string(),
             args: vec![],
             env: env_b,
+            context_window: None,
         },
         AgentDefinition {
             id: "missing_bin".to_string(),
@@ -372,6 +413,7 @@ async fn phase2_and_3_acp_lifecycle_permissions_cancel_and_no_orphans() {
             command: "/definitely/does/not/exist/hmux-missing-binary".to_string(),
             args: vec![],
             env: HashMap::new(),
+            context_window: None,
         },
     ];
 
@@ -579,6 +621,7 @@ async fn phase4_collaboration_mcp_relay_and_anti_recursion() {
             command: script.display().to_string(),
             args: vec![],
             env: env_claude,
+            context_window: None,
         },
         AgentDefinition {
             id: "codex".to_string(),
@@ -587,6 +630,7 @@ async fn phase4_collaboration_mcp_relay_and_anti_recursion() {
             command: script.display().to_string(),
             args: vec![],
             env: env_codex,
+            context_window: None,
         },
         AgentDefinition {
             id: "agy".to_string(),
@@ -595,6 +639,7 @@ async fn phase4_collaboration_mcp_relay_and_anti_recursion() {
             command: script.display().to_string(),
             args: vec![],
             env: env_agy,
+            context_window: None,
         },
     ];
 
@@ -818,6 +863,7 @@ async fn phase3_and_4_cascade_cancel_close_and_project_check() {
             command: script.display().to_string(),
             args: vec![],
             env: env_claude,
+            context_window: None,
         },
         AgentDefinition {
             id: "codex".to_string(),
@@ -826,6 +872,7 @@ async fn phase3_and_4_cascade_cancel_close_and_project_check() {
             command: script.display().to_string(),
             args: vec![],
             env: env_codex,
+            context_window: None,
         },
     ];
 
@@ -998,6 +1045,7 @@ async fn slow_session_new_does_not_block_session_creation() {
         command: script.display().to_string(),
         args: vec![],
         env: env_slow,
+        context_window: None,
     }];
 
     let (base_url, manager, server_handle) = start_test_server(agents).await;
@@ -1052,6 +1100,170 @@ async fn slow_session_new_does_not_block_session_creation() {
         );
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
+
+    manager.shutdown_all().await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn agent_crud_persistence_fs_browse_and_context_window() {
+    let temp = TempDir::new().unwrap();
+    let cfg_path = temp.path().join("agents.json");
+    let log_dir = temp.path().join("logs");
+    let project_dir = temp.path().join("repo_ctx");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir_all(project_dir.join(".git")).unwrap();
+    std::fs::create_dir_all(project_dir.join("sub_folder")).unwrap();
+    let script = write_mock_agent_script(temp.path());
+
+    let (base_url, manager, server_handle) = start_test_server(vec![]).await;
+    manager.set_config_path(Some(cfg_path.clone())).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Create agent via POST /api/agents with context_window
+    let mut env_map = HashMap::new();
+    env_map.insert("MOCK_LOG_DIR".to_string(), log_dir.display().to_string());
+    env_map.insert("MOCK_AGENT_TAG".to_string(), "custom_ctx".to_string());
+
+    let create_res = client
+        .post(format!("{base_url}/api/agents"))
+        .json(&json!({
+            "id": "custom_ctx",
+            "name": "Custom Agent",
+            "description": "Added via frontend API",
+            "command": script.display().to_string(),
+            "args": [],
+            "env": env_map,
+            "context_window": 128000
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), reqwest::StatusCode::CREATED);
+    let created: Value = create_res.json().await.unwrap();
+    assert_eq!(created["id"], "custom_ctx");
+    assert_eq!(created["context_window"], 128000);
+    assert_eq!(created["installed"], true);
+
+    // Verify persisted to agents.json
+    let persisted_cfg = agent_hub::config::load_or_create_global_config(&cfg_path).unwrap();
+    assert_eq!(persisted_cfg.agents.len(), 1);
+    assert_eq!(persisted_cfg.agents[0].context_window, Some(128000));
+
+    // Duplicate ID returns 409 Conflict
+    let dup_res = client
+        .post(format!("{base_url}/api/agents"))
+        .json(&json!({
+            "id": "custom_ctx",
+            "name": "Dup",
+            "command": "echo"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_res.status(), reqwest::StatusCode::CONFLICT);
+
+    // 2. Update agent via PUT /api/agents/{id}
+    let update_res = client
+        .put(format!("{base_url}/api/agents/custom_ctx"))
+        .json(&json!({
+            "name": "Custom Agent Updated",
+            "description": "Updated desc",
+            "command": script.display().to_string(),
+            "args": [],
+            "env": env_map,
+            "context_window": 256000
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update_res.status(), reqwest::StatusCode::OK);
+    let updated: Value = update_res.json().await.unwrap();
+    assert_eq!(updated["name"], "Custom Agent Updated");
+    assert_eq!(updated["context_window"], 256000);
+
+    // 3. Filesystem browse & mkdir endpoints
+    let browse: Value = client
+        .get(format!("{base_url}/api/fs/browse"))
+        .query(&[("path", temp.path().to_str().unwrap())])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entries = browse["entries"].as_array().unwrap();
+    let repo_entry = entries.iter().find(|e| e["name"] == "repo_ctx").unwrap();
+    assert_eq!(repo_entry["is_git_repo"], true);
+
+    let mkdir_res = client
+        .post(format!("{base_url}/api/fs/mkdir"))
+        .json(&json!({
+            "parent_path": project_dir,
+            "name": "created_via_dialog"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mkdir_res.status(), reqwest::StatusCode::CREATED);
+    assert!(project_dir.join("created_via_dialog").is_dir());
+
+    // 4. Context Window tracking via usage_update & PromptResponse.usage
+    let snap: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({ "agent_id": "custom_ctx", "cwd": project_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap["context_window"], 256000);
+    let tab_id = snap["tab_id"].as_str().unwrap().to_string();
+
+    let prompt_res = client
+        .post(format!("{base_url}/api/sessions/{tab_id}/prompt"))
+        .json(&json!({ "text": "REPORT_USAGE" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prompt_res.status(), reqwest::StatusCode::ACCEPTED);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let sessions: Vec<Value> = client
+            .get(format!("{base_url}/api/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let current = sessions.iter().find(|s| s["tab_id"] == tab_id).unwrap();
+        if current["context_used"] == 42000
+            && current["context_window"] == 200000
+            && current["token_usage"]["input_tokens"] == 40000
+        {
+            assert_eq!(current["session_cost"]["amount"], 0.15);
+            assert_eq!(current["session_cost"]["currency"], "USD");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Context window usage_update did not reflect in SessionSnapshot: {current:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 5. Delete agent via DELETE /api/agents/{id}
+    let del_res = client
+        .delete(format!("{base_url}/api/agents/custom_ctx"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), reqwest::StatusCode::OK);
+    let persisted_after = agent_hub::config::load_or_create_global_config(&cfg_path).unwrap();
+    assert!(persisted_after.agents.is_empty());
 
     manager.shutdown_all().await;
     server_handle.abort();

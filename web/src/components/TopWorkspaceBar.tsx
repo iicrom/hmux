@@ -9,6 +9,7 @@ import {
   IconPlus,
   IconSearch,
   IconShieldAlert,
+  IconSliders,
   IconSun,
   IconSwap,
   IconTerminal,
@@ -22,6 +23,7 @@ export const TopWorkspaceBar: React.FC = () => {
     setSplitMode,
     swapPanes,
     setNewModalOpen,
+    setAgentsModalOpen,
     setApprovalCenterOpen,
     setCommandPaletteOpen,
     setDrawerOpen,
@@ -191,6 +193,24 @@ export const TopWorkspaceBar: React.FC = () => {
         >
           <IconTerminal size={14} />
           <span className="hidden xl:inline">日志</span>
+        </button>
+
+        {/* Agents Config Menu Button */}
+        <button
+          type="button"
+          onClick={() => setAgentsModalOpen(true)}
+          className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+            state.agentsModalOpen
+              ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
+              : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+          }`}
+          title="管理与新增 ACP Agents 配置 (Alt+G)"
+        >
+          <IconSliders size={14} />
+          <span className="hidden lg:inline">Agents</span>
+          <span className="rounded bg-[var(--bg-panel)] px-1 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
+            {state.agents.length}
+          </span>
         </button>
 
         {/* Desktop Notifications permission button */}

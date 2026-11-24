@@ -61,6 +61,7 @@ async fn main() -> Result<()> {
             let internal_url = format!("http://{local_addr}/internal/mcp");
 
             let manager = manager::SessionManager::new(hub_config, internal_url);
+            manager.set_config_path(Some(config_path)).await;
             let app = server::build_router(manager.clone(), web_dir);
 
             tracing::info!(%local_addr, "Hmux agent-hub listening (loopback only)");

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,6 +22,25 @@ pub enum TabStatus {
     Closed,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionCost {
+    pub amount: f64,
+    pub currency: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct TokenUsageBreakdown {
+    pub total_tokens: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_write_tokens: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     pub tab_id: String,
@@ -38,6 +58,14 @@ pub struct SessionSnapshot {
     pub error_message: Option<String>,
     #[serde(default)]
     pub pid: Option<u32>,
+    #[serde(default)]
+    pub context_used: Option<u64>,
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    #[serde(default)]
+    pub session_cost: Option<SessionCost>,
+    #[serde(default)]
+    pub token_usage: Option<TokenUsageBreakdown>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,4 +167,57 @@ pub enum InternalDelegateStreamItem {
     Error {
         message: String,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentUpsertRequest {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub context_window: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsBrowseEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_git_repo: bool,
+    pub has_hub_config: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsRootShortcut {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsBreadcrumb {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsBrowseResponse {
+    pub current_path: PathBuf,
+    pub parent_path: Option<PathBuf>,
+    pub breadcrumbs: Vec<FsBreadcrumb>,
+    pub entries: Vec<FsBrowseEntry>,
+    pub roots: Vec<FsRootShortcut>,
+    pub is_git_repo: bool,
+    pub has_hub_config: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsMkdirRequest {
+    pub parent_path: PathBuf,
+    pub name: String,
 }

@@ -19,6 +19,59 @@ pub struct AgentDefinition {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+}
+
+impl AgentDefinition {
+    pub fn normalized_and_validated(mut self) -> Result<Self> {
+        self.id = self.id.trim().to_string();
+        self.name = self.name.trim().to_string();
+        self.description = self.description.trim().to_string();
+        self.command = self.command.trim().to_string();
+        self.args = self
+            .args
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.env = self
+            .env
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let key = k.trim().to_string();
+                if key.is_empty() {
+                    None
+                } else {
+                    Some((key, v))
+                }
+            })
+            .collect();
+
+        if self.id.is_empty() {
+            bail!("Agent id cannot be empty");
+        }
+        if !self
+            .id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            bail!(
+                "Agent id '{}' may only contain ASCII letters, digits, '-' and '_'",
+                self.id
+            );
+        }
+        if self.name.is_empty() {
+            bail!("Agent name cannot be empty");
+        }
+        if self.command.is_empty() {
+            bail!("Agent command cannot be empty");
+        }
+        if matches!(self.context_window, Some(0)) {
+            self.context_window = None;
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -45,6 +98,7 @@ impl Default for HubConfig {
                     command: "/usr/local/bin/claude-agent-acp".to_string(),
                     args: vec![],
                     env: HashMap::new(),
+                    context_window: Some(200_000),
                 },
                 AgentDefinition {
                     id: "agy".to_string(),
@@ -53,6 +107,7 @@ impl Default for HubConfig {
                     command: "agy".to_string(),
                     args: vec!["acp".to_string()],
                     env: HashMap::new(),
+                    context_window: Some(1_000_000),
                 },
                 AgentDefinition {
                     id: "codex".to_string(),
@@ -61,6 +116,7 @@ impl Default for HubConfig {
                     command: "/usr/local/bin/codex-acp".to_string(),
                     args: vec![],
                     env: HashMap::new(),
+                    context_window: Some(200_000),
                 },
             ],
         }
@@ -94,15 +150,8 @@ pub fn default_global_config_path() -> Result<PathBuf> {
 
 pub fn load_or_create_global_config(path: &Path) -> Result<HubConfig> {
     if !path.exists() {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("Failed to create config directory {}", parent.display())
-            })?;
-        }
         let default_cfg = HubConfig::default();
-        let json = serde_json::to_string_pretty(&default_cfg)?;
-        std::fs::write(path, json)
-            .with_context(|| format!("Failed to write default config {}", path.display()))?;
+        save_global_config(path, &default_cfg)?;
         return Ok(default_cfg);
     }
 
@@ -111,6 +160,21 @@ pub fn load_or_create_global_config(path: &Path) -> Result<HubConfig> {
     let cfg: HubConfig = serde_json::from_str(&raw)
         .with_context(|| format!("Failed to parse config {}", path.display()))?;
     Ok(cfg)
+}
+
+pub fn save_global_config(path: &Path, cfg: &HubConfig) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!("Failed to create config directory {}", parent.display())
+        })?;
+    }
+    let json = serde_json::to_string_pretty(cfg)?;
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, &json)
+        .with_context(|| format!("Failed to write temp config {}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, path)
+        .with_context(|| format!("Failed to persist config {}", path.display()))?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -341,5 +405,45 @@ mod tests {
         assert!(cfg.validated_bind_addr(None).is_ok());
         cfg.bind = "0.0.0.0:4321".to_string();
         assert!(cfg.validated_bind_addr(None).is_err());
+    }
+
+    #[test]
+    fn agent_validation_and_save_global_config() {
+        let valid = AgentDefinition {
+            id: "  my_agent-1 ".to_string(),
+            name: " My Agent ".to_string(),
+            description: " desc ".to_string(),
+            command: " /bin/echo ".to_string(),
+            args: vec!["  acp ".to_string(), "   ".to_string()],
+            env: HashMap::from([("KEY".to_string(), "VAL".to_string()), ("".to_string(), "X".to_string())]),
+            context_window: Some(128_000),
+        }
+        .normalized_and_validated()
+        .unwrap();
+        assert_eq!(valid.id, "my_agent-1");
+        assert_eq!(valid.args, vec!["acp"]);
+        assert_eq!(valid.env.len(), 1);
+        assert_eq!(valid.context_window, Some(128_000));
+
+        let invalid = AgentDefinition {
+            id: "bad id!".to_string(),
+            name: "Bad".to_string(),
+            description: String::new(),
+            command: "echo".to_string(),
+            args: vec![],
+            env: HashMap::new(),
+            context_window: None,
+        };
+        assert!(invalid.normalized_and_validated().is_err());
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("agents.json");
+        let cfg = HubConfig {
+            bind: DEFAULT_BIND_ADDR.to_string(),
+            agents: vec![valid],
+        };
+        save_global_config(&path, &cfg).unwrap();
+        let reloaded = load_or_create_global_config(&path).unwrap();
+        assert_eq!(cfg, reloaded);
     }
 }

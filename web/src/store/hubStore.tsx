@@ -9,16 +9,19 @@ import React, {
 } from "react";
 import type {
   AgentInfo,
+  AgentUpsertPayload,
   DebugLogEntry,
   PaneTarget,
   PendingPermissionItem,
   PermissionRequestPayload,
   ResolvedTheme,
+  SessionCost,
   SessionNotificationPayload,
   SessionSnapshot,
   TabStatus,
   ThemeMode,
   TimelineItem,
+  TokenUsageBreakdown,
   ToolCallData,
   WsEnvelope,
 } from "../types/protocol";
@@ -88,6 +91,7 @@ export interface HubState {
   sidebarCollapsed: boolean;
   newModalOpen: boolean;
   newModalTargetPane: PaneTarget;
+  agentsModalOpen: boolean;
   approvalCenterOpen: boolean;
   commandPaletteOpen: boolean;
   themeMode: ThemeMode;
@@ -115,6 +119,7 @@ const initialState: HubState = {
   sidebarCollapsed: false,
   newModalOpen: false,
   newModalTargetPane: "primary",
+  agentsModalOpen: false,
   approvalCenterOpen: false,
   commandPaletteOpen: false,
   themeMode: initialThemeMode,
@@ -137,6 +142,7 @@ type Action =
   | { type: "SET_SIDEBAR_WIDTH"; width: number }
   | { type: "SET_SIDEBAR_COLLAPSED"; collapsed: boolean }
   | { type: "SET_NEW_MODAL_OPEN"; open: boolean; targetPane?: PaneTarget }
+  | { type: "SET_AGENTS_MODAL_OPEN"; open: boolean }
   | { type: "SET_APPROVAL_CENTER_OPEN"; open: boolean }
   | { type: "SET_COMMAND_PALETTE_OPEN"; open: boolean }
   | { type: "SET_THEME_MODE"; mode: ThemeMode; resolved: ResolvedTheme }
@@ -265,6 +271,9 @@ function applyWsEnvelope(
         acp_session_id?: string | null;
         error_message?: string | null;
         stop_reason?: string | null;
+        context_used?: number | null;
+        context_window?: number | null;
+        token_usage?: TokenUsageBreakdown | null;
       };
       const existing = state.sessions[tab_id];
       const sessions = existing
@@ -276,6 +285,12 @@ function applyWsEnvelope(
               acp_session_id: p.acp_session_id ?? existing.acp_session_id,
               error_message:
                 p.error_message ?? (p.status === "error" ? existing.error_message : null),
+              context_used:
+                p.context_used !== undefined ? p.context_used : existing.context_used,
+              context_window:
+                p.context_window !== undefined ? p.context_window : existing.context_window,
+              token_usage:
+                p.token_usage !== undefined ? p.token_usage : existing.token_usage,
             },
           }
         : state.sessions;
@@ -293,11 +308,35 @@ function applyWsEnvelope(
       const notif = payload as SessionNotificationPayload;
       const update = notif?.update;
       let timelines = state.timelines;
+      let sessions = state.sessions;
       if (update) {
         const list = [...(state.timelines[tab_id] ?? [])];
         const kind = update.sessionUpdate;
 
-        if (kind === "agent_message_chunk") {
+        if (kind === "usage_update") {
+          const usageUpd = update as {
+            used?: number;
+            size?: number;
+            cost?: SessionCost | null;
+          };
+          const existing = state.sessions[tab_id];
+          if (existing) {
+            sessions = {
+              ...state.sessions,
+              [tab_id]: {
+                ...existing,
+                context_used:
+                  typeof usageUpd.used === "number" ? usageUpd.used : existing.context_used,
+                context_window:
+                  typeof usageUpd.size === "number" && usageUpd.size > 0
+                    ? usageUpd.size
+                    : existing.context_window,
+                session_cost:
+                  usageUpd.cost !== undefined ? usageUpd.cost : existing.session_cost,
+              },
+            };
+          }
+        } else if (kind === "agent_message_chunk") {
           const text = (update as { content?: { text?: string } }).content?.text ?? "";
           if (text) {
             const last = list[list.length - 1];
@@ -400,7 +439,7 @@ function applyWsEnvelope(
         raw: payload,
       });
 
-      return { ...state, timelines, logs };
+      return { ...state, sessions, timelines, logs };
     }
 
     case "permission_requested": {
@@ -670,6 +709,9 @@ function reducer(state: HubState, action: Action): HubState {
         newModalTargetPane: action.targetPane ?? "primary",
       };
 
+    case "SET_AGENTS_MODAL_OPEN":
+      return { ...state, agentsModalOpen: action.open };
+
     case "SET_APPROVAL_CENTER_OPEN":
       return { ...state, approvalCenterOpen: action.open };
 
@@ -732,12 +774,17 @@ export interface HubContextValue {
   setSidebarWidth: (width: number) => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
   setNewModalOpen: (open: boolean, targetPane?: PaneTarget) => void;
+  setAgentsModalOpen: (open: boolean) => void;
   setApprovalCenterOpen: (open: boolean) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setThemeMode: (mode: ThemeMode) => void;
   cycleThemeMode: () => void;
   addRecentCwd: (cwd: string) => void;
   removeRecentCwd: (cwd: string) => void;
+  refreshAgents: () => Promise<void>;
+  addAgent: (payload: AgentUpsertPayload) => Promise<AgentInfo>;
+  updateAgent: (agentId: string, payload: AgentUpsertPayload) => Promise<AgentInfo>;
+  deleteAgent: (agentId: string) => Promise<void>;
   createSession: (
     agentId: string,
     cwd: string,
@@ -942,6 +989,10 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     dispatch({ type: "SET_NEW_MODAL_OPEN", open, targetPane });
   }, []);
 
+  const setAgentsModalOpen = useCallback((open: boolean) => {
+    dispatch({ type: "SET_AGENTS_MODAL_OPEN", open });
+  }, []);
+
   const setApprovalCenterOpen = useCallback((open: boolean) => {
     dispatch({ type: "SET_APPROVAL_CENTER_OPEN", open });
   }, []);
@@ -990,6 +1041,62 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       dispatch({ type: "SET_RECENT_CWDS", cwds: next });
     },
     [state.recentCwds]
+  );
+
+  const refreshAgents = useCallback(async () => {
+    const res = await fetch("/api/agents");
+    if (res.ok) {
+      const agents = (await res.json()) as AgentInfo[];
+      dispatch({ type: "SET_AGENTS", agents });
+    }
+  }, []);
+
+  const addAgent = useCallback(
+    async (payload: AgentUpsertPayload) => {
+      const res = await fetch("/api/agents", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const body = (await res.json().catch(() => ({}))) as AgentInfo & { error?: string };
+      if (!res.ok) {
+        throw new Error(body.error ?? `Failed to add agent (${res.status})`);
+      }
+      await refreshAgents();
+      return body;
+    },
+    [refreshAgents]
+  );
+
+  const updateAgent = useCallback(
+    async (agentId: string, payload: AgentUpsertPayload) => {
+      const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const body = (await res.json().catch(() => ({}))) as AgentInfo & { error?: string };
+      if (!res.ok) {
+        throw new Error(body.error ?? `Failed to update agent (${res.status})`);
+      }
+      await refreshAgents();
+      return body;
+    },
+    [refreshAgents]
+  );
+
+  const deleteAgent = useCallback(
+    async (agentId: string) => {
+      const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}`, {
+        method: "DELETE",
+      });
+      const body = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        throw new Error(body.error ?? `Failed to delete agent (${res.status})`);
+      }
+      await refreshAgents();
+    },
+    [refreshAgents]
   );
 
   const createSession = useCallback(
@@ -1103,12 +1210,17 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         setSidebarWidth,
         setSidebarCollapsed,
         setNewModalOpen,
+        setAgentsModalOpen,
         setApprovalCenterOpen,
         setCommandPaletteOpen,
         setThemeMode,
         cycleThemeMode,
         addRecentCwd,
         removeRecentCwd,
+        refreshAgents,
+        addAgent,
+        updateAgent,
+        deleteAgent,
         createSession,
         sendPrompt,
         cancelSession,

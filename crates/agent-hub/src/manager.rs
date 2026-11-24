@@ -2,11 +2,13 @@ use crate::acp::client::{
     AgentCommand, SessionCallbacks, SessionLaunchParams, TurnEvent, TurnObserver, start_acp_session,
 };
 use crate::acp::process::{AgentProcessSpec, terminate_process_tree};
-use crate::config::{AgentDefinition, CollaborationConfig, HubConfig, load_project_collaboration};
+use crate::config::{
+    AgentDefinition, CollaborationConfig, HubConfig, load_project_collaboration, save_global_config,
+};
 use crate::discovery::discover_system_proxy_env;
 use crate::protocol::{
-    InternalAgentSummary, InternalDelegateStreamItem, PermissionDecisionRequest, SessionSnapshot,
-    TabStatus, WsEnvelope, WsEventType,
+    InternalAgentSummary, InternalDelegateStreamItem, PermissionDecisionRequest, SessionCost,
+    SessionSnapshot, TabStatus, TokenUsageBreakdown, WsEnvelope, WsEventType,
 };
 use agent_client_protocol::v1::schema::{
     PermissionOptionId, RequestPermissionOutcome, RequestPermissionRequest,
@@ -44,6 +46,10 @@ struct SessionNode {
     status: TabStatus,
     error_message: Option<String>,
     pid: Option<u32>,
+    context_used: Option<u64>,
+    context_window: Option<u64>,
+    session_cost: Option<SessionCost>,
+    token_usage: Option<TokenUsageBreakdown>,
     child: Option<Arc<Mutex<Child>>>,
     cmd_tx: Option<mpsc::Sender<AgentCommand>>,
     close_notify: Option<Arc<Notify>>,
@@ -66,12 +72,17 @@ impl SessionNode {
             status: self.status,
             error_message: self.error_message.clone(),
             pid: self.pid,
+            context_used: self.context_used,
+            context_window: self.context_window,
+            session_cost: self.session_cost.clone(),
+            token_usage: self.token_usage.clone(),
         }
     }
 }
 
 pub struct SessionManager {
     config: RwLock<HubConfig>,
+    config_path: RwLock<Option<PathBuf>>,
     internal_mcp_url: RwLock<String>,
     relay_executable: RwLock<Option<PathBuf>>,
     sessions: RwLock<HashMap<String, SessionNode>>,
@@ -92,6 +103,7 @@ enum ManagerCallbackMsg {
         status: TabStatus,
         error: Option<String>,
         stop_reason: Option<String>,
+        usage: Option<TokenUsageBreakdown>,
     },
     SessionUpdate {
         tab_id: String,
@@ -119,6 +131,7 @@ impl SessionManager {
         let (callback_tx, mut callback_rx) = mpsc::unbounded_channel::<ManagerCallbackMsg>();
         let manager = Arc::new(Self {
             config: RwLock::new(config),
+            config_path: RwLock::new(None),
             internal_mcp_url: RwLock::new(internal_mcp_url),
             relay_executable: RwLock::new(None),
             sessions: RwLock::new(HashMap::new()),
@@ -161,8 +174,9 @@ impl SessionManager {
                 status,
                 error,
                 stop_reason,
+                usage,
             } => {
-                let (parent_tab_id, acp_session_id) = {
+                let (parent_tab_id, acp_session_id, context_used, context_window, token_usage) = {
                     let mut sessions = self.sessions.write().await;
                     if let Some(node) = sessions.get_mut(&tab_id) {
                         node.status = status;
@@ -171,7 +185,16 @@ impl SessionManager {
                         } else if status != TabStatus::Error {
                             node.error_message = None;
                         }
-                        (node.parent_tab_id.clone(), node.acp_session_id.clone())
+                        if let Some(u) = usage {
+                            node.token_usage = Some(u);
+                        }
+                        (
+                            node.parent_tab_id.clone(),
+                            node.acp_session_id.clone(),
+                            node.context_used,
+                            node.context_window,
+                            node.token_usage.clone(),
+                        )
                     } else {
                         return;
                     }
@@ -185,17 +208,40 @@ impl SessionManager {
                         "acp_session_id": acp_session_id,
                         "error_message": error,
                         "stop_reason": stop_reason,
+                        "context_used": context_used,
+                        "context_window": context_window,
+                        "token_usage": token_usage,
                     }),
                 ))
                 .await;
             }
             ManagerCallbackMsg::SessionUpdate { tab_id, raw_json } => {
-                let parent_tab_id = self
-                    .sessions
-                    .read()
-                    .await
-                    .get(&tab_id)
-                    .and_then(|n| n.parent_tab_id.clone());
+                let parent_tab_id = {
+                    let mut sessions = self.sessions.write().await;
+                    if let Some(node) = sessions.get_mut(&tab_id) {
+                        if let Some(update) = raw_json.get("update")
+                            && update.get("sessionUpdate").and_then(|v| v.as_str())
+                                == Some("usage_update")
+                        {
+                            if let Some(used) = update.get("used").and_then(|v| v.as_u64()) {
+                                node.context_used = Some(used);
+                            }
+                            if let Some(size) = update.get("size").and_then(|v| v.as_u64())
+                                && size > 0
+                            {
+                                node.context_window = Some(size);
+                            }
+                            if let Some(cost_val) = update.get("cost")
+                                && let Ok(cost) = serde_json::from_value::<SessionCost>(cost_val.clone())
+                            {
+                                node.session_cost = Some(cost);
+                            }
+                        }
+                        node.parent_tab_id.clone()
+                    } else {
+                        None
+                    }
+                };
                 self.emit_event(WsEnvelope::new(
                     WsEventType::SessionUpdate,
                     tab_id,
@@ -327,8 +373,59 @@ impl SessionManager {
         self.ws_tx.subscribe()
     }
 
+    pub async fn set_config_path(&self, path: Option<PathBuf>) {
+        *self.config_path.write().await = path;
+    }
+
     pub async fn list_agents(&self) -> Vec<AgentDefinition> {
         self.config.read().await.agents.clone()
+    }
+
+    pub async fn add_agent(&self, req: AgentDefinition) -> Result<AgentDefinition> {
+        let agent = req.normalized_and_validated()?;
+        let mut cfg = self.config.write().await;
+        if cfg.agents.iter().any(|a| a.id == agent.id) {
+            bail!("Agent '{}' already exists", agent.id);
+        }
+        let mut next_cfg = cfg.clone();
+        next_cfg.agents.push(agent.clone());
+        if let Some(path) = self.config_path.read().await.as_ref() {
+            save_global_config(path, &next_cfg)?;
+        }
+        *cfg = next_cfg;
+        Ok(agent)
+    }
+
+    pub async fn update_agent(&self, agent_id: &str, mut req: AgentDefinition) -> Result<AgentDefinition> {
+        req.id = agent_id.to_string();
+        let agent = req.normalized_and_validated()?;
+        let mut cfg = self.config.write().await;
+        let idx = cfg
+            .agents
+            .iter()
+            .position(|a| a.id == agent_id)
+            .with_context(|| format!("Agent '{agent_id}' not found"))?;
+        let mut next_cfg = cfg.clone();
+        next_cfg.agents[idx] = agent.clone();
+        if let Some(path) = self.config_path.read().await.as_ref() {
+            save_global_config(path, &next_cfg)?;
+        }
+        *cfg = next_cfg;
+        Ok(agent)
+    }
+
+    pub async fn delete_agent(&self, agent_id: &str) -> Result<()> {
+        let mut cfg = self.config.write().await;
+        if !cfg.agents.iter().any(|a| a.id == agent_id) {
+            bail!("Agent '{agent_id}' not found");
+        }
+        let mut next_cfg = cfg.clone();
+        next_cfg.agents.retain(|a| a.id != agent_id);
+        if let Some(path) = self.config_path.read().await.as_ref() {
+            save_global_config(path, &next_cfg)?;
+        }
+        *cfg = next_cfg;
+        Ok(())
     }
 
     pub async fn list_sessions(&self) -> Vec<SessionSnapshot> {
@@ -473,6 +570,10 @@ impl SessionManager {
             status: TabStatus::Starting,
             error_message: None,
             pid: handle.pid,
+            context_used: None,
+            context_window: agent.context_window,
+            session_cost: None,
+            token_usage: None,
             child: Some(handle.child),
             cmd_tx: Some(handle.cmd_tx),
             close_notify: Some(handle.close_notify),
@@ -1165,12 +1266,14 @@ impl SessionCallbacks for ManagerCallbacks {
         status: TabStatus,
         error: Option<String>,
         stop_reason: Option<String>,
+        usage: Option<TokenUsageBreakdown>,
     ) {
         let _ = self.manager.callback_tx.send(ManagerCallbackMsg::Status {
             tab_id: tab_id.to_string(),
             status,
             error,
             stop_reason,
+            usage,
         });
     }
 
