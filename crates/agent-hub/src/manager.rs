@@ -5,9 +5,14 @@ use crate::acp::process::{AgentProcessSpec, terminate_process_tree};
 use crate::config::{
     AgentDefinition, CollaborationConfig, HubConfig, load_project_collaboration,
 };
+use crate::discovery::{
+    discover_running_agents, discover_system_proxy_env, extract_user_request_text,
+    merge_discovered_installed_agents, resolve_agy_session_metadata,
+};
 use crate::protocol::{
-    InternalAgentSummary, InternalDelegateStreamItem, PermissionDecisionRequest, SessionSnapshot,
-    TabStatus, WsEnvelope, WsEventType,
+    AttachDiscoveredAgentRequest, DiscoveredRunningAgent, InternalAgentSummary,
+    InternalDelegateStreamItem, PermissionDecisionRequest, SessionSnapshot, TabStatus, WsEnvelope,
+    WsEventType,
 };
 use agent_client_protocol::v1::schema::{
     PermissionOptionId, RequestPermissionOutcome, RequestPermissionRequest,
@@ -15,9 +20,10 @@ use agent_client_protocol::v1::schema::{
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::process::Child;
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc, oneshot};
 
@@ -44,6 +50,8 @@ struct SessionNode {
     status: TabStatus,
     error_message: Option<String>,
     pid: Option<u32>,
+    is_external: bool,
+    title: Option<String>,
     child: Option<Arc<Mutex<Child>>>,
     cmd_tx: Option<mpsc::Sender<AgentCommand>>,
     close_notify: Option<Arc<Notify>>,
@@ -65,6 +73,9 @@ impl SessionNode {
             sub_agent_mode: self.sub_agent_mode.clone(),
             status: self.status,
             error_message: self.error_message.clone(),
+            pid: self.pid,
+            is_external: self.is_external,
+            title: self.title.clone(),
         }
     }
 }
@@ -82,6 +93,10 @@ pub struct SessionManager {
 }
 
 enum ManagerCallbackMsg {
+    Initialized {
+        tab_id: String,
+        acp_session_id: String,
+    },
     Status {
         tab_id: String,
         status: TabStatus,
@@ -109,7 +124,8 @@ enum ManagerCallbackMsg {
 }
 
 impl SessionManager {
-    pub fn new(config: HubConfig, internal_mcp_url: String) -> Arc<Self> {
+    pub fn new(mut config: HubConfig, internal_mcp_url: String) -> Arc<Self> {
+        config.agents = merge_discovered_installed_agents(&config.agents);
         let (ws_tx, _) = broadcast::channel(1024);
         let (callback_tx, mut callback_rx) = mpsc::unbounded_channel::<ManagerCallbackMsg>();
         let manager = Arc::new(Self {
@@ -139,13 +155,25 @@ impl SessionManager {
 
     async fn handle_callback_msg(&self, msg: ManagerCallbackMsg) {
         match msg {
+            ManagerCallbackMsg::Initialized {
+                tab_id,
+                acp_session_id,
+            } => {
+                let mut sessions = self.sessions.write().await;
+                if let Some(node) = sessions.get_mut(&tab_id) {
+                    node.acp_session_id = Some(acp_session_id);
+                    if node.status == TabStatus::Starting {
+                        node.status = TabStatus::Idle;
+                    }
+                }
+            }
             ManagerCallbackMsg::Status {
                 tab_id,
                 status,
                 error,
                 stop_reason,
             } => {
-                let parent_tab_id = {
+                let (parent_tab_id, acp_session_id) = {
                     let mut sessions = self.sessions.write().await;
                     if let Some(node) = sessions.get_mut(&tab_id) {
                         node.status = status;
@@ -154,7 +182,7 @@ impl SessionManager {
                         } else if status != TabStatus::Error {
                             node.error_message = None;
                         }
-                        node.parent_tab_id.clone()
+                        (node.parent_tab_id.clone(), node.acp_session_id.clone())
                     } else {
                         return;
                     }
@@ -165,6 +193,7 @@ impl SessionManager {
                     parent_tab_id,
                     json!({
                         "status": status,
+                        "acp_session_id": acp_session_id,
                         "error_message": error,
                         "stop_reason": stop_reason,
                     }),
@@ -386,7 +415,12 @@ impl SessionManager {
         let relay_executable = self.relay_executable.read().await.clone();
 
         // Unified environment variables injected for every ACP child process.
-        let mut env = agent.env.clone();
+        // Also auto-inherit system/running-agent proxy variables if not explicitly set,
+        // preventing cloud-backed ACP agents (like `agy acp`) from hanging on network timeouts.
+        let mut env = discover_system_proxy_env();
+        for (k, v) in &agent.env {
+            env.insert(k.clone(), v.clone());
+        }
         env.insert("AGENT_HUB_INTERNAL_URL".to_string(), internal_url.clone());
         env.insert("AGENT_HUB_SESSION_TOKEN".to_string(), session_token.clone());
         env.insert("AGENT_HUB_DEPTH".to_string(), depth.to_string());
@@ -396,25 +430,55 @@ impl SessionManager {
         );
         env.insert("AGENT_HUB_CALL_STACK".to_string(), call_stack.join(","));
 
+        let launch_params = SessionLaunchParams {
+            tab_id: tab_id.clone(),
+            process_spec: AgentProcessSpec {
+                agent_id: agent.id.clone(),
+                command: agent.command.clone(),
+                args: agent.args.clone(),
+                env,
+                cwd: cwd.clone(),
+            },
+            cwd: cwd.clone(),
+            depth,
+            max_depth: collaboration.max_depth,
+            call_stack: call_stack.clone(),
+            collaboration_enabled: collaboration.enabled,
+            internal_mcp_url: internal_url,
+            session_token: session_token.clone(),
+            relay_executable,
+        };
+
+        let callbacks: Arc<dyn SessionCallbacks> = Arc::new(ManagerCallbacks {
+            manager: Arc::clone(self),
+        });
+
+        // Step 1: Synchronously spawn the process so missing binaries fail immediately (<1ms)
+        // and `pid`, `child`, `cmd_tx`, `close_notify` are owned by `SessionNode` from the start.
+        let handle = start_acp_session(launch_params, callbacks).await?;
+        let mut init_rx = handle.init_rx;
+
         let node = SessionNode {
             tab_id: tab_id.clone(),
             parent_tab_id: parent_tab_id.clone(),
             child_tab_ids: Vec::new(),
             agent_id: agent.id.clone(),
             agent_name: agent.name.clone(),
-            cwd: cwd.clone(),
+            cwd,
             acp_session_id: None,
             depth,
-            call_stack: call_stack.clone(),
+            call_stack,
             session_token: session_token.clone(),
-            collaboration: collaboration.clone(),
+            collaboration,
             sub_agent_mode,
             status: TabStatus::Starting,
             error_message: None,
-            pid: None,
-            child: None,
-            cmd_tx: None,
-            close_notify: None,
+            pid: handle.pid,
+            is_external: false,
+            title: None,
+            child: Some(handle.child),
+            cmd_tx: Some(handle.cmd_tx),
+            close_notify: Some(handle.close_notify),
         };
         let initial_snapshot = node.snapshot();
 
@@ -440,50 +504,89 @@ impl SessionManager {
         ))
         .await;
 
-        let launch_params = SessionLaunchParams {
-            tab_id: tab_id.clone(),
-            process_spec: AgentProcessSpec {
-                agent_id: agent.id.clone(),
-                command: agent.command.clone(),
-                args: agent.args.clone(),
-                env,
-                cwd,
-            },
-            cwd: initial_snapshot.cwd.clone(),
-            depth,
-            max_depth: collaboration.max_depth,
-            call_stack,
-            collaboration_enabled: collaboration.enabled,
-            internal_mcp_url: internal_url,
-            session_token: session_token.clone(),
-            relay_executable,
+        // Step 2: Wait up to a short initial grace window for fast ACP agents (e.g. mock agents
+        // or fast local binaries). If the agent takes longer (e.g. `agy acp` booting its language
+        // server), return the `Starting` snapshot immediately for root sessions so the UI modal
+        // never hangs, while the ACP handshake completes asynchronously in the background.
+        let wait_budget = if depth == 0 {
+            Duration::from_millis(600)
+        } else {
+            Duration::from_secs(45)
         };
 
-        let callbacks: Arc<dyn SessionCallbacks> = Arc::new(ManagerCallbacks {
-            manager: Arc::clone(self),
-        });
-
-        match start_acp_session(launch_params, callbacks).await {
-            Ok(handle) => {
+        match tokio::time::timeout(wait_budget, &mut init_rx).await {
+            Ok(Ok(Ok(acp_session_id))) => {
                 let snapshot = {
                     let mut sessions = self.sessions.write().await;
                     let node = sessions
                         .get_mut(&tab_id)
                         .context("Session disappeared during startup")?;
-                    node.acp_session_id = Some(handle.acp_session_id);
-                    node.pid = handle.pid;
-                    node.child = Some(handle.child);
-                    node.cmd_tx = Some(handle.cmd_tx);
-                    node.close_notify = Some(handle.close_notify);
-                    node.status = TabStatus::Idle;
+                    node.acp_session_id = Some(acp_session_id);
+                    if node.status == TabStatus::Starting {
+                        node.status = TabStatus::Idle;
+                    }
                     node.snapshot()
                 };
                 Ok(snapshot)
             }
-            Err(err) => {
+            Ok(Ok(Err(err_msg))) => {
                 self.cleanup_failed_session(&tab_id, &parent_tab_id, &session_token)
                     .await;
-                Err(err)
+                bail!("{err_msg}");
+            }
+            Ok(Err(_closed)) => {
+                self.cleanup_failed_session(&tab_id, &parent_tab_id, &session_token)
+                    .await;
+                bail!("Agent exited before completing ACP session initialization");
+            }
+            Err(_elapsed) => {
+                // Handshake is still in progress in the background task; spawn a watcher
+                // to update `acp_session_id` or mark error when `init_rx` eventually resolves.
+                let mgr = Arc::clone(self);
+                let tab_bg = tab_id.clone();
+                let parent_bg = parent_tab_id.clone();
+                tokio::spawn(async move {
+                    match init_rx.await {
+                        Ok(Ok(acp_session_id)) => {
+                            let mut sessions = mgr.sessions.write().await;
+                            if let Some(node) = sessions.get_mut(&tab_bg) {
+                                node.acp_session_id = Some(acp_session_id);
+                                if node.status == TabStatus::Starting {
+                                    node.status = TabStatus::Idle;
+                                }
+                            }
+                        }
+                        Ok(Err(err_msg)) => {
+                            {
+                                let mut sessions = mgr.sessions.write().await;
+                                if let Some(node) = sessions.get_mut(&tab_bg) {
+                                    node.status = TabStatus::Error;
+                                    node.error_message = Some(err_msg.clone());
+                                }
+                            }
+                            mgr.emit_event(WsEnvelope::new(
+                                WsEventType::SessionStatus,
+                                tab_bg,
+                                parent_bg,
+                                json!({
+                                    "status": TabStatus::Error,
+                                    "error_message": err_msg,
+                                }),
+                            ))
+                            .await;
+                        }
+                        Err(_) => {}
+                    }
+                });
+
+                let snapshot = {
+                    let sessions = self.sessions.read().await;
+                    sessions
+                        .get(&tab_id)
+                        .map(SessionNode::snapshot)
+                        .unwrap_or(initial_snapshot)
+                };
+                Ok(snapshot)
             }
         }
     }
@@ -495,14 +598,22 @@ impl SessionManager {
         session_token: &str,
     ) {
         self.token_index.write().await.remove(session_token);
-        {
+        let removed = {
             let mut sessions = self.sessions.write().await;
             if let Some(pid) = parent_tab_id
                 && let Some(parent) = sessions.get_mut(pid)
             {
                 parent.child_tab_ids.retain(|id| id != tab_id);
             }
-            sessions.remove(tab_id);
+            sessions.remove(tab_id)
+        };
+        if let Some(node) = removed {
+            if let Some(notify) = node.close_notify {
+                notify.notify_waiters();
+            }
+            if !node.is_external || node.child.is_some() {
+                terminate_process_tree(node.pid, node.child).await;
+            }
         }
         self.event_history.write().await.remove(tab_id);
         self.emit_event(WsEnvelope::new(
@@ -514,19 +625,33 @@ impl SessionManager {
         .await;
     }
 
-    /// Send a prompt turn to an existing Idle session (non-blocking for REST clients).
-    pub async fn send_prompt(&self, tab_id: &str, text: String) -> Result<()> {
-        let cmd_tx = {
+    /// Send a prompt turn to an existing Idle or Starting session (non-blocking for REST clients).
+    /// If the session is an attached external session without an active ACP child worker yet,
+    /// lazily spawns a companion ACP session in the same working directory.
+    pub async fn send_prompt(self: &Arc<Self>, tab_id: &str, text: String) -> Result<()> {
+        let need_companion_worker = {
             let sessions = self.sessions.read().await;
             let node = sessions
                 .get(tab_id)
                 .with_context(|| format!("Session '{tab_id}' not found"))?;
             match node.status {
-                TabStatus::Idle => {}
+                TabStatus::Idle | TabStatus::Starting => {}
                 other => {
                     bail!("Session '{tab_id}' is currently {other:?} and cannot accept a prompt");
                 }
             }
+            node.cmd_tx.is_none() && node.is_external
+        };
+
+        if need_companion_worker {
+            self.ensure_companion_acp_worker(tab_id).await?;
+        }
+
+        let cmd_tx = {
+            let sessions = self.sessions.read().await;
+            let node = sessions
+                .get(tab_id)
+                .with_context(|| format!("Session '{tab_id}' not found"))?;
             node.cmd_tx
                 .clone()
                 .context("Session command channel not ready")?
@@ -541,6 +666,78 @@ impl SessionManager {
             })
             .await
             .map_err(|_| anyhow::anyhow!("Session '{tab_id}' command loop closed"))?;
+        Ok(())
+    }
+
+    async fn ensure_companion_acp_worker(self: &Arc<Self>, tab_id: &str) -> Result<()> {
+        let (agent_id, cwd, depth, call_stack, collaboration, session_token) = {
+            let sessions = self.sessions.read().await;
+            let node = sessions
+                .get(tab_id)
+                .with_context(|| format!("Session '{tab_id}' not found"))?;
+            (
+                node.agent_id.clone(),
+                node.cwd.clone(),
+                node.depth,
+                node.call_stack.clone(),
+                node.collaboration.clone(),
+                node.session_token.clone(),
+            )
+        };
+
+        let agent = {
+            let cfg = self.config.read().await;
+            cfg.find_agent(&agent_id)
+                .cloned()
+                .with_context(|| format!("Unknown agent '{agent_id}'"))?
+        };
+
+        let internal_url = self.internal_mcp_url.read().await.clone();
+        let relay_executable = self.relay_executable.read().await.clone();
+
+        let mut env = discover_system_proxy_env();
+        for (k, v) in &agent.env {
+            env.insert(k.clone(), v.clone());
+        }
+        env.insert("AGENT_HUB_INTERNAL_URL".to_string(), internal_url.clone());
+        env.insert("AGENT_HUB_SESSION_TOKEN".to_string(), session_token.clone());
+        env.insert("AGENT_HUB_DEPTH".to_string(), depth.to_string());
+        env.insert(
+            "AGENT_HUB_MAX_DEPTH".to_string(),
+            collaboration.max_depth.to_string(),
+        );
+        env.insert("AGENT_HUB_CALL_STACK".to_string(), call_stack.join(","));
+
+        let launch_params = SessionLaunchParams {
+            tab_id: tab_id.to_string(),
+            process_spec: AgentProcessSpec {
+                agent_id: agent.id.clone(),
+                command: agent.command.clone(),
+                args: agent.args.clone(),
+                env,
+                cwd: cwd.clone(),
+            },
+            cwd,
+            depth,
+            max_depth: collaboration.max_depth,
+            call_stack,
+            collaboration_enabled: collaboration.enabled,
+            internal_mcp_url: internal_url,
+            session_token,
+            relay_executable,
+        };
+
+        let callbacks: Arc<dyn SessionCallbacks> = Arc::new(ManagerCallbacks {
+            manager: Arc::clone(self),
+        });
+
+        let handle = start_acp_session(launch_params, callbacks).await?;
+        let mut sessions = self.sessions.write().await;
+        if let Some(node) = sessions.get_mut(tab_id) {
+            node.child = Some(handle.child);
+            node.cmd_tx = Some(handle.cmd_tx);
+            node.close_notify = Some(handle.close_notify);
+        }
         Ok(())
     }
 
@@ -726,7 +923,11 @@ impl SessionManager {
             if let Some(notify) = node.close_notify {
                 notify.notify_waiters();
             }
-            terminate_process_tree(node.pid, node.child).await;
+            // Do not kill external user-launched processes unless we spawned a child handle.
+            if !node.is_external || node.child.is_some() {
+                let pid_to_kill = if node.is_external { None } else { node.pid };
+                terminate_process_tree(pid_to_kill, node.child).await;
+            }
 
             self.event_history.write().await.remove(&node.tab_id);
             let _ = self.ws_tx.send(WsEnvelope::new(
@@ -738,6 +939,321 @@ impl SessionManager {
         }
 
         Ok(())
+    }
+
+    /// Discover ACP / Coding Agent processes currently running on the host system.
+    pub async fn discover_running_system_agents(&self) -> Vec<DiscoveredRunningAgent> {
+        let registered = self.list_agents().await;
+        let (managed_pids, attached_sessions) = {
+            let sessions = self.sessions.read().await;
+            let mut managed = HashSet::new();
+            let mut attached = Vec::new();
+            for node in sessions.values() {
+                if !node.is_external
+                    && let Some(pid) = node.pid
+                {
+                    managed.insert(pid);
+                }
+                if node.is_external {
+                    attached.push((
+                        node.tab_id.clone(),
+                        node.pid,
+                        node.acp_session_id.clone(),
+                    ));
+                }
+            }
+            (managed, attached)
+        };
+
+        discover_running_agents(&registered, &managed_pids, &attached_sessions)
+    }
+
+    /// Attach a discovered running system agent process into Hmux as a live monitored session tab.
+    pub async fn attach_discovered_agent(
+        self: &Arc<Self>,
+        req: AttachDiscoveredAgentRequest,
+    ) -> Result<SessionSnapshot> {
+        // If already attached by PID or acp_session_id, return existing tab snapshot
+        {
+            let sessions = self.sessions.read().await;
+            for node in sessions.values() {
+                if node.is_external
+                    && (node.pid == Some(req.pid)
+                        || (req.acp_session_id.is_some() && node.acp_session_id == req.acp_session_id))
+                {
+                    return Ok(node.snapshot());
+                }
+            }
+        }
+
+        let agent_name = {
+            let cfg = self.config.read().await;
+            cfg.find_agent(&req.agent_id)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| match req.agent_id.as_str() {
+                    "agy" => "Antigravity CLI".to_string(),
+                    "opencode" => "OpenCode CLI".to_string(),
+                    "claude" => "Claude Code".to_string(),
+                    "codex" => "Codex CLI".to_string(),
+                    other => other.to_string(),
+                })
+        };
+
+        let cwd = if req.cwd.is_absolute() && req.cwd.is_dir() {
+            req.cwd
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+        };
+
+        let collaboration = load_project_collaboration(&cwd).unwrap_or_default();
+        let tab_id = uuid::Uuid::new_v4().to_string();
+        let session_token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+
+        let (resolved_title, transcript_path) = match req.acp_session_id.as_deref() {
+            Some(sid) if req.agent_id == "agy" => resolve_agy_session_metadata(sid, Some(&cwd)),
+            _ => (None, None),
+        };
+        let title = req.title.or(resolved_title);
+
+        let close_notify = Arc::new(Notify::new());
+        let node = SessionNode {
+            tab_id: tab_id.clone(),
+            parent_tab_id: None,
+            child_tab_ids: Vec::new(),
+            agent_id: req.agent_id.clone(),
+            agent_name,
+            cwd: cwd.clone(),
+            acp_session_id: req.acp_session_id.clone(),
+            depth: 0,
+            call_stack: vec![req.agent_id.clone()],
+            session_token: session_token.clone(),
+            collaboration,
+            sub_agent_mode: None,
+            status: TabStatus::Idle,
+            error_message: None,
+            pid: Some(req.pid),
+            is_external: true,
+            title,
+            child: None,
+            cmd_tx: None,
+            close_notify: Some(close_notify.clone()),
+        };
+        let snapshot = node.snapshot();
+
+        self.sessions.write().await.insert(tab_id.clone(), node);
+        self.token_index
+            .write()
+            .await
+            .insert(session_token, tab_id.clone());
+
+        self.emit_event(WsEnvelope::new(
+            WsEventType::SessionCreated,
+            tab_id.clone(),
+            None,
+            serde_json::to_value(&snapshot).unwrap_or(Value::Null),
+        ))
+        .await;
+
+        let sid_watch = req
+            .acp_session_id
+            .clone()
+            .unwrap_or_else(|| format!("pid-{}", req.pid));
+
+        // Pre-populate initial transcript lines synchronously before returning so
+        // immediate `/api/sessions/:id/events` hydration sees the full history right away.
+        let mut initial_processed = 0usize;
+        if let Some(ref path) = transcript_path
+            && let Ok(raw) = tokio::fs::read_to_string(path).await
+        {
+            let lines: Vec<&str> = raw.lines().collect();
+            for line in &lines {
+                self.emit_transcript_line_as_acp(&tab_id, &sid_watch, line)
+                    .await;
+            }
+            initial_processed = lines.len();
+        }
+
+        // Spawn a background follower task for live transcript tailing & external PID monitoring
+        let mgr = Arc::clone(self);
+        let tab_watch = tab_id.clone();
+        let ext_pid = req.pid;
+        tokio::spawn(async move {
+            mgr.follow_external_agent(
+                tab_watch,
+                ext_pid,
+                sid_watch,
+                transcript_path,
+                initial_processed,
+                close_notify,
+            )
+            .await;
+        });
+
+        Ok(snapshot)
+    }
+
+    async fn follow_external_agent(
+        &self,
+        tab_id: String,
+        ext_pid: u32,
+        session_id: String,
+        transcript_path: Option<PathBuf>,
+        mut processed_lines: usize,
+        close_notify: Arc<Notify>,
+    ) {
+        let mut ticker = tokio::time::interval(Duration::from_millis(1200));
+
+        loop {
+            tokio::select! {
+                _ = close_notify.notified() => {
+                    break;
+                }
+                _ = ticker.tick() => {
+                    if !self.sessions.read().await.contains_key(&tab_id) {
+                        break;
+                    }
+
+                    // Stream any new transcript steps from `transcript.jsonl`
+                    if let Some(ref path) = transcript_path
+                        && let Ok(raw) = tokio::fs::read_to_string(path).await
+                    {
+                        let lines: Vec<&str> = raw.lines().collect();
+                        if lines.len() > processed_lines {
+                            for line in &lines[processed_lines..] {
+                                self.emit_transcript_line_as_acp(&tab_id, &session_id, line).await;
+                            }
+                            processed_lines = lines.len();
+                        }
+                    }
+
+                    // Check if external process is still alive
+                    #[cfg(unix)]
+                    {
+                        if let Some(p) = rustix::process::Pid::from_raw(ext_pid.cast_signed())
+                            && rustix::process::test_kill_process(p).is_err()
+                        {
+                            let _ = self.callback_tx.send(ManagerCallbackMsg::Stderr {
+                                tab_id: tab_id.clone(),
+                                line: format!("[Hmux Discovery] 外部 Agent 进程 (PID {ext_pid}) 已退出"),
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn emit_transcript_line_as_acp(&self, tab_id: &str, session_id: &str, line: &str) {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let step_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let step_idx = val.get("step_index").and_then(|v| v.as_u64()).unwrap_or(0);
+
+        match step_type {
+            "USER_INPUT" => {
+                if let Some(content) = val.get("content").and_then(|v| v.as_str()) {
+                    let clean_text = extract_user_request_text(content);
+                    if !clean_text.is_empty() {
+                        self.emit_event(WsEnvelope::new(
+                            WsEventType::SessionUpdate,
+                            tab_id.to_string(),
+                            None,
+                            json!({
+                                "sessionId": session_id,
+                                "update": {
+                                    "sessionUpdate": "user_message_chunk",
+                                    "content": {
+                                        "type": "text",
+                                        "text": clean_text,
+                                    }
+                                }
+                            }),
+                        ))
+                        .await;
+                    }
+                }
+            }
+            "PLANNER_RESPONSE" => {
+                if let Some(thinking) = val.get("thinking").and_then(|v| v.as_str())
+                    && !thinking.trim().is_empty()
+                {
+                    self.emit_event(WsEnvelope::new(
+                        WsEventType::SessionUpdate,
+                        tab_id.to_string(),
+                        None,
+                        json!({
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "agent_thought_chunk",
+                                "content": {
+                                    "type": "text",
+                                    "text": format!("{}\n", thinking.trim()),
+                                }
+                            }
+                        }),
+                    ))
+                    .await;
+                }
+
+                if let Some(tool_calls) = val.get("tool_calls").and_then(|v| v.as_array()) {
+                    for (idx, tc) in tool_calls.iter().enumerate() {
+                        let name = tc.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+                        let args = tc.get("args").cloned().unwrap_or(Value::Null);
+                        let summary = args
+                            .get("toolSummary")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim_matches('"'))
+                            .unwrap_or(name);
+                        self.emit_event(WsEnvelope::new(
+                            WsEventType::SessionUpdate,
+                            tab_id.to_string(),
+                            None,
+                            json!({
+                                "sessionId": session_id,
+                                "update": {
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": format!("ext-tc-{step_idx}-{idx}"),
+                                    "title": format!("{name}: {summary}"),
+                                    "name": name,
+                                    "kind": name,
+                                    "status": "completed",
+                                    "rawInput": args,
+                                }
+                            }),
+                        ))
+                        .await;
+                    }
+                }
+
+                if let Some(content) = val.get("content").and_then(|v| v.as_str())
+                    && !content.trim().is_empty()
+                {
+                    self.emit_event(WsEnvelope::new(
+                        WsEventType::SessionUpdate,
+                        tab_id.to_string(),
+                        None,
+                        json!({
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {
+                                    "type": "text",
+                                    "text": format!("{}\n", content.trim()),
+                                }
+                            }
+                        }),
+                    ))
+                    .await;
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Terminate all live sessions on server shutdown (`Ctrl+C` / `SIGTERM`).
@@ -1024,6 +1540,16 @@ struct ManagerCallbacks {
 }
 
 impl SessionCallbacks for ManagerCallbacks {
+    fn on_initialized(&self, tab_id: &str, acp_session_id: String) {
+        let _ = self
+            .manager
+            .callback_tx
+            .send(ManagerCallbackMsg::Initialized {
+                tab_id: tab_id.to_string(),
+                acp_session_id,
+            });
+    }
+
     fn on_status(
         &self,
         tab_id: &str,

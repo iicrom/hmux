@@ -1,8 +1,9 @@
 use crate::config::load_project_collaboration;
+use crate::discovery::resolve_executable_in_path;
 use crate::manager::SessionManager;
 use crate::protocol::{
-    CreateSessionRequest, InternalDelegateRequest, InternalDelegateStreamItem,
-    PermissionDecisionRequest, ProjectCheckResponse, SendPromptRequest,
+    AttachDiscoveredAgentRequest, CreateSessionRequest, InternalDelegateRequest,
+    InternalDelegateStreamItem, PermissionDecisionRequest, ProjectCheckResponse, SendPromptRequest,
 };
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket};
@@ -30,6 +31,8 @@ pub fn build_router(manager: Arc<SessionManager>, web_dir: Option<PathBuf>) -> R
 
     let api = Router::new()
         .route("/api/agents", get(list_agents))
+        .route("/api/discovery/running", get(discover_running_agents))
+        .route("/api/discovery/attach", post(attach_discovered_agent))
         .route("/api/projects/check", get(check_project))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/{tab_id}", delete(close_session))
@@ -99,15 +102,37 @@ async fn list_agents(State(state): State<AppState>) -> Json<Value> {
         .await
         .into_iter()
         .map(|a| {
+            let resolved = resolve_executable_in_path(&a.command);
             json!({
                 "id": a.id,
                 "name": a.name,
                 "description": a.description,
                 "command": a.command,
+                "args": a.args,
+                "installed": resolved.is_some(),
+                "resolved_path": resolved.map(|p| p.display().to_string()),
             })
         })
         .collect();
     Json(Value::Array(agents))
+}
+
+async fn discover_running_agents(State(state): State<AppState>) -> Json<Value> {
+    let discovered = state.manager.discover_running_system_agents().await;
+    Json(serde_json::to_value(discovered).unwrap_or_else(|_| json!([])))
+}
+
+async fn attach_discovered_agent(
+    State(state): State<AppState>,
+    Json(req): Json<AttachDiscoveredAgentRequest>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    match state.manager.attach_discovered_agent(req).await {
+        Ok(snapshot) => Ok((
+            StatusCode::CREATED,
+            Json(serde_json::to_value(snapshot).unwrap_or(Value::Null)),
+        )),
+        Err(err) => Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())),
+    }
 }
 
 #[derive(Deserialize)]

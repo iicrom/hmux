@@ -30,7 +30,11 @@ pub fn spawn_agent_process<F>(spec: &AgentProcessSpec, on_stderr_line: F) -> Res
 where
     F: Fn(String) + Send + Sync + 'static,
 {
-    let mut cmd = Command::new(&spec.command);
+    let resolved_cmd = crate::discovery::resolve_executable_in_path(&spec.command)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| spec.command.clone());
+
+    let mut cmd = Command::new(&resolved_cmd);
     cmd.args(&spec.args)
         .envs(&spec.env)
         .current_dir(&spec.cwd)

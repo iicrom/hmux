@@ -38,6 +38,7 @@ pub enum AgentCommand {
 }
 
 pub trait SessionCallbacks: Send + Sync + 'static {
+    fn on_initialized(&self, tab_id: &str, acp_session_id: String);
     fn on_status(&self, tab_id: &str, status: TabStatus, error: Option<String>, stop_reason: Option<String>);
     fn on_session_update(&self, tab_id: &str, notif: &SessionNotification, raw_json: Value);
     fn on_stderr(&self, tab_id: &str, line: String);
@@ -66,11 +67,11 @@ pub struct SessionLaunchParams {
 }
 
 pub struct RunningSessionHandle {
-    pub acp_session_id: String,
     pub pid: Option<u32>,
     pub child: Arc<tokio::sync::Mutex<tokio::process::Child>>,
     pub cmd_tx: mpsc::Sender<AgentCommand>,
     pub close_notify: Arc<Notify>,
+    pub init_rx: oneshot::Receiver<Result<String, String>>,
 }
 
 /// Spawn the ACP agent subprocess, connect via `agent_client_protocol::Client.v1()`,
@@ -192,6 +193,7 @@ pub async fn start_acp_session(
                 };
 
                 let acp_session_id = new_resp.session_id.clone();
+                cb_conn.on_initialized(&tab_conn, acp_session_id.to_string());
                 if let Some(tx) = init_tx_opt.take() {
                     let _ = tx.send(Ok(acp_session_id.to_string()));
                 }
@@ -274,26 +276,12 @@ pub async fn start_acp_session(
         cb_task.on_connection_closed(&tab_id_task, close_reason);
     });
 
-    let acp_session_id = match init_rx.await {
-        Ok(Ok(id)) => id,
-        Ok(Err(err_msg)) => {
-            close_notify.notify_waiters();
-            terminate_process_tree(pid, Some(child)).await;
-            anyhow::bail!("{err_msg}");
-        }
-        Err(_) => {
-            close_notify.notify_waiters();
-            terminate_process_tree(pid, Some(child)).await;
-            anyhow::bail!("Agent exited before completing ACP session initialization");
-        }
-    };
-
     Ok(RunningSessionHandle {
-        acp_session_id,
         pid,
         child,
         cmd_tx,
         close_notify,
+        init_rx,
     })
 }
 

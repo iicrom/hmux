@@ -10,6 +10,7 @@ import React, {
 import type {
   AgentInfo,
   DebugLogEntry,
+  DiscoveredRunningAgent,
   PaneTarget,
   PendingPermissionItem,
   PermissionRequestPayload,
@@ -72,6 +73,8 @@ function loadNumberPref(key: string, fallback: number, min: number, max: number)
 
 export interface HubState {
   agents: AgentInfo[];
+  runningAgents: DiscoveredRunningAgent[];
+  discoveringAgents: boolean;
   sessions: Record<string, SessionSnapshot>;
   sessionOrder: string[];
   activeTabId: string | null;
@@ -99,6 +102,8 @@ const initialThemeMode = loadInitialThemeMode();
 
 const initialState: HubState = {
   agents: [],
+  runningAgents: [],
+  discoveringAgents: false,
   sessions: {},
   sessionOrder: [],
   activeTabId: null,
@@ -124,6 +129,8 @@ const initialState: HubState = {
 
 type Action =
   | { type: "SET_AGENTS"; agents: AgentInfo[] }
+  | { type: "SET_RUNNING_AGENTS"; runningAgents: DiscoveredRunningAgent[] }
+  | { type: "SET_DISCOVERING_AGENTS"; discovering: boolean }
   | { type: "HYDRATE_SESSIONS"; sessions: SessionSnapshot[] }
   | { type: "HYDRATE_TAB_EVENTS"; tabId: string; events: WsEnvelope[] }
   | { type: "SELECT_TAB"; tabId: string | null; pane?: PaneTarget }
@@ -201,7 +208,23 @@ function applyWsEnvelope(
   switch (type) {
     case "session_created": {
       const snap = payload as SessionSnapshot;
-      const sessions = { ...state.sessions, [snap.tab_id]: snap };
+      const existing = state.sessions[snap.tab_id];
+      // Prevent a late `session_created` snapshot with status="starting" from overwriting
+      // a session that has already transitioned to "idle" or "running" via `session_status`.
+      const mergedSnap: SessionSnapshot = existing
+        ? {
+            ...existing,
+            ...snap,
+            status:
+              snap.status === "starting" && existing.status !== "starting"
+                ? existing.status
+                : snap.status,
+            acp_session_id: snap.acp_session_id ?? existing.acp_session_id,
+            error_message: snap.error_message ?? existing.error_message,
+            title: snap.title ?? existing.title,
+          }
+        : snap;
+      const sessions = { ...state.sessions, [snap.tab_id]: mergedSnap };
       let timelines = state.timelines;
 
       if (snap.parent_tab_id) {
@@ -247,6 +270,7 @@ function applyWsEnvelope(
     case "session_status": {
       const p = payload as {
         status: TabStatus;
+        acp_session_id?: string | null;
         error_message?: string | null;
         stop_reason?: string | null;
       };
@@ -257,6 +281,7 @@ function applyWsEnvelope(
             [tab_id]: {
               ...existing,
               status: p.status,
+              acp_session_id: p.acp_session_id ?? existing.acp_session_id,
               error_message:
                 p.error_message ?? (p.status === "error" ? existing.error_message : null),
             },
@@ -495,6 +520,12 @@ function reducer(state: HubState, action: Action): HubState {
     case "SET_AGENTS":
       return { ...state, agents: action.agents };
 
+    case "SET_RUNNING_AGENTS":
+      return { ...state, runningAgents: action.runningAgents, discoveringAgents: false };
+
+    case "SET_DISCOVERING_AGENTS":
+      return { ...state, discoveringAgents: action.discovering };
+
     case "HYDRATE_SESSIONS": {
       const sessions: Record<string, SessionSnapshot> = {};
       const order: string[] = [];
@@ -726,6 +757,11 @@ export interface HubContextValue {
     cwd: string,
     targetPane?: PaneTarget
   ) => Promise<SessionSnapshot>;
+  refreshRunningAgents: () => Promise<void>;
+  attachRunningAgent: (
+    agent: DiscoveredRunningAgent,
+    targetPane?: PaneTarget
+  ) => Promise<SessionSnapshot>;
   sendPrompt: (tabId: string, text: string) => Promise<void>;
   cancelSession: (tabId: string) => Promise<void>;
   closeSession: (tabId: string) => Promise<void>;
@@ -785,18 +821,38 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const refreshRunningAgents = useCallback(async () => {
+    dispatch({ type: "SET_DISCOVERING_AGENTS", discovering: true });
+    try {
+      const res = await fetch("/api/discovery/running");
+      if (res.ok) {
+        const runningAgents = (await res.json()) as DiscoveredRunningAgent[];
+        dispatch({ type: "SET_RUNNING_AGENTS", runningAgents });
+        return;
+      }
+    } catch {
+      // ignore transient error
+    }
+    dispatch({ type: "SET_DISCOVERING_AGENTS", discovering: false });
+  }, []);
+
   useEffect(() => {
     let active = true;
     (async () => {
       try {
-        const [agentsRes, sessionsRes] = await Promise.all([
+        const [agentsRes, sessionsRes, runningRes] = await Promise.all([
           fetch("/api/agents"),
           fetch("/api/sessions"),
+          fetch("/api/discovery/running"),
         ]);
         if (!active) return;
         if (agentsRes.ok) {
           const agents = (await agentsRes.json()) as AgentInfo[];
           dispatch({ type: "SET_AGENTS", agents });
+        }
+        if (runningRes.ok) {
+          const runningAgents = (await runningRes.json()) as DiscoveredRunningAgent[];
+          dispatch({ type: "SET_RUNNING_AGENTS", runningAgents });
         }
         if (sessionsRes.ok) {
           const sessions = (await sessionsRes.json()) as SessionSnapshot[];
@@ -810,10 +866,15 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       }
     })();
 
+    const pollTimer = setInterval(() => {
+      void refreshRunningAgents();
+    }, 8000);
+
     return () => {
       active = false;
+      clearInterval(pollTimer);
     };
-  }, [hydrateTabEvents]);
+  }, [hydrateTabEvents, refreshRunningAgents]);
 
   useEffect(() => {
     let closedByCleanup = false;
@@ -1004,6 +1065,47 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     [addRecentCwd]
   );
 
+  const attachRunningAgent = useCallback(
+    async (agent: DiscoveredRunningAgent, targetPane: PaneTarget = "primary") => {
+      if (agent.attached_tab_id && state.sessions[agent.attached_tab_id]) {
+        selectTab(agent.attached_tab_id, targetPane);
+        return state.sessions[agent.attached_tab_id];
+      }
+      const res = await fetch("/api/discovery/attach", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          pid: agent.pid,
+          agent_id: agent.agent_id,
+          cwd: agent.cwd,
+          acp_session_id: agent.acp_session_id,
+          title: agent.title,
+        }),
+      });
+      const body = (await res.json()) as SessionSnapshot & { error?: string };
+      if (!res.ok) {
+        throw new Error(body.error ?? `Failed to attach running agent (${res.status})`);
+      }
+      addRecentCwd(agent.cwd);
+      dispatch({
+        type: "WS_EVENT",
+        envelope: {
+          type: "session_created",
+          tab_id: body.tab_id,
+          parent_tab_id: body.parent_tab_id,
+          timestamp: Date.now(),
+          payload: body,
+        },
+      });
+      hydratedTabsRef.current.delete(body.tab_id);
+      void hydrateTabEvents(body.tab_id);
+      dispatch({ type: "SELECT_TAB", tabId: body.tab_id, pane: targetPane });
+      void refreshRunningAgents();
+      return body;
+    },
+    [addRecentCwd, hydrateTabEvents, refreshRunningAgents, selectTab, state.sessions]
+  );
+
   const sendPrompt = useCallback(async (tabId: string, text: string) => {
     dispatch({ type: "APPEND_USER_PROMPT", tabId, text });
     const res = await fetch(`/api/sessions/${encodeURIComponent(tabId)}/prompt`, {
@@ -1093,6 +1195,8 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         addRecentCwd,
         removeRecentCwd,
         createSession,
+        refreshRunningAgents,
+        attachRunningAgent,
         sendPrompt,
         cancelSession,
         closeSession,

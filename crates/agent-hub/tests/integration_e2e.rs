@@ -231,6 +231,9 @@ for raw_line in sys.stdin:
     elif method == "session/new":
         mcp_servers_seen = params.get("mcpServers", [])
         log_event("session/new", params)
+        slow_delay = float(os.environ.get("MOCK_SLOW_NEW_SEC", "0"))
+        if slow_delay > 0:
+            time.sleep(slow_delay)
         send({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -971,4 +974,122 @@ async fn phase5_static_web_dir_serving() {
     assert!(body.contains("Hmux Test UI"));
 
     handle.abort();
+}
+
+#[tokio::test]
+async fn slow_session_new_does_not_hang_and_discovers_attaches_external_agent() {
+    let temp = TempDir::new().unwrap();
+    let log_dir = temp.path().join("logs");
+    let project_dir = temp.path().join("slow_project");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let script = write_mock_agent_script(temp.path());
+
+    let mut env_slow = HashMap::new();
+    env_slow.insert("MOCK_LOG_DIR".to_string(), log_dir.display().to_string());
+    env_slow.insert("MOCK_AGENT_TAG".to_string(), "slow_agent".to_string());
+    env_slow.insert("MOCK_SLOW_NEW_SEC".to_string(), "1.3".to_string());
+
+    let agents = vec![AgentDefinition {
+        id: "slow_agent".to_string(),
+        name: "Slow Agent".to_string(),
+        description: "Simulates slow session/new".to_string(),
+        command: script.display().to_string(),
+        args: vec![],
+        env: env_slow,
+    }];
+
+    let (base_url, manager, server_handle) = start_test_server(agents).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. POST /api/sessions returns fast (~600ms) with status="starting" instead of hanging
+    let t0 = tokio::time::Instant::now();
+    let snap: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({ "agent_id": "slow_agent", "cwd": project_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(1150),
+        "Expected non-blocking session creation return, took {elapsed:?}"
+    );
+    assert_eq!(snap["status"], "starting");
+    let tab_id = snap["tab_id"].as_str().unwrap().to_string();
+
+    // 2. Sending a prompt while still "starting" queues cleanly and executes once ready
+    let prompt_res = client
+        .post(format!("{base_url}/api/sessions/{tab_id}/prompt"))
+        .json(&json!({ "text": "queued during startup" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prompt_res.status(), reqwest::StatusCode::ACCEPTED);
+
+    // Wait for background session/new + queued prompt turn to complete
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let events: Vec<WsEnvelope> = client
+            .get(format!("{base_url}/api/sessions/{tab_id}/events"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let joined = serde_json::to_string(&events).unwrap();
+        if joined.contains("[slow_agent] echo: queued during startup") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Queued prompt on slow-starting session did not complete in time"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // 3. Test discovery endpoint and attaching an external running process without killing it on close
+    let discovered_res = client
+        .get(format!("{base_url}/api/discovery/running"))
+        .send()
+        .await
+        .unwrap();
+    assert!(discovered_res.status().is_success());
+
+    let self_pid = std::process::id();
+    let attached: Value = client
+        .post(format!("{base_url}/api/discovery/attach"))
+        .json(&json!({
+            "pid": self_pid,
+            "agent_id": "slow_agent",
+            "cwd": project_dir,
+            "acp_session_id": "ext-sess-123",
+            "title": "External Running Agent"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(attached["is_external"], true);
+    assert_eq!(attached["pid"], self_pid);
+    assert_eq!(attached["title"], "External Running Agent");
+    let ext_tab_id = attached["tab_id"].as_str().unwrap().to_string();
+
+    // Closing the external tab detaches it without terminating the external PID
+    let close_ext = client
+        .delete(format!("{base_url}/api/sessions/{ext_tab_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert!(close_ext.status().is_success());
+
+    manager.shutdown_all().await;
+    server_handle.abort();
 }
