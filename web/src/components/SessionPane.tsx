@@ -202,22 +202,7 @@ export const SessionPane: React.FC<{
             {session.agent_name}
           </span>
 
-          {session.title && (
-            <span className="max-w-xs truncate rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
-              {session.title}
-            </span>
-          )}
-
           <StatusPill status={session.status} />
-
-          {session.is_external && (
-            <span
-              className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-600 dark:text-emerald-300"
-              title="已接入系统中正在运行的外部 Agent 进程，实时同步对话流"
-            >
-              <span>外部进程 · PID {session.pid}</span>
-            </span>
-          )}
 
           {/* Parent Session Breadcrumb if this is a sub-agent */}
           {parentSession ? (
@@ -333,14 +318,10 @@ export const SessionPane: React.FC<{
             type="button"
             onClick={() => void closeSession(session.tab_id)}
             className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-600 transition-colors hover:bg-rose-500/20 dark:text-rose-300"
-            title={
-              session.is_external
-                ? "从 Hmux 断开此监控标签（不会终止外部正在运行的 Agent 进程）"
-                : "关闭当前会话并销毁进程树"
-            }
+            title="关闭当前会话并销毁进程树"
           >
             <IconX size={13} />
-            <span>{session.is_external ? "断开接入" : "关闭"}</span>
+            <span>关闭</span>
           </button>
         </div>
       </div>

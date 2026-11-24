@@ -15,9 +15,6 @@ export const NewSessionModal: React.FC = () => {
     state,
     setNewModalOpen,
     createSession,
-    refreshRunningAgents,
-    attachRunningAgent,
-    selectTab,
     removeRecentCwd,
   } = useHub();
 
@@ -26,7 +23,6 @@ export const NewSessionModal: React.FC = () => {
   const [projectCheck, setProjectCheck] = useState<ProjectCheckResponse | null>(null);
   const [checking, setChecking] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [attachingPid, setAttachingPid] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -39,12 +35,11 @@ export const NewSessionModal: React.FC = () => {
 
   useEffect(() => {
     if (state.newModalOpen) {
-      void refreshRunningAgents();
       if (!cwd && state.recentCwds.length > 0) {
         setCwd(state.recentCwds[0]);
       }
     }
-  }, [state.newModalOpen, cwd, state.recentCwds, refreshRunningAgents]);
+  }, [state.newModalOpen, cwd, state.recentCwds]);
 
   useEffect(() => {
     if (!state.newModalOpen) return;
@@ -132,121 +127,6 @@ export const NewSessionModal: React.FC = () => {
         </div>
 
         <form onSubmit={(e) => void handleSubmit(e)} className="mt-4 space-y-4">
-          {/* Discovered Running System ACP Agents Section */}
-          <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/[0.06] p-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-600 dark:text-emerald-300">
-                <span className="relative flex h-2 w-2">
-                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-                  <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
-                </span>
-                <span>
-                  发现系统中正在运行的 ACP Agent ({state.runningAgents.length})
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => void refreshRunningAgents()}
-                disabled={state.discoveringAgents}
-                className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
-              >
-                {state.discoveringAgents ? "扫描中..." : "刷新扫描"}
-              </button>
-            </div>
-
-            {state.runningAgents.length === 0 ? (
-              <p className="mt-1.5 text-[11px] text-[var(--text-muted)]">
-                当前未在系统中检测到外部运行的 ACP / 编程 Agent 进程，可在下方直接启动新会话。
-              </p>
-            ) : (
-              <div className="mt-2 max-h-36 space-y-1.5 overflow-y-auto">
-                {state.runningAgents.map((ra) => {
-                  const isAttached = Boolean(
-                    ra.attached_tab_id && state.sessions[ra.attached_tab_id]
-                  );
-                  return (
-                    <div
-                      key={ra.pid}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] px-2.5 py-2 text-xs"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-bold text-[var(--text-primary)]">
-                            {ra.agent_name}
-                          </span>
-                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.2 font-mono text-[10px] font-semibold text-emerald-600 dark:text-emerald-300">
-                            PID {ra.pid}
-                          </span>
-                          <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                            运行 {ra.elapsed}
-                          </span>
-                          {ra.listening_ports.length > 0 && (
-                            <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
-                              :{ra.listening_ports.join(", :")}
-                            </span>
-                          )}
-                        </div>
-                        {ra.title && (
-                          <div className="mt-0.5 truncate text-[11px] font-medium text-indigo-500">
-                            会话: {ra.title}
-                          </div>
-                        )}
-                        <div
-                          className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-muted)]"
-                          title={ra.cwd}
-                        >
-                          {ra.cwd}
-                        </div>
-                      </div>
-
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setAgentId(ra.agent_id);
-                            setCwd(ra.cwd);
-                          }}
-                          className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
-                          title="使用此运行中 Agent 的类型与工作目录新建会话"
-                        >
-                          填入目录
-                        </button>
-                        <button
-                          type="button"
-                          disabled={attachingPid === ra.pid}
-                          onClick={async () => {
-                            if (isAttached && ra.attached_tab_id) {
-                              selectTab(ra.attached_tab_id, state.newModalTargetPane);
-                              setNewModalOpen(false);
-                              return;
-                            }
-                            setError(null);
-                            setAttachingPid(ra.pid);
-                            try {
-                              await attachRunningAgent(ra, state.newModalTargetPane);
-                              setNewModalOpen(false);
-                            } catch (err) {
-                              setError(err instanceof Error ? err.message : String(err));
-                            } finally {
-                              setAttachingPid(null);
-                            }
-                          }}
-                          className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white shadow-xs hover:bg-emerald-500 disabled:opacity-50"
-                        >
-                          {attachingPid === ra.pid
-                            ? "接入中..."
-                            : isAttached
-                              ? "已接入 · 跳转"
-                              : "一键接入会话"}
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
           {/* Visual Agent Card Selector */}
           <div>
             <label className="mb-1.5 block text-xs font-semibold text-[var(--text-secondary)]">

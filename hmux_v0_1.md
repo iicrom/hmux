@@ -24,6 +24,7 @@
 * **禁止**实现内置 OpenAI-Compatible 运行时或接入非 ACP 协议（如 AG-UI、LangGraph）。
 * **禁止**监听公网地址、实现远程登录鉴权或容器沙箱（严格绑定 `127.0.0.1`）。
 * **禁止**在项目目录中自动写入或扫描 `.agents/mcp_config.json`（保留为 V0.2 方案 B）。
+* **禁止**通过扫描磁盘二进制目录或系统进程表（`ps` / `lsof`）发现本机 Agent；Agent 来源仅限 `~/.agent-hub/agents.json` 注册表（ACP SDK 与官方 Registry 均未提供本机发现接口）。
 
 ---
 

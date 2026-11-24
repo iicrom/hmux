@@ -21,8 +21,6 @@ export const SidebarTree: React.FC = () => {
     selectTab,
     openInSplit,
     setNewModalOpen,
-    refreshRunningAgents,
-    attachRunningAgent,
     cancelSession,
     closeSession,
     setSidebarWidth,
@@ -169,15 +167,6 @@ export const SidebarTree: React.FC = () => {
                   </span>
                 )}
 
-                {node.is_external && (
-                  <span
-                    className="rounded border border-emerald-500/35 bg-emerald-500/15 px-1 py-0.2 font-mono text-[10px] font-medium text-emerald-600 dark:text-emerald-300"
-                    title={`已接入系统外部运行中的 Agent 进程 (PID ${node.pid ?? "?"})`}
-                  >
-                    PID {node.pid}
-                  </span>
-                )}
-
                 {node.depth > 0 ? (
                   <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1 py-0.2 text-[10px] font-medium text-amber-600 dark:text-amber-300">
                     {node.sub_agent_mode === "read-only" ? "只读子代理" : `D${node.depth}`}
@@ -197,12 +186,10 @@ export const SidebarTree: React.FC = () => {
 
               <div
                 className="mt-0.5 flex items-center gap-1 truncate text-[11px] text-[var(--text-muted)]"
-                title={node.title ? `${node.title} · ${node.cwd}` : node.cwd}
+                title={node.cwd}
               >
                 <IconFolder size={11} className="shrink-0 opacity-75" />
-                <span className="truncate font-mono">
-                  {node.title ? `${node.title} (${folderName})` : folderName}
-                </span>
+                <span className="truncate font-mono">{folderName}</span>
                 {children.length > 0 && (
                   <span className="ml-1 rounded bg-[var(--bg-surface-hover)] px-1 text-[10px]">
                     {children.length} 子会话
@@ -364,83 +351,6 @@ export const SidebarTree: React.FC = () => {
           </div>
         ) : (
           filteredRoots.map((root) => renderNode(root, 0))
-        )}
-      </div>
-
-      {/* Discovered Running System ACP Agents Bar */}
-      <div className="border-t border-[var(--border-subtle)] bg-emerald-500/[0.04] p-2.5">
-        <div className="mb-1.5 flex items-center justify-between text-[11px]">
-          <span className="flex items-center gap-1.5 font-semibold text-emerald-600 dark:text-emerald-300">
-            <span className="relative flex h-2 w-2">
-              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-              <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
-            </span>
-            <span>系统运行中 Agent ({state.runningAgents.length})</span>
-          </span>
-          <button
-            type="button"
-            onClick={() => void refreshRunningAgents()}
-            disabled={state.discoveringAgents}
-            className="text-[11px] font-medium text-emerald-600 hover:underline disabled:opacity-50 dark:text-emerald-400"
-          >
-            {state.discoveringAgents ? "扫描中..." : "刷新发现"}
-          </button>
-        </div>
-
-        {state.runningAgents.length === 0 ? (
-          <div className="text-[11px] text-[var(--text-muted)]">
-            暂未发现外部运行中的 ACP Agent
-          </div>
-        ) : (
-          <div className="max-h-32 space-y-1 overflow-y-auto">
-            {state.runningAgents.map((ra) => {
-              const attachedTab =
-                ra.attached_tab_id && state.sessions[ra.attached_tab_id]
-                  ? state.sessions[ra.attached_tab_id]
-                  : undefined;
-              const folder = ra.cwd.split("/").filter(Boolean).pop() || ra.cwd;
-              return (
-                <div
-                  key={ra.pid}
-                  className="flex items-center justify-between gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-[11px]"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1 truncate">
-                      <span className="font-semibold text-[var(--text-primary)]">
-                        {ra.agent_name}
-                      </span>
-                      <span className="rounded bg-emerald-500/15 px-1 font-mono text-[10px] text-emerald-600 dark:text-emerald-300">
-                        PID {ra.pid}
-                      </span>
-                    </div>
-                    <div
-                      className="truncate font-mono text-[10px] text-[var(--text-muted)]"
-                      title={ra.title ? `${ra.title} · ${ra.cwd}` : ra.cwd}
-                    >
-                      {ra.title ? `${ra.title} · ${folder}` : folder}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (attachedTab) {
-                        selectTab(attachedTab.tab_id, "primary");
-                      } else {
-                        void attachRunningAgent(ra, "primary");
-                      }
-                    }}
-                    className={`shrink-0 rounded-md px-2 py-0.5 text-[10px] font-semibold transition-colors ${
-                      attachedTab
-                        ? "border border-indigo-500/40 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
-                        : "bg-emerald-600 text-white hover:bg-emerald-500"
-                    }`}
-                  >
-                    {attachedTab ? "查看" : "接入"}
-                  </button>
-                </div>
-              );
-            })}
-          </div>
         )}
       </div>
 

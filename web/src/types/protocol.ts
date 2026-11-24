@@ -20,20 +20,6 @@ export interface AgentInfo {
   resolved_path?: string | null;
 }
 
-export interface DiscoveredRunningAgent {
-  pid: number;
-  agent_id: string;
-  agent_name: string;
-  command: string;
-  cwd: string;
-  elapsed: string;
-  acp_session_id: string | null;
-  title: string | null;
-  listening_ports: number[];
-  has_live_transcript: boolean;
-  attached_tab_id: string | null;
-}
-
 export interface ProjectCheckResponse {
   cwd: string;
   exists: boolean;
@@ -61,8 +47,6 @@ export interface SessionSnapshot {
   status: TabStatus;
   error_message: string | null;
   pid?: number | null;
-  is_external?: boolean;
-  title?: string | null;
 }
 
 export type WsEventType =

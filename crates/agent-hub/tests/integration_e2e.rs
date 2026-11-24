@@ -977,7 +977,7 @@ async fn phase5_static_web_dir_serving() {
 }
 
 #[tokio::test]
-async fn slow_session_new_does_not_hang_and_discovers_attaches_external_agent() {
+async fn slow_session_new_does_not_block_session_creation() {
     let temp = TempDir::new().unwrap();
     let log_dir = temp.path().join("logs");
     let project_dir = temp.path().join("slow_project");
@@ -1052,43 +1052,6 @@ async fn slow_session_new_does_not_hang_and_discovers_attaches_external_agent() 
         );
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
-
-    // 3. Test discovery endpoint and attaching an external running process without killing it on close
-    let discovered_res = client
-        .get(format!("{base_url}/api/discovery/running"))
-        .send()
-        .await
-        .unwrap();
-    assert!(discovered_res.status().is_success());
-
-    let self_pid = std::process::id();
-    let attached: Value = client
-        .post(format!("{base_url}/api/discovery/attach"))
-        .json(&json!({
-            "pid": self_pid,
-            "agent_id": "slow_agent",
-            "cwd": project_dir,
-            "acp_session_id": "ext-sess-123",
-            "title": "External Running Agent"
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(attached["is_external"], true);
-    assert_eq!(attached["pid"], self_pid);
-    assert_eq!(attached["title"], "External Running Agent");
-    let ext_tab_id = attached["tab_id"].as_str().unwrap().to_string();
-
-    // Closing the external tab detaches it without terminating the external PID
-    let close_ext = client
-        .delete(format!("{base_url}/api/sessions/{ext_tab_id}"))
-        .send()
-        .await
-        .unwrap();
-    assert!(close_ext.status().is_success());
 
     manager.shutdown_all().await;
     server_handle.abort();

@@ -32,8 +32,6 @@ export const CommandPalette: React.FC = () => {
     setSplitMode,
     swapPanes,
     setNewModalOpen,
-    refreshRunningAgents,
-    attachRunningAgent,
     setApprovalCenterOpen,
     setDrawerOpen,
     cycleThemeMode,
@@ -65,28 +63,6 @@ export const CommandPalette: React.FC = () => {
         action: () => setApprovalCenterOpen(true),
       });
     }
-
-    // 1.5 Discovered running system ACP agents
-    for (const ra of state.runningAgents) {
-      const folder = ra.cwd.split("/").filter(Boolean).pop() || ra.cwd;
-      list.push({
-        id: `attach-running-${ra.pid}`,
-        category: "运行中 Agent 发现",
-        title: `接入系统中运行中的 ${ra.agent_name} (PID ${ra.pid} · ${ra.title ?? folder})`,
-        subtitle: `工作目录: ${ra.cwd} · 已运行 ${ra.elapsed}`,
-        icon: <IconNetwork size={14} className="text-emerald-500" />,
-        action: () => void attachRunningAgent(ra, "primary"),
-      });
-    }
-
-    list.push({
-      id: "refresh-running-agents",
-      category: "运行中 Agent 发现",
-      title: "扫描发现系统中正在运行的 ACP Agent",
-      subtitle: "立即刷新本机正在运行的 Antigravity / Claude / OpenCode / Codex 进程",
-      icon: <IconSearch size={14} className="text-emerald-500" />,
-      action: () => void refreshRunningAgents(),
-    });
 
     // 2. Active sessions switching & split view
     for (const id of state.sessionOrder) {
@@ -199,13 +175,10 @@ export const CommandPalette: React.FC = () => {
     state.drawerOpen,
     state.sidebarCollapsed,
     state.activeTabId,
-    state.runningAgents,
     setApprovalCenterOpen,
     selectTab,
     openInSplit,
     setNewModalOpen,
-    refreshRunningAgents,
-    attachRunningAgent,
     setSplitMode,
     swapPanes,
     cycleThemeMode,

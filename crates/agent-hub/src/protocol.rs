@@ -38,36 +38,6 @@ pub struct SessionSnapshot {
     pub error_message: Option<String>,
     #[serde(default)]
     pub pid: Option<u32>,
-    #[serde(default)]
-    pub is_external: bool,
-    #[serde(default)]
-    pub title: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DiscoveredRunningAgent {
-    pub pid: u32,
-    pub agent_id: String,
-    pub agent_name: String,
-    pub command: String,
-    pub cwd: PathBuf,
-    pub elapsed: String,
-    pub acp_session_id: Option<String>,
-    pub title: Option<String>,
-    pub listening_ports: Vec<u16>,
-    pub has_live_transcript: bool,
-    pub attached_tab_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AttachDiscoveredAgentRequest {
-    pub pid: u32,
-    pub agent_id: String,
-    pub cwd: PathBuf,
-    #[serde(default)]
-    pub acp_session_id: Option<String>,
-    #[serde(default)]
-    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
