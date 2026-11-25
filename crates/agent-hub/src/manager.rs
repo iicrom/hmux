@@ -8,12 +8,15 @@ use crate::config::{
 };
 use crate::discovery::discover_system_proxy_env;
 use crate::protocol::{
-    InternalAgentSummary, InternalDelegateStreamItem, PermissionDecisionRequest, SessionCost,
-    SessionSnapshot, TabStatus, TokenUsageBreakdown, WsEnvelope, WsEventType,
+    ElicitationDecisionRequest, InternalAgentSummary, InternalDelegateStreamItem,
+    PermissionDecisionRequest, SessionCost, SessionSnapshot, TabStatus, TokenUsageBreakdown,
+    WsEnvelope, WsEventType,
 };
 use agent_client_protocol::v1::schema::{
-    AvailableCommand, PermissionOptionId, RequestPermissionOutcome, RequestPermissionRequest,
-    SelectedPermissionOutcome, SessionConfigOption, SessionConfigOptionValue, SessionNotification,
+    AvailableCommand, CompleteElicitationNotification, CreateElicitationRequest,
+    CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction, PermissionOptionId,
+    RequestPermissionOutcome, RequestPermissionRequest, SelectedPermissionOutcome,
+    SessionConfigOption, SessionConfigOptionValue, SessionNotification,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -31,6 +34,11 @@ struct PendingPermission {
     tx: oneshot::Sender<RequestPermissionOutcome>,
 }
 
+struct PendingElicitation {
+    tab_id: String,
+    tx: oneshot::Sender<CreateElicitationResponse>,
+}
+
 struct SessionNode {
     tab_id: String,
     parent_tab_id: Option<String>,
@@ -45,6 +53,7 @@ struct SessionNode {
     collaboration: CollaborationConfig,
     sub_agent_mode: Option<String>,
     status: TabStatus,
+    pre_wait_status: Option<TabStatus>,
     error_message: Option<String>,
     pid: Option<u32>,
     context_used: Option<u64>,
@@ -93,6 +102,7 @@ pub struct SessionManager {
     sessions: RwLock<HashMap<String, SessionNode>>,
     token_index: RwLock<HashMap<String, String>>,
     pending_permissions: Mutex<HashMap<String, PendingPermission>>,
+    pending_elicitations: Mutex<HashMap<String, PendingElicitation>>,
     event_history: RwLock<HashMap<String, VecDeque<WsEnvelope>>>,
     ws_tx: broadcast::Sender<WsEnvelope>,
     callback_tx: mpsc::UnboundedSender<ManagerCallbackMsg>,
@@ -125,6 +135,17 @@ enum ManagerCallbackMsg {
         req_json: Value,
         responder_tx: oneshot::Sender<RequestPermissionOutcome>,
     },
+    ElicitationRequest {
+        tab_id: String,
+        request_id: String,
+        req_json: Value,
+        responder_tx: oneshot::Sender<CreateElicitationResponse>,
+    },
+    ElicitationComplete {
+        tab_id: String,
+        elicitation_id: String,
+        raw_json: Value,
+    },
     ConnectionClosed {
         tab_id: String,
         reason: Option<String>,
@@ -143,6 +164,7 @@ impl SessionManager {
             sessions: RwLock::new(HashMap::new()),
             token_index: RwLock::new(HashMap::new()),
             pending_permissions: Mutex::new(HashMap::new()),
+            pending_elicitations: Mutex::new(HashMap::new()),
             event_history: RwLock::new(HashMap::new()),
             ws_tx,
             callback_tx,
@@ -196,6 +218,12 @@ impl SessionManager {
                     let mut sessions = self.sessions.write().await;
                     if let Some(node) = sessions.get_mut(&tab_id) {
                         node.status = status;
+                        if !matches!(
+                            status,
+                            TabStatus::WaitingPermission | TabStatus::WaitingElicitation
+                        ) {
+                            node.pre_wait_status = None;
+                        }
                         if error.is_some() {
                             node.error_message = error.clone();
                         } else if status != TabStatus::Error {
@@ -321,6 +349,12 @@ impl SessionManager {
                 let (parent_tab_id, is_read_only_subagent) = {
                     let mut sessions = self.sessions.write().await;
                     if let Some(node) = sessions.get_mut(&tab_id) {
+                        if !matches!(
+                            node.status,
+                            TabStatus::WaitingPermission | TabStatus::WaitingElicitation
+                        ) {
+                            node.pre_wait_status = Some(node.status);
+                        }
                         node.status = TabStatus::WaitingPermission;
                         (
                             node.parent_tab_id.clone(),
@@ -357,12 +391,107 @@ impl SessionManager {
                 ))
                 .await;
             }
+            ManagerCallbackMsg::ElicitationRequest {
+                tab_id,
+                request_id,
+                req_json,
+                responder_tx,
+            } => {
+                {
+                    let mut map = self.pending_elicitations.lock().await;
+                    map.insert(
+                        request_id.clone(),
+                        PendingElicitation {
+                            tab_id: tab_id.clone(),
+                            tx: responder_tx,
+                        },
+                    );
+                }
+
+                let (parent_tab_id, is_read_only_subagent, effective_status) = {
+                    let mut sessions = self.sessions.write().await;
+                    if let Some(node) = sessions.get_mut(&tab_id) {
+                        if !matches!(
+                            node.status,
+                            TabStatus::WaitingPermission | TabStatus::WaitingElicitation
+                        ) {
+                            node.pre_wait_status = Some(node.status);
+                        }
+                        if node.status != TabStatus::WaitingPermission {
+                            node.status = TabStatus::WaitingElicitation;
+                        }
+                        (
+                            node.parent_tab_id.clone(),
+                            node.sub_agent_mode.as_deref() == Some("read-only"),
+                            node.status,
+                        )
+                    } else {
+                        (None, false, TabStatus::WaitingElicitation)
+                    }
+                };
+
+                let mut payload = match req_json {
+                    Value::Object(map) => map,
+                    _ => serde_json::Map::new(),
+                };
+                payload.insert("request_id".to_string(), Value::String(request_id));
+                payload.insert(
+                    "is_read_only_subagent".to_string(),
+                    Value::Bool(is_read_only_subagent),
+                );
+
+                self.emit_event(WsEnvelope::new(
+                    WsEventType::ElicitationRequested,
+                    tab_id.clone(),
+                    parent_tab_id.clone(),
+                    Value::Object(payload),
+                ))
+                .await;
+
+                self.emit_event(WsEnvelope::new(
+                    WsEventType::SessionStatus,
+                    tab_id,
+                    parent_tab_id,
+                    json!({ "status": effective_status }),
+                ))
+                .await;
+            }
+            ManagerCallbackMsg::ElicitationComplete {
+                tab_id,
+                elicitation_id,
+                raw_json,
+            } => {
+                let parent_tab_id = self
+                    .sessions
+                    .read()
+                    .await
+                    .get(&tab_id)
+                    .and_then(|n| n.parent_tab_id.clone());
+
+                let mut payload = match raw_json {
+                    Value::Object(map) => map,
+                    _ => serde_json::Map::new(),
+                };
+                payload
+                    .entry("elicitationId".to_string())
+                    .or_insert_with(|| Value::String(elicitation_id));
+
+                self.emit_event(WsEnvelope::new(
+                    WsEventType::ElicitationCompleted,
+                    tab_id,
+                    parent_tab_id,
+                    Value::Object(payload),
+                ))
+                .await;
+            }
             ManagerCallbackMsg::ConnectionClosed { tab_id, reason } => {
                 let exists = self.sessions.read().await.contains_key(&tab_id);
                 if !exists {
                     return;
                 }
                 self.cancel_pending_permissions_for_tabs(std::slice::from_ref(&tab_id))
+                    .await;
+                self.cancel_pending_elicitations_for_tabs(std::slice::from_ref(&tab_id))
                     .await;
 
                 let parent_tab_id = {
@@ -604,6 +733,7 @@ impl SessionManager {
             collaboration,
             sub_agent_mode,
             status: TabStatus::Starting,
+            pre_wait_status: None,
             error_message: None,
             pid: handle.pid,
             context_used: None,
@@ -877,20 +1007,39 @@ impl SessionManager {
 
         let _ = pending.tx.send(acp_outcome);
 
-        let still_waiting = {
+        let still_waiting_perm = {
             let map = self.pending_permissions.lock().await;
             map.values().any(|p| p.tab_id == pending.tab_id)
         };
+        let still_waiting_elicit = {
+            let map = self.pending_elicitations.lock().await;
+            map.values().any(|p| p.tab_id == pending.tab_id)
+        };
 
-        let parent_tab_id = {
+        let (parent_tab_id, updated_status) = {
             let mut sessions = self.sessions.write().await;
             if let Some(node) = sessions.get_mut(&pending.tab_id) {
-                if !still_waiting && node.status == TabStatus::WaitingPermission {
-                    node.status = TabStatus::Running;
-                }
-                node.parent_tab_id.clone()
+                let next_status = if matches!(
+                    node.status,
+                    TabStatus::WaitingPermission | TabStatus::WaitingElicitation
+                ) {
+                    if still_waiting_perm {
+                        node.status = TabStatus::WaitingPermission;
+                        None
+                    } else if still_waiting_elicit {
+                        node.status = TabStatus::WaitingElicitation;
+                        Some(TabStatus::WaitingElicitation)
+                    } else {
+                        let restored = node.pre_wait_status.take().unwrap_or(TabStatus::Running);
+                        node.status = restored;
+                        Some(restored)
+                    }
+                } else {
+                    None
+                };
+                (node.parent_tab_id.clone(), next_status)
             } else {
-                None
+                (None, None)
             }
         };
 
@@ -905,12 +1054,97 @@ impl SessionManager {
         ))
         .await;
 
-        if !still_waiting {
+        if let Some(next_status) = updated_status {
             self.emit_event(WsEnvelope::new(
                 WsEventType::SessionStatus,
                 pending.tab_id,
                 parent_tab_id,
-                json!({ "status": TabStatus::Running }),
+                json!({ "status": next_status }),
+            ))
+            .await;
+        }
+
+        Ok(())
+    }
+
+    /// Resolve a pending `elicitation/create` request (`accept`, `decline`, or `cancel`).
+    pub async fn resolve_elicitation(
+        &self,
+        request_id: &str,
+        decision: ElicitationDecisionRequest,
+    ) -> Result<()> {
+        let pending = {
+            let mut map = self.pending_elicitations.lock().await;
+            map.remove(request_id).with_context(|| {
+                format!("Elicitation request '{request_id}' not found or already resolved")
+            })?
+        };
+
+        let acp_action = match &decision {
+            ElicitationDecisionRequest::Accept { content } => ElicitationAction::Accept(
+                ElicitationAcceptAction::new().content(content.clone()),
+            ),
+            ElicitationDecisionRequest::Decline => ElicitationAction::Decline,
+            ElicitationDecisionRequest::Cancel => ElicitationAction::Cancel,
+        };
+
+        let _ = pending
+            .tx
+            .send(CreateElicitationResponse::new(acp_action));
+
+        let still_waiting_perm = {
+            let map = self.pending_permissions.lock().await;
+            map.values().any(|p| p.tab_id == pending.tab_id)
+        };
+        let still_waiting_elicit = {
+            let map = self.pending_elicitations.lock().await;
+            map.values().any(|p| p.tab_id == pending.tab_id)
+        };
+
+        let (parent_tab_id, updated_status) = {
+            let mut sessions = self.sessions.write().await;
+            if let Some(node) = sessions.get_mut(&pending.tab_id) {
+                let next_status = if matches!(
+                    node.status,
+                    TabStatus::WaitingPermission | TabStatus::WaitingElicitation
+                ) {
+                    if still_waiting_perm {
+                        node.status = TabStatus::WaitingPermission;
+                        Some(TabStatus::WaitingPermission)
+                    } else if still_waiting_elicit {
+                        node.status = TabStatus::WaitingElicitation;
+                        None
+                    } else {
+                        let restored = node.pre_wait_status.take().unwrap_or(TabStatus::Running);
+                        node.status = restored;
+                        Some(restored)
+                    }
+                } else {
+                    None
+                };
+                (node.parent_tab_id.clone(), next_status)
+            } else {
+                (None, None)
+            }
+        };
+
+        self.emit_event(WsEnvelope::new(
+            WsEventType::ElicitationResolved,
+            pending.tab_id.clone(),
+            parent_tab_id.clone(),
+            json!({
+                "request_id": request_id,
+                "decision": decision,
+            }),
+        ))
+        .await;
+
+        if let Some(next_status) = updated_status {
+            self.emit_event(WsEnvelope::new(
+                WsEventType::SessionStatus,
+                pending.tab_id,
+                parent_tab_id,
+                json!({ "status": next_status }),
             ))
             .await;
         }
@@ -974,6 +1208,46 @@ impl SessionManager {
         }
     }
 
+    async fn cancel_pending_elicitations_for_tabs(&self, tab_ids: &[String]) {
+        let cancelled_items: Vec<(String, PendingElicitation)> = {
+            let mut map = self.pending_elicitations.lock().await;
+            let keys: Vec<String> = map
+                .iter()
+                .filter(|(_, v)| tab_ids.contains(&v.tab_id))
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut out = Vec::with_capacity(keys.len());
+            for k in keys {
+                if let Some(v) = map.remove(&k) {
+                    out.push((k, v));
+                }
+            }
+            out
+        };
+
+        for (request_id, pending) in cancelled_items {
+            let _ = pending
+                .tx
+                .send(CreateElicitationResponse::new(ElicitationAction::Cancel));
+            let parent_tab_id = self
+                .sessions
+                .read()
+                .await
+                .get(&pending.tab_id)
+                .and_then(|n| n.parent_tab_id.clone());
+            self.emit_event(WsEnvelope::new(
+                WsEventType::ElicitationResolved,
+                pending.tab_id,
+                parent_tab_id,
+                json!({
+                    "request_id": request_id,
+                    "decision": ElicitationDecisionRequest::Cancel,
+                }),
+            ))
+            .await;
+        }
+    }
+
     /// Cascade cancel `tab_id` and all descendant child sessions.
     pub async fn cancel_session(&self, tab_id: &str) -> Result<()> {
         let subtree = self
@@ -982,6 +1256,7 @@ impl SessionManager {
             .with_context(|| format!("Session '{tab_id}' not found"))?;
 
         self.cancel_pending_permissions_for_tabs(&subtree).await;
+        self.cancel_pending_elicitations_for_tabs(&subtree).await;
 
         let cmd_txs: Vec<mpsc::Sender<AgentCommand>> = {
             let sessions = self.sessions.read().await;
@@ -1007,6 +1282,7 @@ impl SessionManager {
         // Close children first, then target node.
         subtree.reverse();
         self.cancel_pending_permissions_for_tabs(&subtree).await;
+        self.cancel_pending_elicitations_for_tabs(&subtree).await;
 
         let mut removed_nodes = Vec::new();
         {
@@ -1424,6 +1700,37 @@ impl SessionCallbacks for ManagerCallbacks {
                 request_id,
                 req_json,
                 responder_tx,
+            });
+    }
+
+    fn on_elicitation_request(
+        &self,
+        tab_id: &str,
+        request_id: String,
+        req: &CreateElicitationRequest,
+        responder_tx: oneshot::Sender<CreateElicitationResponse>,
+    ) {
+        let req_json = serde_json::to_value(req).unwrap_or(Value::Null);
+        let _ = self
+            .manager
+            .callback_tx
+            .send(ManagerCallbackMsg::ElicitationRequest {
+                tab_id: tab_id.to_string(),
+                request_id,
+                req_json,
+                responder_tx,
+            });
+    }
+
+    fn on_elicitation_complete(&self, tab_id: &str, notif: &CompleteElicitationNotification) {
+        let raw_json = serde_json::to_value(notif).unwrap_or(Value::Null);
+        let _ = self
+            .manager
+            .callback_tx
+            .send(ManagerCallbackMsg::ElicitationComplete {
+                tab_id: tab_id.to_string(),
+                elicitation_id: notif.elicitation_id.to_string(),
+                raw_json,
             });
     }
 

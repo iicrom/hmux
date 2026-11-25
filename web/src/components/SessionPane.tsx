@@ -3,6 +3,7 @@ import { useHub } from "../store/hubStore";
 import type { PaneTarget, SessionSnapshot } from "../types/protocol";
 import { formatContextSize } from "./AgentsConfigModal";
 import { ChatStream } from "./ChatStream";
+import { ElicitationBar } from "./ElicitationBar";
 import {
   IconCheck,
   IconColumns,
@@ -428,7 +429,9 @@ export const SessionPane: React.FC<{
     (session.status === "idle" || session.status === "starting") &&
     input.trim().length > 0;
   const isBusy =
-    session.status === "running" || session.status === "waiting_permission";
+    session.status === "running" ||
+    session.status === "waiting_permission" ||
+    session.status === "waiting_elicitation";
 
   const agentDef = state.agents.find((a) => a.id === session.agent_id);
   const activeModelLabel = findOptionDisplayName(
@@ -458,7 +461,11 @@ export const SessionPane: React.FC<{
 
   return (
     <section
-      onClick={() => setFocusedPane(pane)}
+      onMouseDownCapture={() => {
+        if (state.focusedPane !== pane) {
+          setFocusedPane(pane);
+        }
+      }}
       className={`flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden transition-colors ${
         state.splitMode && isFocused
           ? "ring-1 ring-inset ring-indigo-500/30"
@@ -784,7 +791,9 @@ export const SessionPane: React.FC<{
 
           <div className="flex items-center gap-1.5">
             {childSessions.map((child) => {
-              const childPending = (state.pendingPermissions[child.tab_id] ?? []).length;
+              const childPending =
+                (state.pendingPermissions[child.tab_id] ?? []).length +
+                (state.pendingElicitations[child.tab_id] ?? []).length;
               const isOpenInOtherPane =
                 (pane === "primary" &&
                   state.splitMode &&
@@ -847,7 +856,8 @@ export const SessionPane: React.FC<{
         onQuickPrompt={(text) => void handleSend(text)}
       />
 
-      {/* Floating Permission Request Bar */}
+      {/* Floating Permission & Elicitation Bars */}
+      <ElicitationBar tabId={session.tab_id} />
       <PermissionBar tabId={session.tab_id} />
 
       {/* Prompt Input Composer */}
@@ -935,20 +945,31 @@ export const SessionPane: React.FC<{
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
+              const isCtrlOnly =
+                e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
               if (slashMenuOpen && slashEntries.length > 0) {
-                if (e.key === "ArrowDown") {
+                if (
+                  e.key === "ArrowDown" ||
+                  (isCtrlOnly && e.key.toLowerCase() === "n")
+                ) {
                   e.preventDefault();
                   setSlashSelectedIndex((i) => (i + 1) % slashEntries.length);
                   return;
                 }
-                if (e.key === "ArrowUp") {
+                if (
+                  e.key === "ArrowUp" ||
+                  (isCtrlOnly && e.key.toLowerCase() === "p")
+                ) {
                   e.preventDefault();
                   setSlashSelectedIndex(
                     (i) => (i - 1 + slashEntries.length) % slashEntries.length
                   );
                   return;
                 }
-                if (e.key === "Escape") {
+                if (
+                  e.key === "Escape" ||
+                  (isCtrlOnly && e.key.toLowerCase() === "g")
+                ) {
                   e.preventDefault();
                   setSlashDismissed(true);
                   return;
@@ -962,7 +983,7 @@ export const SessionPane: React.FC<{
                   }
                   return;
                 }
-                if (e.key === "Enter" && !e.shiftKey) {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                   const picked = slashEntries[slashSelectedIndex];
                   if (picked && parsedSlash) {
                     // When user hasn't typed custom free-form arguments for an ACP command yet,
@@ -980,19 +1001,21 @@ export const SessionPane: React.FC<{
                 }
               }
 
-              if (e.key === "Enter" && !e.shiftKey) {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 void handleSend();
               }
             }}
             placeholder={
               session.status === "idle"
-                ? `发送指令给 ${session.agent_name}，输入 / 唤起命令菜单 (Enter 发送，Shift+Enter 换行)...`
+                ? `发送指令给 ${session.agent_name}，输入 / 唤起命令菜单 (Enter 发送，Shift+Enter / Ctrl+J 换行)...`
                 : session.status === "starting"
                   ? `Agent 正在初始化中，可先输入指令或 /命令 给 ${session.agent_name} (Enter 入队自动发送)...`
                   : session.status === "waiting_permission"
                     ? "当前会话正在等待权限审批，请先在上方审批条或全局审批中心处理..."
-                    : `Agent 正在执行中 (${session.status})...`
+                    : session.status === "waiting_elicitation"
+                      ? "当前会话正在等待补充信息 (Elicitation)，请先在上方交互卡片中填写或处理..."
+                      : `Agent 正在执行中 (${session.status})...`
             }
             disabled={session.status !== "idle" && session.status !== "starting"}
             className="block max-h-36 min-h-9 w-full flex-1 resize-none bg-transparent px-1.5 py-2 text-sm leading-5 text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none disabled:cursor-not-allowed"

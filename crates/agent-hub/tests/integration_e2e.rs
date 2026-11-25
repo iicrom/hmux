@@ -138,6 +138,115 @@ def handle_prompt(req_id, params):
         send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
         return
 
+    if "ASK_ELICITATION_FORM" in text:
+        elic_req_id = f"elic-form-{req_id}"
+        ev = threading.Event()
+        holder = {"result": None}
+        pending_permissions[elic_req_id] = (ev, holder)
+        send({
+            "jsonrpc": "2.0",
+            "id": elic_req_id,
+            "method": "elicitation/create",
+            "params": {
+                "sessionId": session_id,
+                "mode": "form",
+                "message": "Configure deployment target",
+                "requestedSchema": {
+                    "type": "object",
+                    "title": "Deployment Config",
+                    "properties": {
+                        "env": {
+                            "type": "string",
+                            "title": "Environment",
+                            "oneOf": [
+                                {"const": "staging", "title": "Staging"},
+                                {"const": "prod", "title": "Production"}
+                            ]
+                        },
+                        "replicas": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 10,
+                            "default": 2
+                        },
+                        "dryRun": {
+                            "type": "boolean",
+                            "default": False
+                        },
+                        "features": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": ["metrics", "tracing", "canary"]
+                            }
+                        }
+                    },
+                    "required": ["env", "replicas"]
+                }
+            }
+        })
+        ev.wait(timeout=15)
+        res_obj = holder["result"] or {}
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "elicitation_form_result=" + json.dumps(res_obj, sort_keys=True)}
+                }
+            }
+        })
+        if session_id in cancelled_sessions:
+            cancelled_sessions.discard(session_id)
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+        else:
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        return
+
+    if "ASK_ELICITATION_URL" in text:
+        elic_req_id = f"elic-url-{req_id}"
+        ev = threading.Event()
+        holder = {"result": None}
+        pending_permissions[elic_req_id] = (ev, holder)
+        send({
+            "jsonrpc": "2.0",
+            "id": elic_req_id,
+            "method": "elicitation/create",
+            "params": {
+                "sessionId": session_id,
+                "toolCallId": "tc-oauth-1",
+                "mode": "url",
+                "elicitationId": "elic-oauth-1",
+                "url": "https://example.com/oauth/authorize",
+                "message": "Complete OAuth sign-in in browser"
+            }
+        })
+        ev.wait(timeout=15)
+        res_obj = holder["result"] or {}
+        if res_obj.get("action") == "accept":
+            send({
+                "jsonrpc": "2.0",
+                "method": "elicitation/complete",
+                "params": {
+                    "elicitationId": "elic-oauth-1"
+                }
+            })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "elicitation_url_result=" + json.dumps(res_obj, sort_keys=True)}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        return
+
     if "SLOW_WAIT" in text:
         for _ in range(200):
             if session_id in cancelled_sessions:
@@ -551,6 +660,7 @@ async fn phase2_and_3_acp_lifecycle_permissions_cancel_and_no_orphans() {
     assert_eq!(caps["terminal"], json!(false));
     assert_eq!(caps["fs"]["readTextFile"], json!(false));
     assert_eq!(caps["fs"]["writeTextFile"], json!(false));
+    assert_eq!(caps["elicitation"], json!({ "form": {}, "url": {} }));
 
     let new_ev = evs_a.iter().find(|e| e["event"] == "session/new").unwrap();
     assert_eq!(new_ev["data"]["mcpServers"], json!([]));
@@ -1549,6 +1659,329 @@ async fn available_commands_update_is_tracked_in_session_snapshot_and_prompted()
         );
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
+
+    manager.shutdown_all().await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn acp_elicitation_form_url_decline_and_cancel_roundtrip() {
+    let temp = TempDir::new().unwrap();
+    let log_dir = temp.path().join("logs");
+    let project_dir = temp.path().join("repo_elic");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let script = write_mock_agent_script(temp.path());
+
+    let mut env_map = HashMap::new();
+    env_map.insert("MOCK_LOG_DIR".to_string(), log_dir.display().to_string());
+    env_map.insert("MOCK_AGENT_TAG".to_string(), "elic_agent".to_string());
+
+    let agents = vec![AgentDefinition {
+        id: "elic_agent".to_string(),
+        name: "Elicitation Agent".to_string(),
+        description: "Test ACP elicitation/create & elicitation/complete".to_string(),
+        command: script.display().to_string(),
+        args: vec![],
+        env: env_map,
+        context_window: None,
+    }];
+
+    let (base_url, manager, server_handle) = start_test_server(agents).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
+    let (mut ws, _) = connect_async(&ws_url).await.unwrap();
+
+    let snap: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({ "agent_id": "elic_agent", "cwd": project_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tab_id = snap["tab_id"].as_str().unwrap().to_string();
+
+    // 1. Form mode accept with structured typed content
+    let p1 = client
+        .post(format!("{base_url}/api/sessions/{tab_id}/prompt"))
+        .json(&json!({ "text": "ASK_ELICITATION_FORM" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p1.status(), reqwest::StatusCode::ACCEPTED);
+
+    let mut form_req_id = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) =
+            tokio::time::timeout(Duration::from_millis(400), ws.next()).await
+            && let Ok(env) = serde_json::from_str::<WsEnvelope>(&txt)
+            && env.tab_id == tab_id
+            && matches!(
+                env.event_type,
+                agent_hub::protocol::WsEventType::ElicitationRequested
+            )
+        {
+            assert_eq!(env.payload["mode"], "form");
+            assert_eq!(env.payload["message"], "Configure deployment target");
+            assert_eq!(
+                env.payload["requestedSchema"]["properties"]["replicas"]["type"],
+                "integer"
+            );
+            form_req_id = env.payload["request_id"].as_str().map(str::to_string);
+            break;
+        }
+    }
+    let form_req_id = form_req_id.expect("Did not receive form elicitation_requested");
+
+    // Session status must reflect waiting_elicitation
+    let sessions_waiting: Vec<Value> = client
+        .get(format!("{base_url}/api/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cur = sessions_waiting
+        .iter()
+        .find(|s| s["tab_id"] == tab_id)
+        .unwrap();
+    assert_eq!(cur["status"], "waiting_elicitation");
+
+    let resolve_form = client
+        .post(format!("{base_url}/api/elicitations/{form_req_id}"))
+        .json(&json!({
+            "action": "accept",
+            "content": {
+                "env": "staging",
+                "replicas": 4,
+                "dryRun": true,
+                "features": ["metrics", "tracing"]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resolve_form.status(), reqwest::StatusCode::OK);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut saw_form_resolved = false;
+    let mut saw_idle = false;
+    while tokio::time::Instant::now() < deadline && !(saw_form_resolved && saw_idle) {
+        if let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) =
+            tokio::time::timeout(Duration::from_millis(400), ws.next()).await
+            && let Ok(env) = serde_json::from_str::<WsEnvelope>(&txt)
+            && env.tab_id == tab_id
+        {
+            if matches!(
+                env.event_type,
+                agent_hub::protocol::WsEventType::ElicitationResolved
+            ) && env.payload["request_id"] == form_req_id
+            {
+                saw_form_resolved = true;
+            }
+            if matches!(
+                env.event_type,
+                agent_hub::protocol::WsEventType::SessionStatus
+            ) && env.payload["status"] == "idle"
+            {
+                saw_idle = true;
+            }
+        }
+    }
+    assert!(saw_form_resolved && saw_idle);
+
+    // 2. Form mode decline
+    let p_decline = client
+        .post(format!("{base_url}/api/sessions/{tab_id}/prompt"))
+        .json(&json!({ "text": "ASK_ELICITATION_FORM" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p_decline.status(), reqwest::StatusCode::ACCEPTED);
+
+    let mut decline_req_id = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) =
+            tokio::time::timeout(Duration::from_millis(400), ws.next()).await
+            && let Ok(env) = serde_json::from_str::<WsEnvelope>(&txt)
+            && env.tab_id == tab_id
+            && matches!(
+                env.event_type,
+                agent_hub::protocol::WsEventType::ElicitationRequested
+            )
+        {
+            decline_req_id = env.payload["request_id"].as_str().map(str::to_string);
+            break;
+        }
+    }
+    let decline_req_id = decline_req_id.expect("Did not receive 2nd form elicitation_requested");
+
+    let resolve_decline = client
+        .post(format!("{base_url}/api/elicitations/{decline_req_id}"))
+        .json(&json!({ "action": "decline" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resolve_decline.status(), reqwest::StatusCode::OK);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut saw_decline_idle = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) =
+            tokio::time::timeout(Duration::from_millis(400), ws.next()).await
+            && let Ok(env) = serde_json::from_str::<WsEnvelope>(&txt)
+            && env.tab_id == tab_id
+            && matches!(
+                env.event_type,
+                agent_hub::protocol::WsEventType::SessionStatus
+            )
+            && env.payload["status"] == "idle"
+        {
+            saw_decline_idle = true;
+            break;
+        }
+    }
+    assert!(saw_decline_idle);
+
+    // 3. URL mode accept + elicitation/complete notification
+    let p2 = client
+        .post(format!("{base_url}/api/sessions/{tab_id}/prompt"))
+        .json(&json!({ "text": "ASK_ELICITATION_URL" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p2.status(), reqwest::StatusCode::ACCEPTED);
+
+    let mut url_req_id = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) =
+            tokio::time::timeout(Duration::from_millis(400), ws.next()).await
+            && let Ok(env) = serde_json::from_str::<WsEnvelope>(&txt)
+            && env.tab_id == tab_id
+            && matches!(
+                env.event_type,
+                agent_hub::protocol::WsEventType::ElicitationRequested
+            )
+        {
+            assert_eq!(env.payload["mode"], "url");
+            assert_eq!(env.payload["elicitationId"], "elic-oauth-1");
+            assert_eq!(env.payload["url"], "https://example.com/oauth/authorize");
+            assert_eq!(env.payload["toolCallId"], "tc-oauth-1");
+            url_req_id = env.payload["request_id"].as_str().map(str::to_string);
+            break;
+        }
+    }
+    let url_req_id = url_req_id.expect("Did not receive url elicitation_requested");
+
+    let resolve_url = client
+        .post(format!("{base_url}/api/elicitations/{url_req_id}"))
+        .json(&json!({ "action": "accept" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resolve_url.status(), reqwest::StatusCode::OK);
+
+    let mut saw_completed_notif = false;
+    let mut saw_url_idle = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < deadline && !(saw_completed_notif && saw_url_idle) {
+        if let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) =
+            tokio::time::timeout(Duration::from_millis(400), ws.next()).await
+            && let Ok(env) = serde_json::from_str::<WsEnvelope>(&txt)
+            && env.tab_id == tab_id
+        {
+            if matches!(
+                env.event_type,
+                agent_hub::protocol::WsEventType::ElicitationCompleted
+            ) && env.payload["elicitationId"] == "elic-oauth-1"
+            {
+                saw_completed_notif = true;
+            }
+            if matches!(
+                env.event_type,
+                agent_hub::protocol::WsEventType::SessionStatus
+            ) && env.payload["status"] == "idle"
+            {
+                saw_url_idle = true;
+            }
+        }
+    }
+    assert!(saw_completed_notif && saw_url_idle);
+
+    // 4. Cancel session while waiting on elicitation -> automatically resolves with `cancel`
+    let p3 = client
+        .post(format!("{base_url}/api/sessions/{tab_id}/prompt"))
+        .json(&json!({ "text": "ASK_ELICITATION_FORM" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p3.status(), reqwest::StatusCode::ACCEPTED);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut pending_cancel_id = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) =
+            tokio::time::timeout(Duration::from_millis(400), ws.next()).await
+            && let Ok(env) = serde_json::from_str::<WsEnvelope>(&txt)
+            && env.tab_id == tab_id
+            && matches!(
+                env.event_type,
+                agent_hub::protocol::WsEventType::ElicitationRequested
+            )
+        {
+            pending_cancel_id = env.payload["request_id"].as_str().map(str::to_string);
+            break;
+        }
+    }
+    assert!(pending_cancel_id.is_some());
+
+    let cancel_res = client
+        .post(format!("{base_url}/api/sessions/{tab_id}/cancel"))
+        .send()
+        .await
+        .unwrap();
+    assert!(cancel_res.status().is_success());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut saw_cancel_idle = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) =
+            tokio::time::timeout(Duration::from_millis(400), ws.next()).await
+            && let Ok(env) = serde_json::from_str::<WsEnvelope>(&txt)
+            && env.tab_id == tab_id
+            && matches!(
+                env.event_type,
+                agent_hub::protocol::WsEventType::SessionStatus
+            )
+            && env.payload["status"] == "idle"
+        {
+            saw_cancel_idle = true;
+            break;
+        }
+    }
+    assert!(saw_cancel_idle);
+
+    let history: Vec<WsEnvelope> = client
+        .get(format!("{base_url}/api/sessions/{tab_id}/events"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let history_str = serde_json::to_string(&history).unwrap();
+    assert!(history_str.contains(r#"\"replicas\": 4"#) || history_str.contains(r#"\"replicas\":4"#));
+    assert!(history_str.contains(r#"\"env\": \"staging\""#) || history_str.contains(r#"\"env\":\"staging\""#));
+    assert!(history_str.contains(r#"\"action\": \"decline\""#) || history_str.contains(r#"\"action\":\"decline\""#));
+    assert!(history_str.contains("elicitation_url_result="));
+    assert!(history_str.contains(r#"\"action\": \"cancel\""#) || history_str.contains(r#"\"action\":\"cancel\""#));
 
     manager.shutdown_all().await;
     server_handle.abort();

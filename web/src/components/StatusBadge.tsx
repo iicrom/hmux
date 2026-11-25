@@ -32,6 +32,13 @@ export function StatusDot({
           title="Waiting Permission (等待人工审批)"
         />
       );
+    case "waiting_elicitation":
+      return (
+        <span
+          className={`inline-block shrink-0 animate-pulse rounded-full bg-violet-500 shadow-[0_0_8px_rgba(139,92,246,0.9)] ${dim}`}
+          title="Waiting Elicitation (等待用户输入/确认)"
+        />
+      );
     case "error":
       return (
         <span
@@ -64,6 +71,8 @@ export function statusLabel(status: TabStatus): string {
       return "运行中";
     case "waiting_permission":
       return "待审批";
+    case "waiting_elicitation":
+      return "待输入";
     case "starting":
       return "启动中";
     case "error":
@@ -79,6 +88,8 @@ export const StatusPill: React.FC<{ status: TabStatus }> = ({ status }) => {
     running: "bg-sky-500/15 text-sky-600 dark:text-sky-300 border-sky-500/30",
     waiting_permission:
       "bg-amber-500/20 text-amber-700 dark:text-amber-300 border-amber-500/40",
+    waiting_elicitation:
+      "bg-violet-500/20 text-violet-700 dark:text-violet-300 border-violet-500/40",
     starting: "bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 border-indigo-500/30",
     error: "bg-rose-500/15 text-rose-600 dark:text-rose-300 border-rose-500/30",
     closed: "bg-slate-500/15 text-slate-600 dark:text-slate-400 border-slate-500/30",

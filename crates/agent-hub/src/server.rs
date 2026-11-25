@@ -2,9 +2,10 @@ use crate::config::{AgentDefinition, load_project_collaboration};
 use crate::discovery::resolve_executable_in_path;
 use crate::manager::SessionManager;
 use crate::protocol::{
-    AgentUpsertRequest, CreateSessionRequest, FsBreadcrumb, FsBrowseEntry, FsBrowseResponse,
-    FsMkdirRequest, FsRootShortcut, InternalDelegateRequest, InternalDelegateStreamItem,
-    PermissionDecisionRequest, ProjectCheckResponse, SendPromptRequest, SetConfigOptionRequest,
+    AgentUpsertRequest, CreateSessionRequest, ElicitationDecisionRequest, FsBreadcrumb,
+    FsBrowseEntry, FsBrowseResponse, FsMkdirRequest, FsRootShortcut, InternalDelegateRequest,
+    InternalDelegateStreamItem, PermissionDecisionRequest, ProjectCheckResponse,
+    SendPromptRequest, SetConfigOptionRequest,
 };
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket};
@@ -43,6 +44,7 @@ pub fn build_router(manager: Arc<SessionManager>, web_dir: Option<PathBuf>) -> R
         .route("/api/sessions/{tab_id}/config", post(set_session_config))
         .route("/api/sessions/{tab_id}/cancel", post(cancel_session))
         .route("/api/permissions/{request_id}", post(resolve_permission))
+        .route("/api/elicitations/{request_id}", post(resolve_elicitation))
         .route("/ws", get(ws_handler))
         .route("/internal/mcp/agents", get(internal_mcp_agents))
         .route("/internal/mcp/delegate", post(internal_mcp_delegate))
@@ -604,6 +606,21 @@ async fn resolve_permission(
     Json(decision): Json<PermissionDecisionRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     match state.manager.resolve_permission(&request_id, decision).await {
+        Ok(()) => Ok(Json(json!({ "ok": true }))),
+        Err(err) => Err(json_error(StatusCode::NOT_FOUND, err.to_string())),
+    }
+}
+
+async fn resolve_elicitation(
+    State(state): State<AppState>,
+    Path(request_id): Path<String>,
+    Json(decision): Json<ElicitationDecisionRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state
+        .manager
+        .resolve_elicitation(&request_id, decision)
+        .await
+    {
         Ok(()) => Ok(Json(json!({ "ok": true }))),
         Err(err) => Err(json_error(StatusCode::NOT_FOUND, err.to_string())),
     }

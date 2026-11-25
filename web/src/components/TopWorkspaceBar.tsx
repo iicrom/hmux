@@ -19,6 +19,7 @@ export const TopWorkspaceBar: React.FC = () => {
   const {
     state,
     allPendingPermissions,
+    allPendingElicitations,
     setSidebarCollapsed,
     setSplitMode,
     swapPanes,
@@ -47,7 +48,7 @@ export const TopWorkspaceBar: React.FC = () => {
   const rootCount = sessionsList.filter((s) => s.parent_tab_id === null).length;
   const subCount = sessionsList.filter((s) => s.parent_tab_id !== null).length;
   const runningCount = sessionsList.filter((s) => s.status === "running").length;
-  const pendingTotal = allPendingPermissions.length;
+  const pendingTotal = allPendingPermissions.length + allPendingElicitations.length;
 
   return (
     <header className="hmux-panel relative z-30 flex h-12 shrink-0 items-center justify-between border-b px-3 select-none">

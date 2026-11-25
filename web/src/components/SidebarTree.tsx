@@ -41,9 +41,12 @@ export const SidebarTree: React.FC = () => {
     for (const cid of node.child_tab_ids) {
       const child = state.sessions[cid];
       if (!child) continue;
-      const childPending = (state.pendingPermissions[cid] ?? []).length > 0;
+      const childPending =
+        (state.pendingPermissions[cid] ?? []).length > 0 ||
+        (state.pendingElicitations[cid] ?? []).length > 0;
       if (
         child.status === "waiting_permission" ||
+        child.status === "waiting_elicitation" ||
         childPending ||
         hasDescendantWaiting(child)
       ) {
@@ -73,13 +76,16 @@ export const SidebarTree: React.FC = () => {
       node.cwd.toLowerCase().includes(q) ||
       node.tab_id.toLowerCase().includes(q);
 
-    const selfPending = (state.pendingPermissions[node.tab_id] ?? []).length > 0;
+    const selfPending =
+      (state.pendingPermissions[node.tab_id] ?? []).length > 0 ||
+      (state.pendingElicitations[node.tab_id] ?? []).length > 0;
     const selfStatusMatch =
       filterMode === "all" ||
       (filterMode === "running" &&
         (node.status === "running" || hasDescendantRunning(node))) ||
       (filterMode === "waiting" &&
         (node.status === "waiting_permission" ||
+          node.status === "waiting_elicitation" ||
           selfPending ||
           hasDescendantWaiting(node)));
 
@@ -119,7 +125,9 @@ export const SidebarTree: React.FC = () => {
 
     const isPrimary = state.activeTabId === node.tab_id;
     const isSecondary = state.splitMode && state.secondaryTabId === node.tab_id;
-    const pendingCount = (state.pendingPermissions[node.tab_id] ?? []).length;
+    const permCount = (state.pendingPermissions[node.tab_id] ?? []).length;
+    const elicitCount = (state.pendingElicitations[node.tab_id] ?? []).length;
+    const pendingCount = permCount + elicitCount;
     const childWaiting = node.parent_tab_id === null && hasDescendantWaiting(node);
     const children = node.child_tab_ids
       .map((cid) => state.sessions[cid])
@@ -205,10 +213,18 @@ export const SidebarTree: React.FC = () => {
           <div className="flex shrink-0 items-center gap-1">
             {(pendingCount > 0 || childWaiting) && (
               <span
-                className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-600 ring-1 ring-amber-500/40 dark:text-amber-300"
-                title="等待人工审批"
+                className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold ring-1 ${
+                  elicitCount > 0 && permCount === 0
+                    ? "bg-violet-500/20 text-violet-600 ring-violet-500/40 dark:text-violet-300"
+                    : "bg-amber-500/20 text-amber-600 ring-amber-500/40 dark:text-amber-300"
+                }`}
+                title="等待人工审批或输入"
               >
-                {pendingCount > 0 ? `${pendingCount} 待批` : "子待批"}
+                {pendingCount > 0
+                  ? elicitCount > 0 && permCount === 0
+                    ? `${elicitCount} 待输入`
+                    : `${pendingCount} 待处理`
+                  : "子待处理"}
               </span>
             )}
 
@@ -225,7 +241,9 @@ export const SidebarTree: React.FC = () => {
                 <IconColumns size={13} />
               </button>
 
-              {(node.status === "running" || node.status === "waiting_permission") && (
+              {(node.status === "running" ||
+                node.status === "waiting_permission" ||
+                node.status === "waiting_elicitation") && (
                 <button
                   type="button"
                   onClick={(e) => {

@@ -8,6 +8,10 @@ import { SessionPane } from "./components/SessionPane";
 import { SidebarTree } from "./components/SidebarTree";
 import { TopWorkspaceBar } from "./components/TopWorkspaceBar";
 import { useHub } from "./store/hubStore";
+import {
+  handleEmacsReadlineKeyDown,
+  isEditableElement,
+} from "./utils/emacsReadline";
 
 export default function App() {
   const {
@@ -25,63 +29,67 @@ export default function App() {
   const [splitRatio, setSplitRatio] = useState(0.5);
   const stageRef = useRef<HTMLDivElement | null>(null);
 
-  // Global keyboard shortcuts
+  // Global keyboard shortcuts (preserving all Emacs-style Readline bindings in editable controls)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      // Cmd+K or Ctrl+K -> Command Palette
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      const inEditable = isEditableElement(e.target);
+      const keyLower = e.key.toLowerCase();
+      const code = e.code;
+
+      // Cmd+K (macOS) or Ctrl+Shift+K (anytime) or Ctrl+K when NOT in an editable input -> Command Palette.
+      // Inside inputs/textareas, Ctrl+K is strictly preserved as Emacs Readline `kill-line`.
+      if (
+        (e.metaKey && !e.ctrlKey && !e.altKey && keyLower === "k") ||
+        (e.ctrlKey && !e.metaKey && !e.altKey && e.shiftKey && keyLower === "k") ||
+        (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && !inEditable && keyLower === "k")
+      ) {
         e.preventDefault();
         setCommandPaletteOpen(!state.commandPaletteOpen);
         return;
       }
 
-      // Alt+N -> New Session Modal
-      if (e.altKey && e.key.toLowerCase() === "n") {
-        e.preventDefault();
-        setNewModalOpen(true, "primary");
-        return;
+      // When focused inside an editable input/textarea, preserve all plain Alt+<key> (Meta) & Ctrl+<key>
+      // bindings for Emacs Readline. Global workbench Alt shortcuts run when outside inputs or with Alt+Shift.
+      if (e.altKey && !e.ctrlKey && !e.metaKey && (!inEditable || e.shiftKey)) {
+        if (code === "KeyN" || keyLower === "n") {
+          e.preventDefault();
+          setNewModalOpen(true, "primary");
+          return;
+        }
+        if (code === "KeyG" || keyLower === "g") {
+          e.preventDefault();
+          setAgentsModalOpen(!state.agentsModalOpen);
+          return;
+        }
+        if (code === "KeyS" || keyLower === "s") {
+          e.preventDefault();
+          setSplitMode(!state.splitMode);
+          return;
+        }
+        if (code === "KeyA" || keyLower === "a") {
+          e.preventDefault();
+          setApprovalCenterOpen(!state.approvalCenterOpen);
+          return;
+        }
+        if (code === "KeyL" || keyLower === "l") {
+          e.preventDefault();
+          setDrawerOpen(!state.drawerOpen);
+          return;
+        }
+        if (code === "KeyB" || keyLower === "b") {
+          e.preventDefault();
+          setSidebarCollapsed(!state.sidebarCollapsed);
+          return;
+        }
+        if (code === "KeyT" || keyLower === "t") {
+          e.preventDefault();
+          cycleThemeMode();
+          return;
+        }
       }
 
-      // Alt+G -> Agents Config Modal
-      if (e.altKey && e.key.toLowerCase() === "g") {
-        e.preventDefault();
-        setAgentsModalOpen(!state.agentsModalOpen);
-        return;
-      }
-
-      // Alt+S -> Toggle Split View
-      if (e.altKey && e.key.toLowerCase() === "s") {
-        e.preventDefault();
-        setSplitMode(!state.splitMode);
-        return;
-      }
-
-      // Alt+A -> Toggle Global Approval Center
-      if (e.altKey && e.key.toLowerCase() === "a") {
-        e.preventDefault();
-        setApprovalCenterOpen(!state.approvalCenterOpen);
-        return;
-      }
-
-      // Alt+L -> Toggle Log Drawer
-      if (e.altKey && e.key.toLowerCase() === "l") {
-        e.preventDefault();
-        setDrawerOpen(!state.drawerOpen);
-        return;
-      }
-
-      // Alt+B -> Toggle Sidebar
-      if (e.altKey && e.key.toLowerCase() === "b") {
-        e.preventDefault();
-        setSidebarCollapsed(!state.sidebarCollapsed);
-        return;
-      }
-
-      // Alt+T -> Cycle Light/Dark Theme
-      if (e.altKey && e.key.toLowerCase() === "t") {
-        e.preventDefault();
-        cycleThemeMode();
-      }
+      // Execute Emacs Readline editing bindings on any focused text <input> / <textarea>
+      handleEmacsReadlineKeyDown(e);
     };
 
     window.addEventListener("keydown", onKeyDown);

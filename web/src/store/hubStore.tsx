@@ -8,11 +8,15 @@ import React, {
   useRef,
 } from "react";
 import type {
+  ActiveUrlElicitation,
   AgentInfo,
   AgentUpsertPayload,
   AvailableCommand,
   DebugLogEntry,
+  ElicitationDecisionPayload,
+  ElicitationRequestPayload,
   PaneTarget,
+  PendingElicitationItem,
   PendingPermissionItem,
   PermissionRequestPayload,
   ResolvedTheme,
@@ -85,6 +89,8 @@ export interface HubState {
   focusedPane: PaneTarget;
   timelines: Record<string, TimelineItem[]>;
   pendingPermissions: Record<string, PermissionRequestPayload[]>;
+  pendingElicitations: Record<string, ElicitationRequestPayload[]>;
+  activeUrlElicitations: Record<string, ActiveUrlElicitation[]>;
   logs: Record<string, DebugLogEntry[]>;
   wsConnected: boolean;
   drawerOpen: boolean;
@@ -115,6 +121,8 @@ const initialState: HubState = {
   focusedPane: "primary",
   timelines: {},
   pendingPermissions: {},
+  pendingElicitations: {},
+  activeUrlElicitations: {},
   logs: {},
   wsConnected: false,
   drawerOpen: false,
@@ -166,6 +174,16 @@ type Action =
   | { type: "APPEND_ASSISTANT_MESSAGE"; tabId: string; text: string }
   | { type: "CLEAR_TIMELINE"; tabId: string }
   | { type: "SET_SESSION_CONFIG_OPTIONS"; tabId: string; configOptions: SessionConfigOption[] }
+  | {
+      type: "TRACK_URL_ELICITATION";
+      tabId: string;
+      item: ActiveUrlElicitation;
+    }
+  | {
+      type: "DISMISS_URL_ELICITATION";
+      tabId: string;
+      elicitationId: string;
+    }
   | { type: "CLEAR_LOGS"; tabId: string }
   | { type: "WS_EVENT"; envelope: WsEnvelope };
 
@@ -337,7 +355,11 @@ function applyWsEnvelope(
         summary: `status -> ${p.status}${p.stop_reason ? ` (${p.stop_reason})` : ""}`,
         raw: envelope,
       });
-      return { ...state, sessions, logs };
+      const activeUrlElicitations =
+        p.status === "idle" || p.status === "error" || p.status === "closed"
+          ? { ...state.activeUrlElicitations, [tab_id]: [] }
+          : state.activeUrlElicitations;
+      return { ...state, sessions, activeUrlElicitations, logs };
     }
 
     case "session_update": {
@@ -555,6 +577,80 @@ function applyWsEnvelope(
       };
     }
 
+    case "elicitation_requested": {
+      const req = payload as ElicitationRequestPayload;
+      const existing = state.pendingElicitations[tab_id] ?? [];
+      if (existing.some((item) => item.request_id === req.request_id)) {
+        return state;
+      }
+      if (!isReplay && typeof window !== "undefined" && "Notification" in window) {
+        if (window.Notification.permission === "granted") {
+          const title = req.mode === "url" ? "Agent 请求打开外部链接" : "Agent 请求补充信息";
+          new window.Notification(title, { body: req.message });
+        }
+      }
+      const logs = appendLog(state.logs, tab_id, {
+        id: nextId("log"),
+        category: "acp",
+        timestamp,
+        summary: `elicitation_requested (${req.mode}, ${req.request_id})`,
+        raw: payload,
+      });
+      return {
+        ...state,
+        pendingElicitations: {
+          ...state.pendingElicitations,
+          [tab_id]: [...existing, req],
+        },
+        logs,
+      };
+    }
+
+    case "elicitation_resolved": {
+      const p = payload as { request_id: string };
+      const existing = state.pendingElicitations[tab_id] ?? [];
+      const filtered = existing.filter((item) => item.request_id !== p.request_id);
+      const logs = appendLog(state.logs, tab_id, {
+        id: nextId("log"),
+        category: "acp",
+        timestamp,
+        summary: `elicitation_resolved (${p.request_id})`,
+        raw: payload,
+      });
+      return {
+        ...state,
+        pendingElicitations: {
+          ...state.pendingElicitations,
+          [tab_id]: filtered,
+        },
+        logs,
+      };
+    }
+
+    case "elicitation_completed": {
+      const p = payload as { elicitationId?: string };
+      const eid = p.elicitationId;
+      const activeList = state.activeUrlElicitations[tab_id] ?? [];
+      const filtered = eid
+        ? activeList.filter((u) => u.elicitationId !== eid)
+        : [];
+      const logs = appendLog(state.logs, tab_id, {
+        id: nextId("log"),
+        category: "acp",
+        timestamp,
+        summary: `elicitation/complete (${eid ?? "done"})`,
+        raw: payload,
+      });
+      return {
+        ...state,
+        activeUrlElicitations: {
+          ...state.activeUrlElicitations,
+          [tab_id]: filtered,
+        },
+        logs,
+      };
+    }
+
     case "agent_stderr": {
       const p = payload as { line: string };
       const logs = appendLog(state.logs, tab_id, {
@@ -591,6 +687,10 @@ function applyWsEnvelope(
           : state.secondaryTabId;
       const pendingPermissions = { ...state.pendingPermissions };
       delete pendingPermissions[tab_id];
+      const pendingElicitations = { ...state.pendingElicitations };
+      delete pendingElicitations[tab_id];
+      const activeUrlElicitations = { ...state.activeUrlElicitations };
+      delete activeUrlElicitations[tab_id];
       return {
         ...state,
         sessions,
@@ -598,6 +698,8 @@ function applyWsEnvelope(
         activeTabId,
         secondaryTabId,
         pendingPermissions,
+        pendingElicitations,
+        activeUrlElicitations,
       };
     }
 
@@ -635,6 +737,8 @@ function reducer(state: HubState, action: Action): HubState {
         timelines: { ...state.timelines, [action.tabId]: [] },
         logs: { ...state.logs, [action.tabId]: [] },
         pendingPermissions: { ...state.pendingPermissions, [action.tabId]: [] },
+        pendingElicitations: { ...state.pendingElicitations, [action.tabId]: [] },
+        activeUrlElicitations: { ...state.activeUrlElicitations, [action.tabId]: [] },
       };
       for (const env of action.events) {
         if (env.type !== "session_created" && env.type !== "session_closed") {
@@ -745,6 +849,7 @@ function reducer(state: HubState, action: Action): HubState {
     }
 
     case "SET_FOCUSED_PANE":
+      if (state.focusedPane === action.pane) return state;
       return { ...state, focusedPane: action.pane };
 
     case "SET_WS_CONNECTED":
@@ -852,6 +957,33 @@ function reducer(state: HubState, action: Action): HubState {
       };
     }
 
+    case "TRACK_URL_ELICITATION": {
+      const existing = state.activeUrlElicitations[action.tabId] ?? [];
+      const filtered = existing.filter(
+        (u) => u.elicitationId !== action.item.elicitationId
+      );
+      return {
+        ...state,
+        activeUrlElicitations: {
+          ...state.activeUrlElicitations,
+          [action.tabId]: [...filtered, action.item],
+        },
+      };
+    }
+
+    case "DISMISS_URL_ELICITATION": {
+      const existing = state.activeUrlElicitations[action.tabId] ?? [];
+      return {
+        ...state,
+        activeUrlElicitations: {
+          ...state.activeUrlElicitations,
+          [action.tabId]: existing.filter(
+            (u) => u.elicitationId !== action.elicitationId
+          ),
+        },
+      };
+    }
+
     case "CLEAR_LOGS":
       return {
         ...state,
@@ -869,6 +1001,7 @@ function reducer(state: HubState, action: Action): HubState {
 export interface HubContextValue {
   state: HubState;
   allPendingPermissions: PendingPermissionItem[];
+  allPendingElicitations: PendingElicitationItem[];
   selectTab: (tabId: string, pane?: PaneTarget) => void;
   openInSplit: (tabId: string) => void;
   setSplitMode: (enabled: boolean) => void;
@@ -911,6 +1044,13 @@ export interface HubContextValue {
     requestId: string,
     decision: { outcome: "selected"; option_id: string } | { outcome: "cancelled" }
   ) => Promise<void>;
+  resolveElicitation: (
+    requestId: string,
+    decision: ElicitationDecisionPayload,
+    tabId?: string,
+    sourceRequest?: ElicitationRequestPayload
+  ) => Promise<void>;
+  dismissUrlElicitation: (tabId: string, elicitationId: string) => void;
   clearLogs: (tabId: string) => void;
   clearTimeline: (tabId: string) => void;
   appendLocalAssistantMessage: (tabId: string, text: string) => void;
@@ -1323,6 +1463,48 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
+  const resolveElicitation = useCallback(
+    async (
+      requestId: string,
+      decision: ElicitationDecisionPayload,
+      tabId?: string,
+      sourceRequest?: ElicitationRequestPayload
+    ) => {
+      const res = await fetch(`/api/elicitations/${encodeURIComponent(requestId)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(decision),
+      });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error ?? `Failed to resolve elicitation (${res.status})`);
+      }
+      if (
+        decision.action === "accept" &&
+        tabId &&
+        sourceRequest?.mode === "url" &&
+        sourceRequest.elicitationId &&
+        sourceRequest.url
+      ) {
+        dispatch({
+          type: "TRACK_URL_ELICITATION",
+          tabId,
+          item: {
+            elicitationId: sourceRequest.elicitationId,
+            url: sourceRequest.url,
+            message: sourceRequest.message,
+            acceptedAt: Date.now(),
+          },
+        });
+      }
+    },
+    []
+  );
+
+  const dismissUrlElicitation = useCallback((tabId: string, elicitationId: string) => {
+    dispatch({ type: "DISMISS_URL_ELICITATION", tabId, elicitationId });
+  }, []);
+
   const clearLogs = useCallback((tabId: string) => {
     dispatch({ type: "CLEAR_LOGS", tabId });
   }, []);
@@ -1355,11 +1537,32 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     return items;
   }, [state.pendingPermissions, state.sessions]);
 
+  const allPendingElicitations = useMemo<PendingElicitationItem[]>(() => {
+    const items: PendingElicitationItem[] = [];
+    for (const [tabId, list] of Object.entries(state.pendingElicitations)) {
+      if (!list || list.length === 0) continue;
+      const session = state.sessions[tabId];
+      const parentSession = session?.parent_tab_id
+        ? state.sessions[session.parent_tab_id]
+        : undefined;
+      for (const request of list) {
+        items.push({
+          tabId,
+          session,
+          parentSession,
+          request,
+        });
+      }
+    }
+    return items;
+  }, [state.pendingElicitations, state.sessions]);
+
   return (
     <HubContext.Provider
       value={{
         state,
         allPendingPermissions,
+        allPendingElicitations,
         selectTab,
         openInSplit,
         setSplitMode,
@@ -1387,6 +1590,8 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         cancelSession,
         closeSession,
         resolvePermission,
+        resolveElicitation,
+        dismissUrlElicitation,
         clearLogs,
         clearTimeline,
         appendLocalAssistantMessage,

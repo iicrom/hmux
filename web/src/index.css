@@ -41,6 +41,8 @@ html.light {
 
   --shadow-card: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
   --shadow-float: 0 12px 32px -4px rgba(15, 23, 42, 0.16), 0 4px 12px -2px rgba(15, 23, 42, 0.08);
+  --selection-bg: rgba(79, 70, 229, 0.24);
+  --selection-text: inherit;
 }
 
 html.dark {
@@ -83,6 +85,8 @@ html.dark {
 
   --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.35);
   --shadow-float: 0 20px 45px -10px rgba(0, 0, 0, 0.65), 0 8px 18px -6px rgba(0, 0, 0, 0.45);
+  --selection-bg: rgba(129, 140, 248, 0.36);
+  --selection-text: #ffffff;
 }
 
 @layer base {
@@ -179,11 +183,28 @@ html.dark {
   box-shadow: 0 0 0 2px var(--accent-soft-bg);
 }
 
-/* Markdown Typography */
+/* Markdown Typography & Accurate Text Selection */
 .markdown-body {
   color: var(--text-primary);
   line-height: 1.65;
-  word-break: break-word;
+  overflow-wrap: break-word;
+  word-break: normal;
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: text;
+}
+
+.markdown-body ::selection,
+.select-text ::selection,
+.select-text::selection {
+  background-color: var(--selection-bg);
+  color: var(--selection-text);
+}
+
+.markdown-body a,
+.markdown-body button,
+.markdown-body summary {
+  cursor: pointer;
 }
 
 .markdown-body p {
@@ -214,6 +235,10 @@ html.dark {
 
 .markdown-body li {
   margin: 0.2rem 0;
+}
+
+.markdown-body li > p {
+  margin: 0.15rem 0;
 }
 
 .markdown-body h1,
@@ -248,7 +273,9 @@ html.dark {
   color: var(--text-secondary);
 }
 
-.markdown-body code {
+.markdown-body code,
+.hmux-code-block pre,
+.hmux-code-block pre > code {
   font-family:
     "JetBrains Mono",
     "SFMono-Regular",
@@ -257,13 +284,32 @@ html.dark {
     Monaco,
     Consolas,
     monospace;
-  font-size: 0.84em;
+}
+
+.hmux-code-block pre {
+  font-size: 0.78rem;
+  line-height: 1.6;
+  tab-size: 2;
+  white-space: pre;
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: text;
+}
+
+.hmux-code-block pre > code {
+  font-size: inherit;
+  line-height: inherit;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font-weight: 400;
 }
 
 .markdown-body :not(pre) > code {
   background-color: var(--bg-code-inline);
   color: var(--text-code-inline);
-  padding: 0.15rem 0.4rem;
+  font-size: 0.85em;
+  padding: 0.12rem 0.38rem;
   border-radius: 0.3rem;
   font-weight: 500;
 }
@@ -273,8 +319,6 @@ html.dark {
   width: 100%;
   margin: 0.65rem 0;
   font-size: 0.84rem;
-  border-radius: 0.5rem;
-  overflow: hidden;
 }
 
 .markdown-body th,

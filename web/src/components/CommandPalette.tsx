@@ -30,6 +30,7 @@ export const CommandPalette: React.FC = () => {
   const {
     state,
     allPendingPermissions,
+    allPendingElicitations,
     setCommandPaletteOpen,
     selectTab,
     openInSplit,
@@ -59,13 +60,14 @@ export const CommandPalette: React.FC = () => {
   const commands = useMemo<CommandItem[]>(() => {
     const list: CommandItem[] = [];
 
-    // 1. Pending permissions quick actions
-    if (allPendingPermissions.length > 0) {
+    // 1. Pending permissions & elicitations quick actions
+    const pendingTotal = allPendingPermissions.length + allPendingElicitations.length;
+    if (pendingTotal > 0) {
       list.push({
         id: "open-approval-center",
         category: "审批",
-        title: `打开跨会话全局审批中心 (${allPendingPermissions.length} 项待处理)`,
-        subtitle: "一键审批所有主会话与子代理的权限请求 (Alt+A)",
+        title: `打开跨会话全局审批与交互中心 (${pendingTotal} 项待处理)`,
+        subtitle: "一键处理所有主会话与子代理的权限审批及 Elicitation 请求",
         icon: <IconShieldAlert size={15} className="text-amber-500" />,
         action: () => setApprovalCenterOpen(true),
       });
@@ -196,7 +198,11 @@ export const CommandPalette: React.FC = () => {
         action: () => clearTimeline(active.tab_id),
       });
 
-      if (active.status === "running" || active.status === "waiting_permission") {
+      if (
+        active.status === "running" ||
+        active.status === "waiting_permission" ||
+        active.status === "waiting_elicitation"
+      ) {
         list.push({
           id: "cancel-active",
           category: "会话控制",
@@ -211,6 +217,7 @@ export const CommandPalette: React.FC = () => {
     return list;
   }, [
     allPendingPermissions.length,
+    allPendingElicitations.length,
     state.sessionOrder,
     state.sessions,
     state.splitMode,
@@ -265,10 +272,14 @@ export const CommandPalette: React.FC = () => {
       <div
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
-          if (e.key === "ArrowDown") {
+          const isCtrlOnly = e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+          if (e.key === "ArrowDown" || (isCtrlOnly && e.key.toLowerCase() === "n")) {
             e.preventDefault();
             setSelectedIndex((i) => (filtered.length > 0 ? (i + 1) % filtered.length : 0));
-          } else if (e.key === "ArrowUp") {
+          } else if (
+            e.key === "ArrowUp" ||
+            (isCtrlOnly && e.key.toLowerCase() === "p")
+          ) {
             e.preventDefault();
             setSelectedIndex((i) =>
               filtered.length > 0 ? (i - 1 + filtered.length) % filtered.length : 0
@@ -276,7 +287,10 @@ export const CommandPalette: React.FC = () => {
           } else if (e.key === "Enter") {
             e.preventDefault();
             executeItem(filtered[selectedIndex]);
-          } else if (e.key === "Escape") {
+          } else if (
+            e.key === "Escape" ||
+            (isCtrlOnly && e.key.toLowerCase() === "g")
+          ) {
             e.preventDefault();
             setCommandPaletteOpen(false);
           }

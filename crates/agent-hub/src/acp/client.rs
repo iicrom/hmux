@@ -3,11 +3,13 @@ use crate::protocol::{TabStatus, TokenUsageBreakdown};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ClientCapabilities, ContentBlock, EnvVariable, InitializeRequest,
-    McpServer, McpServerStdio, NewSessionRequest, PromptRequest, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SessionConfigId, SessionConfigOption,
-    SessionConfigOptionValue, SessionNotification, SetSessionConfigOptionRequest, StopReason,
-    TextContent,
+    CancelNotification, ClientCapabilities, CompleteElicitationNotification, ContentBlock,
+    CreateElicitationRequest, CreateElicitationResponse, ElicitationAction,
+    ElicitationCapabilities, ElicitationFormCapabilities, ElicitationUrlCapabilities, EnvVariable,
+    InitializeRequest, McpServer, McpServerStdio, NewSessionRequest, PromptRequest,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SessionConfigId,
+    SessionConfigOption, SessionConfigOptionValue, SessionNotification,
+    SetSessionConfigOptionRequest, StopReason, TextContent,
 };
 use agent_client_protocol::{Agent, ByteStreams, Client};
 use anyhow::Result;
@@ -73,6 +75,14 @@ pub trait SessionCallbacks: Send + Sync + 'static {
         req: &RequestPermissionRequest,
         responder_tx: oneshot::Sender<RequestPermissionOutcome>,
     );
+    fn on_elicitation_request(
+        &self,
+        tab_id: &str,
+        request_id: String,
+        req: &CreateElicitationRequest,
+        responder_tx: oneshot::Sender<CreateElicitationResponse>,
+    );
+    fn on_elicitation_complete(&self, tab_id: &str, notif: &CompleteElicitationNotification);
     fn on_connection_closed(&self, tab_id: &str, reason: Option<String>);
 }
 
@@ -141,6 +151,13 @@ pub async fn start_acp_session(
         let cb_perm = cb_task.clone();
         let tab_perm = tab_id_task.clone();
 
+        let cb_elicit = cb_task.clone();
+        let tab_elicit = tab_id_task.clone();
+        let observer_elicit = active_observer.clone();
+
+        let cb_elicit_done = cb_task.clone();
+        let tab_elicit_done = tab_id_task.clone();
+
         let tab_conn = tab_id_task.clone();
         let cb_conn = cb_task.clone();
         let observer_conn = active_observer.clone();
@@ -176,6 +193,13 @@ pub async fn start_acp_session(
                 },
                 agent_client_protocol::on_receive_notification!(),
             )
+            .on_receive_notification(
+                async move |notif: CompleteElicitationNotification, _cx| {
+                    cb_elicit_done.on_elicitation_complete(&tab_elicit_done, &notif);
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
             .on_receive_request(
                 async move |req: RequestPermissionRequest, responder, cx| {
                     let request_id = uuid::Uuid::new_v4().to_string();
@@ -191,10 +215,37 @@ pub async fn start_acp_session(
                 },
                 agent_client_protocol::on_receive_request!(),
             )
+            .on_receive_request(
+                async move |req: CreateElicitationRequest, responder, cx| {
+                    let request_id = uuid::Uuid::new_v4().to_string();
+                    let (tx, rx) = oneshot::channel::<CreateElicitationResponse>();
+                    if let Some(obs) = observer_elicit.lock().await.as_ref() {
+                        let _ = obs
+                            .tx
+                            .send(TurnEvent::Heartbeat("waiting for user elicitation".to_string()));
+                    }
+                    cb_elicit.on_elicitation_request(&tab_elicit, request_id, &req, tx);
+
+                    // Move waiting off the dispatch loop so incoming notifications/cancellations keep flowing.
+                    cx.spawn(async move {
+                        let resp = rx
+                            .await
+                            .unwrap_or_else(|_| CreateElicitationResponse::new(ElicitationAction::Cancel));
+                        responder.respond(resp)
+                    })?;
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
             .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
-                // Step 1: initialize with minimal capabilities (no fs / terminal).
-                let init_req = InitializeRequest::new(ProtocolVersion::V1)
-                    .client_capabilities(ClientCapabilities::new());
+                // Step 1: initialize with elicitation capabilities (form + url), no fs / terminal.
+                let client_caps = ClientCapabilities::new().elicitation(
+                    ElicitationCapabilities::new()
+                        .form(ElicitationFormCapabilities::new())
+                        .url(ElicitationUrlCapabilities::new()),
+                );
+                let init_req =
+                    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(client_caps);
                 if let Err(err) = cx.send_request(init_req).block_task().await {
                     let msg = format!("ACP initialize failed: {err}");
                     if let Some(tx) = init_tx_opt.take() {

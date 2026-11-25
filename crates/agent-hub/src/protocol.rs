@@ -1,9 +1,9 @@
 use agent_client_protocol::v1::schema::{
-    AvailableCommand, SessionConfigOption, SessionConfigOptionValue,
+    AvailableCommand, ElicitationContentValue, SessionConfigOption, SessionConfigOptionValue,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,6 +21,7 @@ pub enum TabStatus {
     Idle,
     Running,
     WaitingPermission,
+    WaitingElicitation,
     Error,
     Closed,
 }
@@ -83,6 +84,9 @@ pub enum WsEventType {
     SessionStatus,
     PermissionRequested,
     PermissionResolved,
+    ElicitationRequested,
+    ElicitationResolved,
+    ElicitationCompleted,
     AgentStderr,
     SessionClosed,
 }
@@ -152,6 +156,17 @@ pub struct SetConfigOptionRequest {
 pub enum PermissionDecisionRequest {
     Selected { option_id: String },
     Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ElicitationDecisionRequest {
+    Accept {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<BTreeMap<String, ElicitationContentValue>>,
+    },
+    Decline,
+    Cancel,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

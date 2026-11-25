@@ -3,6 +3,7 @@ export type TabStatus =
   | "idle"
   | "running"
   | "waiting_permission"
+  | "waiting_elicitation"
   | "error"
   | "closed";
 
@@ -164,6 +165,9 @@ export type WsEventType =
   | "session_status"
   | "permission_requested"
   | "permission_resolved"
+  | "elicitation_requested"
+  | "elicitation_resolved"
+  | "elicitation_completed"
   | "agent_stderr"
   | "session_closed";
 
@@ -299,6 +303,129 @@ export interface PendingPermissionItem {
   session: SessionSnapshot | undefined;
   parentSession: SessionSnapshot | undefined;
   request: PermissionRequestPayload;
+}
+
+export interface ElicitationEnumOption {
+  const: string;
+  title: string;
+  description?: string | null;
+}
+
+export interface ElicitationStringProperty {
+  type: "string";
+  title?: string | null;
+  description?: string | null;
+  minLength?: number | null;
+  maxLength?: number | null;
+  pattern?: string | null;
+  format?: "email" | "uri" | "date" | "date-time" | string | null;
+  default?: string | null;
+  enum?: string[] | null;
+  oneOf?: ElicitationEnumOption[] | null;
+}
+
+export interface ElicitationNumberProperty {
+  type: "number" | "integer";
+  title?: string | null;
+  description?: string | null;
+  minimum?: number | null;
+  maximum?: number | null;
+  default?: number | null;
+}
+
+export interface ElicitationBooleanProperty {
+  type: "boolean";
+  title?: string | null;
+  description?: string | null;
+  default?: boolean | null;
+}
+
+export type ElicitationMultiSelectItems =
+  | {
+      type: "string";
+      enum: string[];
+    }
+  | {
+      type?: undefined;
+      anyOf: ElicitationEnumOption[];
+    }
+  | {
+      type: string;
+      [key: string]: unknown;
+    };
+
+export interface ElicitationArrayProperty {
+  type: "array";
+  title?: string | null;
+  description?: string | null;
+  minItems?: number | null;
+  maxItems?: number | null;
+  items: ElicitationMultiSelectItems;
+  default?: string[] | null;
+}
+
+export interface ElicitationOtherProperty {
+  type: string;
+  title?: string | null;
+  description?: string | null;
+  [key: string]: unknown;
+}
+
+export type ElicitationPropertySchema =
+  | ElicitationStringProperty
+  | ElicitationNumberProperty
+  | ElicitationBooleanProperty
+  | ElicitationArrayProperty
+  | ElicitationOtherProperty;
+
+export interface ElicitationSchema {
+  type?: "object" | string;
+  title?: string | null;
+  description?: string | null;
+  properties?: Record<string, ElicitationPropertySchema>;
+  required?: string[] | null;
+}
+
+export type ElicitationContentValue = string | number | boolean | string[];
+
+export interface ElicitationRequestPayload {
+  request_id: string;
+  mode: "form" | "url" | string;
+  message: string;
+  sessionId?: string;
+  toolCallId?: string | null;
+  requestId?: string | number;
+  requestedSchema?: ElicitationSchema;
+  elicitationId?: string;
+  url?: string;
+  is_read_only_subagent: boolean;
+  [key: string]: unknown;
+}
+
+export type ElicitationDecisionPayload =
+  | {
+      action: "accept";
+      content?: Record<string, ElicitationContentValue>;
+    }
+  | {
+      action: "decline";
+    }
+  | {
+      action: "cancel";
+    };
+
+export interface PendingElicitationItem {
+  tabId: string;
+  session: SessionSnapshot | undefined;
+  parentSession: SessionSnapshot | undefined;
+  request: ElicitationRequestPayload;
+}
+
+export interface ActiveUrlElicitation {
+  elicitationId: string;
+  url: string;
+  message: string;
+  acceptedAt: number;
 }
 
 export type TimelineItem =

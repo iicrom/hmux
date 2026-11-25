@@ -1,12 +1,18 @@
 import React, { useState } from "react";
 import { useHub } from "../store/hubStore";
-import type { PendingPermissionItem, PermissionOption } from "../types/protocol";
+import type {
+  PendingElicitationItem,
+  PendingPermissionItem,
+  PermissionOption,
+} from "../types/protocol";
+import { ElicitationRequestCard } from "./ElicitationBar";
 import { IconCheck, IconColumns, IconShieldAlert, IconX } from "./Icons";
 
 export const GlobalApprovalCenter: React.FC = () => {
   const {
     state,
     allPendingPermissions,
+    allPendingElicitations,
     setApprovalCenterOpen,
     selectTab,
     openInSplit,
@@ -15,7 +21,7 @@ export const GlobalApprovalCenter: React.FC = () => {
 
   const [submittingId, setSubmittingId] = useState<string | null>(null);
 
-  // Check if there are background permissions not currently visible in active/secondary pane
+  // Check if there are background permissions/elicitations not currently visible in active/secondary pane
   const visibleTabIds = new Set<string>();
   if (state.activeTabId) visibleTabIds.add(state.activeTabId);
   if (state.splitMode && state.secondaryTabId) visibleTabIds.add(state.secondaryTabId);
@@ -23,6 +29,14 @@ export const GlobalApprovalCenter: React.FC = () => {
   const backgroundPermissions = allPendingPermissions.filter(
     (item) => !visibleTabIds.has(item.tabId)
   );
+  const backgroundElicitations = allPendingElicitations.filter(
+    (item) => !visibleTabIds.has(item.tabId)
+  );
+  const backgroundTotal = backgroundPermissions.length + backgroundElicitations.length;
+  const backgroundFirstAgent =
+    backgroundPermissions[0]?.session?.agent_name ??
+    backgroundElicitations[0]?.session?.agent_name ??
+    "后台会话";
 
   const handleDecision = async (
     requestId: string,
@@ -156,10 +170,68 @@ export const GlobalApprovalCenter: React.FC = () => {
     );
   };
 
+  const renderElicitationCard = (item: PendingElicitationItem) => {
+    const { tabId, session, parentSession, request } = item;
+    return (
+      <div
+        key={request.request_id}
+        className="hmux-elevated rounded-xl border border-violet-500/45 p-4 text-xs"
+      >
+        <div className="mb-3 flex flex-wrap items-start justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5">
+          <div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-bold text-[var(--text-primary)]">
+                {session?.agent_name ?? tabId}
+              </span>
+              {parentSession && (
+                <span className="text-[var(--text-muted)]">
+                  (由父会话 <strong>{parentSession.agent_name}</strong> 委派)
+                </span>
+              )}
+            </div>
+            {session?.cwd && (
+              <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+                {session.cwd}
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                openInSplit(tabId);
+                setApprovalCenterOpen(false);
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+            >
+              <IconColumns size={12} />
+              <span>分屏查看</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                selectTab(tabId, "primary");
+                setApprovalCenterOpen(false);
+              }}
+              className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+            >
+              跳转主屏
+            </button>
+          </div>
+        </div>
+
+        <ElicitationRequestCard tabId={tabId} request={request} compact />
+      </div>
+    );
+  };
+
+  const totalPending = allPendingPermissions.length + allPendingElicitations.length;
+
   return (
     <>
-      {/* Floating Background Approval Banner when another tab/sub-agent is waiting for permission */}
-      {!state.approvalCenterOpen && backgroundPermissions.length > 0 && (
+      {/* Floating Background Approval Banner when another tab/sub-agent is waiting for permission or elicitation */}
+      {!state.approvalCenterOpen && backgroundTotal > 0 && (
         <div className="fixed right-5 bottom-14 z-40 max-w-sm animate-bounce">
           <div className="hmux-float flex items-center justify-between gap-3 rounded-xl border border-amber-500/60 px-3.5 py-2.5 text-xs">
             <div className="flex items-center gap-2">
@@ -168,10 +240,10 @@ export const GlobalApprovalCenter: React.FC = () => {
               </span>
               <div>
                 <div className="font-bold text-[var(--text-primary)]">
-                  后台会话有 {backgroundPermissions.length} 项待审批请求
+                  后台会话有 {backgroundTotal} 项待审批 / 待输入请求
                 </div>
                 <div className="text-[11px] text-[var(--text-muted)]">
-                  来自 {backgroundPermissions[0].session?.agent_name ?? "子代理"}
+                  来自 {backgroundFirstAgent}
                 </div>
               </div>
             </div>
@@ -203,10 +275,10 @@ export const GlobalApprovalCenter: React.FC = () => {
                 </span>
                 <div>
                   <h2 className="text-sm font-bold text-[var(--text-primary)]">
-                    跨会话全局审批中心
+                    跨会话全局审批与交互中心
                   </h2>
                   <p className="text-[11px] text-[var(--text-muted)]">
-                    集中查看并决策所有主会话与嵌套只读子代理的 ACP 权限请求
+                    集中查看并处理所有主会话与子代理的 ACP 权限请求与 Elicitation 信息采集
                   </p>
                 </div>
               </div>
@@ -220,20 +292,23 @@ export const GlobalApprovalCenter: React.FC = () => {
             </div>
 
             <div className="mt-4 flex-1 space-y-3 overflow-y-auto pr-1">
-              {allPendingPermissions.length === 0 ? (
+              {totalPending === 0 ? (
                 <div className="flex flex-col items-center justify-center py-12 text-center">
                   <div className="mb-2 flex h-10 w-10 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-500">
                     <IconCheck size={20} />
                   </div>
                   <div className="text-xs font-semibold text-[var(--text-primary)]">
-                    当前没有任何挂起的审批请求
+                    当前没有任何挂起的审批或信息采集请求
                   </div>
                   <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                    当任何 Agent 或子代理调用需要确认的工具时，将自动在此处汇总提醒
+                    当任何 Agent 或子代理请求工具权限或发起 ACP Elicitation 时，将自动在此处汇总提醒
                   </p>
                 </div>
               ) : (
-                allPendingPermissions.map(renderPermissionCard)
+                <>
+                  {allPendingElicitations.map(renderElicitationCard)}
+                  {allPendingPermissions.map(renderPermissionCard)}
+                </>
               )}
             </div>
           </div>

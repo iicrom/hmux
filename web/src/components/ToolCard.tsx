@@ -292,7 +292,8 @@ export const ToolCard: React.FC<{ tool: ToolCallData; sessionTabId?: string }> =
   const hasDiff = (tool.content ?? []).some((c) => c.type === "diff");
   const childSession = delegation.matchedChild;
   const childPendingCount = childSession
-    ? (state.pendingPermissions[childSession.tab_id] ?? []).length
+    ? (state.pendingPermissions[childSession.tab_id] ?? []).length +
+      (state.pendingElicitations[childSession.tab_id] ?? []).length
     : 0;
   const childTimeline = childSession ? (state.timelines[childSession.tab_id] ?? []) : [];
   const latestChildAssistant = [...childTimeline]

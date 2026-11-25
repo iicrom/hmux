@@ -1,5 +1,12 @@
-import React, { useEffect, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
+import React, {
+  createContext,
+  memo,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { useHub } from "../store/hubStore";
 import type { PlanEntry, SessionSnapshot, TimelineItem } from "../types/protocol";
@@ -16,19 +23,16 @@ import {
 import { StatusPill } from "./StatusBadge";
 import { ToolCard } from "./ToolCard";
 
+const REMARK_PLUGINS = [remarkGfm];
+const PreBlockContext = createContext(false);
+
 const CodeBlockWithCopy: React.FC<{
   className?: string;
   children?: React.ReactNode;
 }> = ({ className, children }) => {
   const [copied, setCopied] = useState(false);
   const rawText = String(children ?? "").replace(/\n$/, "");
-  const match = /language-(\w+)/.exec(className || "");
-  const isInline = !match && !rawText.includes("\n");
-
-  if (isInline) {
-    return <code className={className}>{children}</code>;
-  }
-
+  const match = /language-([\w+-]+)/.exec(className || "");
   const lang = match?.[1] ?? "code";
 
   const handleCopy = async () => {
@@ -42,8 +46,8 @@ const CodeBlockWithCopy: React.FC<{
   };
 
   return (
-    <div className="my-2.5 overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-code)] text-slate-200">
-      <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900/90 px-3 py-1 text-[11px] text-slate-400">
+    <div className="hmux-code-block my-2.5 overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-code)] text-slate-200">
+      <div className="flex select-none items-center justify-between border-b border-slate-800 bg-slate-900/90 px-3 py-1 text-[11px] text-slate-400">
         <span className="font-mono uppercase">{lang}</span>
         <button
           type="button"
@@ -63,14 +67,128 @@ const CodeBlockWithCopy: React.FC<{
           )}
         </button>
       </div>
-      <pre className="!m-0 overflow-x-auto !border-0 !bg-transparent p-3 font-mono text-xs leading-relaxed text-slate-100">
+      <pre className="!m-0 overflow-x-auto !border-0 !bg-transparent p-3 text-slate-100 select-text">
         <code className={className}>{rawText}</code>
       </pre>
     </div>
   );
 };
 
-const ThoughtBlock: React.FC<{ text: string }> = ({ text }) => {
+const MarkdownPre: Components["pre"] = ({ children }) => (
+  <PreBlockContext.Provider value={true}>{children}</PreBlockContext.Provider>
+);
+
+const MarkdownCode: Components["code"] = ({ className, children }) => {
+  const inPre = useContext(PreBlockContext);
+  if (inPre) {
+    return <CodeBlockWithCopy className={className}>{children}</CodeBlockWithCopy>;
+  }
+  return <code className={className}>{children}</code>;
+};
+
+const MarkdownTable: Components["table"] = ({ children }) => (
+  <div className="my-2.5 overflow-x-auto rounded-lg border border-[var(--border-default)]">
+    <table className="!m-0 w-full border-collapse text-[13px]">{children}</table>
+  </div>
+);
+
+const MarkdownAnchor: Components["a"] = ({ href, children }) => (
+  <a href={href} target="_blank" rel="noopener noreferrer">
+    {children}
+  </a>
+);
+
+/**
+ * Module-scoped static component map so ReactMarkdown never sees recreated
+ * component functions across re-renders (preventing DOM node unmount/remount
+ * that would reset `window.getSelection()` during mouse selection & copy).
+ */
+const MARKDOWN_COMPONENTS: Components = {
+  pre: MarkdownPre,
+  code: MarkdownCode,
+  table: MarkdownTable,
+  a: MarkdownAnchor,
+};
+
+const CopyMessageAction: React.FC<{ text: string; lightOnDark?: boolean }> = ({
+  text,
+  lightOnDark = false,
+}) => {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // ignore
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={() => void handleCopy()}
+      className={`inline-flex select-none items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] transition-opacity ${
+        lightOnDark
+          ? "text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+          : "text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+      }`}
+      title="复制全文"
+    >
+      {copied ? (
+        <>
+          <IconCheck size={11} className="text-emerald-500" />
+          <span className="text-emerald-500">已复制</span>
+        </>
+      ) : (
+        <>
+          <IconCopy size={11} />
+          <span>复制</span>
+        </>
+      )}
+    </button>
+  );
+};
+
+const UserBubble = memo<{ text: string }>(({ text }) => (
+  <div className="group flex flex-col items-end gap-1">
+    <div
+      style={{
+        backgroundColor: "var(--user-bubble-bg)",
+        color: "var(--user-bubble-text)",
+        borderColor: "var(--user-bubble-border)",
+      }}
+      className="max-w-3xl rounded-2xl rounded-br-sm border px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap select-text shadow-2xs"
+    >
+      {text}
+    </div>
+    <div className="opacity-0 transition-opacity group-hover:opacity-100">
+      <CopyMessageAction text={text} />
+    </div>
+  </div>
+));
+UserBubble.displayName = "UserBubble";
+
+const AssistantBubble = memo<{ text: string }>(({ text }) => (
+  <div className="group max-w-4xl">
+    <div className="hmux-elevated markdown-body rounded-2xl rounded-tl-sm border px-4 py-3 text-sm select-text">
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        components={MARKDOWN_COMPONENTS}
+      >
+        {text}
+      </ReactMarkdown>
+    </div>
+    <div className="mt-1 flex justify-start opacity-0 transition-opacity group-hover:opacity-100">
+      <CopyMessageAction text={text} />
+    </div>
+  </div>
+));
+AssistantBubble.displayName = "AssistantBubble";
+
+const ThoughtBlock = memo<{ text: string }>(({ text }) => {
   const [open, setOpen] = useState(false);
   const preview = text.trim().split("\n")[0]?.slice(0, 75) ?? "";
 
@@ -79,7 +197,7 @@ const ThoughtBlock: React.FC<{ text: string }> = ({ text }) => {
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center justify-between gap-2 px-3.5 py-2 text-left text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
+        className="flex w-full select-none items-center justify-between gap-2 px-3.5 py-2 text-left text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
       >
         <div className="flex min-w-0 items-center gap-2">
           {open ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
@@ -95,85 +213,92 @@ const ThoughtBlock: React.FC<{ text: string }> = ({ text }) => {
         </span>
       </button>
       {open && (
-        <div className="border-t border-[var(--border-subtle)] px-3.5 py-2.5 whitespace-pre-wrap leading-relaxed text-[var(--text-secondary)]">
+        <div className="border-t border-[var(--border-subtle)] px-3.5 py-2.5 whitespace-pre-wrap leading-relaxed text-[var(--text-secondary)] select-text">
           {text}
         </div>
       )}
     </div>
   );
-};
+});
+ThoughtBlock.displayName = "ThoughtBlock";
 
-const PlanCard: React.FC<{ entries: PlanEntry[]; markdown?: string }> = ({
-  entries,
-  markdown,
-}) => {
-  const completed = entries.filter((e) => e.status === "completed").length;
-  const pct = entries.length > 0 ? Math.round((completed / entries.length) * 100) : 0;
+const PlanCard = memo<{ entries: PlanEntry[]; markdown?: string }>(
+  ({ entries, markdown }) => {
+    const completed = entries.filter((e) => e.status === "completed").length;
+    const pct =
+      entries.length > 0 ? Math.round((completed / entries.length) * 100) : 0;
 
-  return (
-    <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/[0.06] p-3.5 text-xs">
-      <div className="mb-2 flex items-center justify-between">
-        <span className="flex items-center gap-1.5 font-semibold text-indigo-600 dark:text-indigo-300">
-          <IconSparkles size={13} />
-          <span>Agent 执行计划</span>
-        </span>
-        {entries.length > 0 && (
-          <span className="font-mono text-[11px] text-[var(--text-secondary)]">
-            {completed}/{entries.length} ({pct}%)
+    return (
+      <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/[0.06] p-3.5 text-xs">
+        <div className="mb-2 flex select-none items-center justify-between">
+          <span className="flex items-center gap-1.5 font-semibold text-indigo-600 dark:text-indigo-300">
+            <IconSparkles size={13} />
+            <span>Agent 执行计划</span>
           </span>
+          {entries.length > 0 && (
+            <span className="font-mono text-[11px] text-[var(--text-secondary)]">
+              {completed}/{entries.length} ({pct}%)
+            </span>
+          )}
+        </div>
+        {entries.length > 0 && (
+          <>
+            <div className="mb-3 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-surface)]">
+              <div
+                className="h-full bg-indigo-500 transition-all duration-300"
+                style={{ width: `${pct}%` }}
+              />
+            </div>
+            <ul className="space-y-1.5 select-text">
+              {entries.map((entry, idx) => (
+                <li
+                  key={idx}
+                  className="flex items-start gap-2 text-[var(--text-primary)]"
+                >
+                  <span
+                    className={`mt-0.5 select-none font-bold ${
+                      entry.status === "completed"
+                        ? "text-emerald-500"
+                        : entry.status === "in_progress"
+                          ? "text-sky-500"
+                          : "text-[var(--text-muted)]"
+                    }`}
+                  >
+                    {entry.status === "completed"
+                      ? "✓"
+                      : entry.status === "in_progress"
+                        ? "◐"
+                        : "○"}
+                  </span>
+                  <span
+                    className={
+                      entry.status === "completed"
+                        ? "line-through text-[var(--text-muted)]"
+                        : ""
+                    }
+                  >
+                    {entry.content}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+        {markdown && (
+          <div className="markdown-body mt-2 text-xs select-text">
+            <ReactMarkdown
+              remarkPlugins={REMARK_PLUGINS}
+              components={MARKDOWN_COMPONENTS}
+            >
+              {markdown}
+            </ReactMarkdown>
+          </div>
         )}
       </div>
-      {entries.length > 0 && (
-        <>
-          <div className="mb-3 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-surface)]">
-            <div
-              className="h-full bg-indigo-500 transition-all duration-300"
-              style={{ width: `${pct}%` }}
-            />
-          </div>
-          <ul className="space-y-1.5">
-            {entries.map((entry, idx) => (
-              <li
-                key={idx}
-                className="flex items-start gap-2 text-[var(--text-primary)]"
-              >
-                <span
-                  className={`mt-0.5 font-bold ${
-                    entry.status === "completed"
-                      ? "text-emerald-500"
-                      : entry.status === "in_progress"
-                        ? "text-sky-500"
-                        : "text-[var(--text-muted)]"
-                  }`}
-                >
-                  {entry.status === "completed"
-                    ? "✓"
-                    : entry.status === "in_progress"
-                      ? "◐"
-                      : "○"}
-                </span>
-                <span
-                  className={
-                    entry.status === "completed"
-                      ? "line-through text-[var(--text-muted)]"
-                      : ""
-                  }
-                >
-                  {entry.content}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-      {markdown && (
-        <div className="markdown-body mt-2 text-xs">
-          <ReactMarkdown remarkPlugins={[remarkGfm]}>{markdown}</ReactMarkdown>
-        </div>
-      )}
-    </div>
-  );
-};
+    );
+  }
+);
+PlanCard.displayName = "PlanCard";
 
 const SubAgentEventCard: React.FC<{
   childTabId: string;
@@ -182,7 +307,9 @@ const SubAgentEventCard: React.FC<{
 }> = ({ childTabId, agentName, subAgentMode }) => {
   const { state, selectTab, openInSplit, setApprovalCenterOpen } = useHub();
   const childSession = state.sessions[childTabId];
-  const pendingCount = (state.pendingPermissions[childTabId] ?? []).length;
+  const pendingCount =
+    (state.pendingPermissions[childTabId] ?? []).length +
+    (state.pendingElicitations[childTabId] ?? []).length;
   const childTimeline = state.timelines[childTabId] ?? [];
   const lastAssistant = [...childTimeline]
     .reverse()
@@ -221,7 +348,7 @@ const SubAgentEventCard: React.FC<{
         </div>
 
         {childSession && (
-          <div className="flex items-center gap-1.5">
+          <div className="flex select-none items-center gap-1.5">
             {pendingCount > 0 && (
               <button
                 type="button"
@@ -229,7 +356,7 @@ const SubAgentEventCard: React.FC<{
                 className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 shadow-xs hover:bg-amber-400"
               >
                 <IconShieldAlert size={12} />
-                <span>待审批 ({pendingCount})</span>
+                <span>待处理 ({pendingCount})</span>
               </button>
             )}
             <button
@@ -252,8 +379,8 @@ const SubAgentEventCard: React.FC<{
       </div>
 
       {lastAssistant && lastAssistant.kind === "assistant" && (
-        <div className="mt-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-2 text-[11px] text-[var(--text-secondary)]">
-          <div className="mb-0.5 text-[10px] font-medium text-[var(--text-muted)]">
+        <div className="mt-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-2 text-[11px] text-[var(--text-secondary)] select-text">
+          <div className="mb-0.5 select-none text-[10px] font-medium text-[var(--text-muted)]">
             最新回复摘要:
           </div>
           <div className="line-clamp-2 whitespace-pre-wrap">{lastAssistant.text}</div>
@@ -262,6 +389,16 @@ const SubAgentEventCard: React.FC<{
     </div>
   );
 };
+
+function hasActiveSelectionIn(container: HTMLElement | null): boolean {
+  if (!container || typeof window === "undefined") return false;
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return false;
+  return (
+    (sel.anchorNode !== null && container.contains(sel.anchorNode)) ||
+    (sel.focusNode !== null && container.contains(sel.focusNode))
+  );
+}
 
 export const ChatStream: React.FC<{
   items: TimelineItem[];
@@ -273,7 +410,24 @@ export const ChatStream: React.FC<{
   const lastScrollTopRef = useRef(0);
   const prevTabIdRef = useRef(session.tab_id);
   const prevItemsLenRef = useRef(items.length);
+  const showScrollBottomRef = useRef(false);
+  const isPointerSelectingRef = useRef(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+
+  useEffect(() => {
+    const onMouseUp = () => {
+      isPointerSelectingRef.current = false;
+    };
+    window.addEventListener("mouseup", onMouseUp);
+    return () => window.removeEventListener("mouseup", onMouseUp);
+  }, []);
+
+  const updateShowScrollBottom = (next: boolean) => {
+    if (showScrollBottomRef.current !== next) {
+      showScrollBottomRef.current = next;
+      setShowScrollBottom(next);
+    }
+  };
 
   const handleScroll = () => {
     const el = containerRef.current;
@@ -284,17 +438,17 @@ export const ChatStream: React.FC<{
 
     if (scrolledUp && distFromBottom > 24) {
       stickToBottomRef.current = false;
-    } else if (distFromBottom <= 32) {
+    } else if (distFromBottom <= 32 && !isPointerSelectingRef.current) {
       stickToBottomRef.current = true;
     }
-    setShowScrollBottom(distFromBottom > 120);
+    updateShowScrollBottom(distFromBottom > 120);
   };
 
   const scrollToBottom = (behavior: ScrollBehavior = "auto") => {
     const el = containerRef.current;
     if (!el) return;
     stickToBottomRef.current = true;
-    setShowScrollBottom(false);
+    updateShowScrollBottom(false);
     if (behavior === "smooth") {
       el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     } else {
@@ -316,15 +470,19 @@ export const ChatStream: React.FC<{
 
     if (tabChanged || userJustSent) {
       stickToBottomRef.current = true;
-      setShowScrollBottom(false);
+      updateShowScrollBottom(false);
     }
 
-    if (stickToBottomRef.current) {
-      const el = containerRef.current;
-      if (el) {
-        el.scrollTop = el.scrollHeight;
-        lastScrollTopRef.current = el.scrollTop;
-      }
+    const el = containerRef.current;
+    if (
+      el &&
+      stickToBottomRef.current &&
+      (tabChanged ||
+        userJustSent ||
+        (!isPointerSelectingRef.current && !hasActiveSelectionIn(el)))
+    ) {
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
     }
   }, [session.tab_id, items.length, items[items.length - 1]]);
 
@@ -397,84 +555,54 @@ export const ChatStream: React.FC<{
   }
 
   return (
-    <div
-      ref={containerRef}
-      onScroll={handleScroll}
-      className="relative min-h-0 flex-1 space-y-3.5 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5"
-    >
-      {items.map((item) => {
-        switch (item.kind) {
-          case "user":
-            return (
-              <div key={item.id} className="flex justify-end">
-                <div
-                  style={{
-                    backgroundColor: "var(--user-bubble-bg)",
-                    color: "var(--user-bubble-text)",
-                    borderColor: "var(--user-bubble-border)",
-                  }}
-                  className="max-w-3xl rounded-2xl rounded-br-sm border px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap shadow-2xs"
-                >
-                  {item.text}
-                </div>
-              </div>
-            );
-          case "assistant":
-            return (
-              <div
-                key={item.id}
-                className="hmux-elevated markdown-body max-w-4xl rounded-2xl rounded-tl-sm border px-4 py-3 text-sm"
-              >
-                <ReactMarkdown
-                  remarkPlugins={[remarkGfm]}
-                  components={{
-                    code({ className, children }) {
-                      return (
-                        <CodeBlockWithCopy className={className}>
-                          {children}
-                        </CodeBlockWithCopy>
-                      );
-                    },
-                    pre({ children }) {
-                      return <>{children}</>;
-                    },
-                  }}
-                >
-                  {item.text}
-                </ReactMarkdown>
-              </div>
-            );
-          case "thought":
-            return <ThoughtBlock key={item.id} text={item.text} />;
-          case "tool":
-            return (
-              <ToolCard
-                key={item.id}
-                tool={item.tool}
-                sessionTabId={session.tab_id}
-              />
-            );
-          case "plan":
-            return (
-              <PlanCard
-                key={item.id}
-                entries={item.entries}
-                markdown={item.markdown}
-              />
-            );
-          case "subagent":
-            return (
-              <SubAgentEventCard
-                key={item.id}
-                childTabId={item.childTabId}
-                agentName={item.agentName}
-                subAgentMode={item.subAgentMode}
-              />
-            );
-        }
-      })}
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div
+        ref={containerRef}
+        onScroll={handleScroll}
+        onMouseDown={() => {
+          isPointerSelectingRef.current = true;
+        }}
+        className="min-h-0 flex-1 space-y-3.5 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5"
+      >
+        {items.map((item) => {
+          switch (item.kind) {
+            case "user":
+              return <UserBubble key={item.id} text={item.text} />;
+            case "assistant":
+              return <AssistantBubble key={item.id} text={item.text} />;
+            case "thought":
+              return <ThoughtBlock key={item.id} text={item.text} />;
+            case "tool":
+              return (
+                <ToolCard
+                  key={item.id}
+                  tool={item.tool}
+                  sessionTabId={session.tab_id}
+                />
+              );
+            case "plan":
+              return (
+                <PlanCard
+                  key={item.id}
+                  entries={item.entries}
+                  markdown={item.markdown}
+                />
+              );
+            case "subagent":
+              return (
+                <SubAgentEventCard
+                  key={item.id}
+                  childTabId={item.childTabId}
+                  agentName={item.agentName}
+                  subAgentMode={item.subAgentMode}
+                />
+              );
+          }
+        })}
+      </div>
+
       {showScrollBottom && (
-        <div className="pointer-events-none sticky bottom-2 flex justify-center">
+        <div className="pointer-events-none absolute right-0 bottom-3 left-0 flex justify-center select-none">
           <button
             type="button"
             onClick={() => scrollToBottom("smooth")}
