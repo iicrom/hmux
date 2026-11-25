@@ -17,7 +17,7 @@ import {
 
 type SelectConfigOption = Extract<SessionConfigOption, { type: "select" }>;
 
-function isGroupedOptions(
+export function isGroupedOptions(
   options: SessionConfigSelectOption[] | SessionConfigSelectGroup[]
 ): options is SessionConfigSelectGroup[] {
   return (
@@ -27,7 +27,7 @@ function isGroupedOptions(
   );
 }
 
-function flattenSelectOptions(
+export function flattenSelectOptions(
   options: SessionConfigSelectOption[] | SessionConfigSelectGroup[]
 ): SessionConfigSelectOption[] {
   if (isGroupedOptions(options)) {

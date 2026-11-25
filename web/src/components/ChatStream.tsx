@@ -312,17 +312,41 @@ export const ChatStream: React.FC<{
         </p>
 
         {onQuickPrompt && session.status === "idle" && (
-          <div className="mt-5 flex max-w-lg flex-wrap justify-center gap-2">
-            {suggestions.map((promptText, idx) => (
-              <button
-                key={idx}
-                type="button"
-                onClick={() => onQuickPrompt(promptText)}
-                className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-panel)] px-3 py-2 text-left text-xs text-[var(--text-secondary)] shadow-2xs transition-all hover:border-indigo-500/50 hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-              >
-                “{promptText}”
-              </button>
-            ))}
+          <div className="mt-5 flex max-w-lg flex-col items-center gap-3">
+            {(session.available_commands?.length ?? 0) > 0 && (
+              <div className="flex flex-wrap items-center justify-center gap-1.5">
+                <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                  可用斜杠命令:
+                </span>
+                {session.available_commands!.slice(0, 6).map((cmd) => {
+                  const clean = cmd.name.trim().replace(/^\/+/, "");
+                  return (
+                    <button
+                      key={clean}
+                      type="button"
+                      onClick={() => onQuickPrompt(`/${clean}`)}
+                      title={cmd.description}
+                      className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-2.5 py-1 font-mono text-xs font-medium text-indigo-600 transition-colors hover:bg-indigo-500/20 dark:text-indigo-300"
+                    >
+                      <span>/{clean}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="flex flex-wrap justify-center gap-2">
+              {suggestions.map((promptText, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => onQuickPrompt(promptText)}
+                  className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-panel)] px-3 py-2 text-left text-xs text-[var(--text-secondary)] shadow-2xs transition-all hover:border-indigo-500/50 hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                >
+                  “{promptText}”
+                </button>
+              ))}
+            </div>
           </div>
         )}
       </div>

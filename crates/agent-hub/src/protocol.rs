@@ -1,4 +1,6 @@
-use agent_client_protocol::v1::schema::{SessionConfigOption, SessionConfigOptionValue};
+use agent_client_protocol::v1::schema::{
+    AvailableCommand, SessionConfigOption, SessionConfigOptionValue,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -69,6 +71,8 @@ pub struct SessionSnapshot {
     pub token_usage: Option<TokenUsageBreakdown>,
     #[serde(default)]
     pub config_options: Vec<SessionConfigOption>,
+    #[serde(default)]
+    pub available_commands: Vec<AvailableCommand>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useHub } from "../store/hubStore";
 import type { PaneTarget, SessionSnapshot } from "../types/protocol";
 import { formatContextSize } from "./AgentsConfigModal";
@@ -24,7 +24,15 @@ import {
   findEffortOption,
   findModelOption,
   findOptionDisplayName,
+  flattenSelectOptions,
 } from "./SessionConfigBar";
+import {
+  SlashCommandMenu,
+  type SlashMenuEntry,
+  buildSlashEntries,
+  normalizeCommandName,
+  parseSlashQuery,
+} from "./SlashCommandMenu";
 import { StatusDot, StatusPill } from "./StatusBadge";
 
 export const SessionPane: React.FC<{
@@ -38,22 +46,45 @@ export const SessionPane: React.FC<{
     setSplitMode,
     swapPanes,
     setFocusedPane,
+    setDrawerOpen,
     setNewModalOpen,
     setAgentsModalOpen,
     setApprovalCenterOpen,
     sendPrompt,
+    setConfigOption,
     cancelSession,
     closeSession,
+    clearTimeline,
+    appendLocalAssistantMessage,
   } = useHub();
 
   const [input, setInput] = useState("");
   const [sendError, setSendError] = useState<string | null>(null);
   const [cwdCopied, setCwdCopied] = useState(false);
   const [ctxDetailOpen, setCtxDetailOpen] = useState(false);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashSelectedIndex, setSlashSelectedIndex] = useState(0);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const session = tabId ? state.sessions[tabId] : undefined;
   const timeline = tabId ? (state.timelines[tabId] ?? []) : [];
   const isFocused = state.focusedPane === pane;
+
+  const parsedSlash = useMemo(() => parseSlashQuery(input), [input]);
+  const slashEntries = useMemo(
+    () => (session && parsedSlash ? buildSlashEntries(session, parsedSlash) : []),
+    [session, parsedSlash]
+  );
+  const slashMenuOpen =
+    Boolean(session) &&
+    Boolean(parsedSlash) &&
+    !slashDismissed &&
+    slashEntries.length > 0;
+
+  useEffect(() => {
+    setSlashSelectedIndex(0);
+    setSlashDismissed(false);
+  }, [input, tabId]);
 
   const parentSession =
     session?.parent_tab_id ? state.sessions[session.parent_tab_id] : undefined;
@@ -72,13 +103,219 @@ export const SessionPane: React.FC<{
     }
   };
 
+  const buildHelpMarkdown = (target: SessionSnapshot): string => {
+    const lines: string[] = [];
+    lines.push(`### \`/\` 斜杠命令帮助 (${target.agent_name})`);
+    const acpCmds = target.available_commands ?? [];
+    if (acpCmds.length > 0) {
+      lines.push("");
+      lines.push(`**${target.agent_name} 原生 ACP 命令 (${acpCmds.length}):**`);
+      for (const cmd of acpCmds) {
+        const clean = normalizeCommandName(cmd.name);
+        const hint = cmd.input?.hint ? ` \`${cmd.input.hint}\`` : "";
+        lines.push(`- \`/${clean}\`${hint} — ${cmd.description || "Agent 命令"}`);
+      }
+    } else {
+      lines.push("");
+      lines.push(
+        `*当前 Agent 暂未通过 ACP \`available_commands_update\` 广播原生命令（您仍可直接输入 \`/命令\` 发送给 ${target.agent_name}）。*`
+      );
+    }
+
+    lines.push("");
+    lines.push("**Hmux 工作台快捷斜杠命令:**");
+    const modelOpt = findModelOption(target.config_options);
+    if (modelOpt) {
+      const choices = flattenSelectOptions(modelOpt.options)
+        .map((c) => `\`${c.value}\``)
+        .join(", ");
+      lines.push(`- \`/model <id>\` — 切换当前会话模型 (可选: ${choices})`);
+    }
+    const effortOpt = findEffortOption(target.config_options);
+    if (effortOpt) {
+      const choices = flattenSelectOptions(effortOpt.options)
+        .map((c) => `\`${c.value}\``)
+        .join(", ");
+      lines.push(`- \`/effort <level>\` — 切换推理强度档位 (可选: ${choices})`);
+    }
+    lines.push("- `/clear` — 清空当前会话面板的本地消息时间线");
+    lines.push("- `/stop` — 停止当前正在执行的轮次 (`session/cancel`)");
+    lines.push("- `/new` — 打开新建 ACP Agent 会话弹窗");
+    lines.push("- `/split` — 切换左右双屏并列对比视图");
+    lines.push("- `/logs` — 展开或收起底部 ACP 调试日志抽屉");
+    lines.push("- `/agents` — 打开全局 Agents 配置管理");
+    lines.push("- `/close` — 关闭当前会话并销毁进程树");
+    lines.push("- `/help` — 显示本帮助信息");
+    return lines.join("\n");
+  };
+
+  /**
+   * Attempt to execute a built-in workbench or config slash command locally.
+   * Returns true if handled locally, or false if the text should be sent to the ACP agent as a prompt.
+   */
+  const tryExecuteLocalSlashCommand = async (rawText: string): Promise<boolean> => {
+    if (!session) return false;
+    const trimmed = rawText.trim();
+    if (!trimmed.startsWith("/")) return false;
+
+    const afterSlash = trimmed.slice(1);
+    const spaceIdx = afterSlash.search(/\s/);
+    const cmdName = (
+      spaceIdx === -1 ? afterSlash : afterSlash.slice(0, spaceIdx)
+    ).toLowerCase();
+    const argText = spaceIdx === -1 ? "" : afterSlash.slice(spaceIdx + 1).trim();
+
+    // If the ACP agent explicitly advertised a command with this exact name, always forward to the agent!
+    const acpRegistered = (session.available_commands ?? []).some(
+      (c) => normalizeCommandName(c.name).toLowerCase() === cmdName
+    );
+    if (acpRegistered) {
+      return false;
+    }
+
+    switch (cmdName) {
+      case "help": {
+        setInput("");
+        setSendError(null);
+        appendLocalAssistantMessage(session.tab_id, buildHelpMarkdown(session));
+        return true;
+      }
+      case "clear": {
+        setInput("");
+        setSendError(null);
+        clearTimeline(session.tab_id);
+        return true;
+      }
+      case "stop":
+      case "cancel": {
+        setInput("");
+        setSendError(null);
+        await cancelSession(session.tab_id);
+        return true;
+      }
+      case "new": {
+        setInput("");
+        setSendError(null);
+        setNewModalOpen(true, pane);
+        return true;
+      }
+      case "split": {
+        setInput("");
+        setSendError(null);
+        setSplitMode(!state.splitMode);
+        return true;
+      }
+      case "logs": {
+        setInput("");
+        setSendError(null);
+        setDrawerOpen(!state.drawerOpen);
+        return true;
+      }
+      case "agents": {
+        setInput("");
+        setSendError(null);
+        setAgentsModalOpen(true);
+        return true;
+      }
+      case "close": {
+        setInput("");
+        setSendError(null);
+        await closeSession(session.tab_id);
+        return true;
+      }
+      case "model": {
+        const modelOpt = findModelOption(session.config_options);
+        if (!modelOpt) return false;
+        const choices = flattenSelectOptions(modelOpt.options);
+        if (!argText) {
+          setInput("/model ");
+          setSlashDismissed(false);
+          textareaRef.current?.focus();
+          return true;
+        }
+        const matched = choices.find(
+          (c) =>
+            c.value.toLowerCase() === argText.toLowerCase() ||
+            c.name.toLowerCase() === argText.toLowerCase()
+        );
+        if (!matched) {
+          setSendError(
+            `未找到模型 "${argText}"，可选: ${choices.map((c) => c.value).join(", ")}`
+          );
+          return true;
+        }
+        setInput("");
+        setSendError(null);
+        try {
+          await setConfigOption(session.tab_id, modelOpt.id, matched.value);
+        } catch (err) {
+          setSendError(err instanceof Error ? err.message : String(err));
+        }
+        return true;
+      }
+      case "effort": {
+        const effortOpt = findEffortOption(session.config_options);
+        if (!effortOpt) return false;
+        const choices = flattenSelectOptions(effortOpt.options);
+        if (!argText) {
+          setInput("/effort ");
+          setSlashDismissed(false);
+          textareaRef.current?.focus();
+          return true;
+        }
+        const matched = choices.find(
+          (c) =>
+            c.value.toLowerCase() === argText.toLowerCase() ||
+            c.name.toLowerCase() === argText.toLowerCase()
+        );
+        if (!matched) {
+          setSendError(
+            `未找到 Effort 档位 "${argText}"，可选: ${choices.map((c) => c.value).join(", ")}`
+          );
+          return true;
+        }
+        setInput("");
+        setSendError(null);
+        try {
+          await setConfigOption(session.tab_id, effortOpt.id, matched.value);
+        } catch (err) {
+          setSendError(err instanceof Error ? err.message : String(err));
+        }
+        return true;
+      }
+      default:
+        return false;
+    }
+  };
+
+  const handleSelectSlashEntry = async (entry: SlashMenuEntry) => {
+    if (!session) return;
+    if (entry.mode === "fill_input") {
+      const nextVal = `${entry.commandText} `;
+      setInput(nextVal);
+      setSlashDismissed(false);
+      textareaRef.current?.focus();
+      return;
+    }
+    if (entry.mode === "local_action") {
+      await tryExecuteLocalSlashCommand(entry.commandText);
+      return;
+    }
+    // mode === "send_prompt"
+    setInput("");
+    setSlashDismissed(true);
+    await handleSend(entry.commandText);
+  };
+
   const handleSend = async (overrideText?: string) => {
     const textToSend = (overrideText ?? input).trim();
-    if (
-      !session ||
-      !textToSend ||
-      (session.status !== "idle" && session.status !== "starting")
-    ) {
+    if (!session || !textToSend) {
+      return;
+    }
+    if (await tryExecuteLocalSlashCommand(textToSend)) {
+      return;
+    }
+    if (session.status !== "idle" && session.status !== "starting") {
       return;
     }
     setSendError(null);
@@ -624,11 +861,99 @@ export const SessionPane: React.FC<{
 
         <div className="flex items-end gap-2">
           <div className="relative flex-1">
+            {slashMenuOpen && (
+              <SlashCommandMenu
+                entries={slashEntries}
+                selectedIndex={slashSelectedIndex}
+                session={session}
+                onHighlight={setSlashSelectedIndex}
+                onSelect={(entry) => void handleSelectSlashEntry(entry)}
+                onClose={() => setSlashDismissed(true)}
+              />
+            )}
+
+            <button
+              type="button"
+              disabled={session.status !== "idle" && session.status !== "starting"}
+              onClick={() => {
+                if (input.trim().startsWith("/")) {
+                  setSlashDismissed((v) => !v);
+                } else {
+                  setInput("/");
+                  setSlashDismissed(false);
+                }
+                textareaRef.current?.focus();
+              }}
+              title={
+                (session.available_commands?.length ?? 0) > 0
+                  ? `斜杠命令菜单 (${session.available_commands?.length} 项 Agent 原生命令)`
+                  : "打开 / 斜杠命令菜单"
+              }
+              className={` absolute top-2 left-2.5 z-10 inline-flex h-6 items-center gap-1 rounded-md border px-1.5 font-mono text-xs font-bold transition-colors disabled:opacity-40 ${
+                slashMenuOpen
+                  ? "border-indigo-500 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
+                  : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-indigo-500/50 hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <span>/</span>
+              {(session.available_commands?.length ?? 0) > 0 && (
+                <span className="font-sans text-[10px] font-medium text-indigo-500">
+                  {session.available_commands?.length}
+                </span>
+              )}
+            </button>
+
             <textarea
+              ref={textareaRef}
               rows={2}
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => {
+                if (slashMenuOpen && slashEntries.length > 0) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setSlashSelectedIndex((i) => (i + 1) % slashEntries.length);
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setSlashSelectedIndex(
+                      (i) => (i - 1 + slashEntries.length) % slashEntries.length
+                    );
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setSlashDismissed(true);
+                    return;
+                  }
+                  if (e.key === "Tab") {
+                    e.preventDefault();
+                    const picked = slashEntries[slashSelectedIndex];
+                    if (picked) {
+                      setInput(`${picked.commandText} `);
+                      setSlashDismissed(false);
+                    }
+                    return;
+                  }
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    const picked = slashEntries[slashSelectedIndex];
+                    if (picked && parsedSlash) {
+                      // When user hasn't typed custom free-form arguments for an ACP command yet,
+                      // or is selecting a specific sub-option / command from the menu:
+                      const exactWithArgs =
+                        parsedSlash.hasSpaceAfterCmd &&
+                        parsedSlash.argQuery.length > 0 &&
+                        !picked.argValue;
+                      if (!exactWithArgs) {
+                        e.preventDefault();
+                        void handleSelectSlashEntry(picked);
+                        return;
+                      }
+                    }
+                  }
+                }
+
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
                   void handleSend();
@@ -636,15 +961,15 @@ export const SessionPane: React.FC<{
               }}
               placeholder={
                 session.status === "idle"
-                  ? `发送指令给 ${session.agent_name} (Enter 发送，Shift+Enter 换行)...`
+                  ? `发送指令给 ${session.agent_name}，输入 / 唤起命令菜单 (Enter 发送，Shift+Enter 换行)...`
                   : session.status === "starting"
-                    ? `Agent 正在初始化中，可先输入指令给 ${session.agent_name} (Enter 入队自动发送)...`
+                    ? `Agent 正在初始化中，可先输入指令或 /命令 给 ${session.agent_name} (Enter 入队自动发送)...`
                     : session.status === "waiting_permission"
                       ? "当前会话正在等待权限审批，请先在上方审批条或全局审批中心处理..."
                       : `Agent 正在执行中 (${session.status})...`
               }
               disabled={session.status !== "idle" && session.status !== "starting"}
-              className="hmux-input w-full resize-none rounded-xl border px-3.5 py-2.5 text-sm placeholder-[var(--text-muted)] disabled:opacity-55"
+              className="hmux-input w-full resize-none rounded-xl border py-2.5 pr-3.5 pl-12 text-sm placeholder-[var(--text-muted)] disabled:opacity-55"
             />
           </div>
 

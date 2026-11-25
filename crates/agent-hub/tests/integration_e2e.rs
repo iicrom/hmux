@@ -311,6 +311,28 @@ for raw_line in sys.stdin:
             "id": req_id,
             "result": result
         })
+        if os.environ.get("MOCK_AVAILABLE_COMMANDS") == "1":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": result["sessionId"],
+                    "update": {
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": [
+                            {
+                                "name": "review",
+                                "description": "Review current git changes"
+                            },
+                            {
+                                "name": "plan",
+                                "description": "Create an implementation plan",
+                                "input": {"hint": "<task description>"}
+                            }
+                        ]
+                    }
+                }
+            })
     elif method == "session/set_config_option":
         log_event("session/set_config_option", params)
         cid = params.get("configId")
@@ -1433,6 +1455,100 @@ async fn session_config_options_model_and_effort_roundtrip() {
         }
     }
     assert!(saw_effort_update, "Expected config_option_update WS event");
+
+    manager.shutdown_all().await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn available_commands_update_is_tracked_in_session_snapshot_and_prompted() {
+    let temp = TempDir::new().unwrap();
+    let log_dir = temp.path().join("logs");
+    let project_dir = temp.path().join("repo_cmds");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let script = write_mock_agent_script(temp.path());
+
+    let mut env_map = HashMap::new();
+    env_map.insert("MOCK_LOG_DIR".to_string(), log_dir.display().to_string());
+    env_map.insert("MOCK_AGENT_TAG".to_string(), "cmd_agent".to_string());
+    env_map.insert("MOCK_AVAILABLE_COMMANDS".to_string(), "1".to_string());
+
+    let agents = vec![AgentDefinition {
+        id: "cmd_agent".to_string(),
+        name: "Slash Cmd Agent".to_string(),
+        description: "Test ACP available_commands_update".to_string(),
+        command: script.display().to_string(),
+        args: vec![],
+        env: env_map,
+        context_window: None,
+    }];
+
+    let (base_url, manager, server_handle) = start_test_server(agents).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let snap: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({ "agent_id": "cmd_agent", "cwd": project_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tab_id = snap["tab_id"].as_str().unwrap().to_string();
+
+    // Wait for available_commands_update notification to populate SessionSnapshot
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let sessions: Vec<Value> = client
+            .get(format!("{base_url}/api/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let current = sessions.iter().find(|s| s["tab_id"] == tab_id).unwrap();
+        let cmds = current["available_commands"].as_array().unwrap();
+        if cmds.len() == 2 {
+            assert_eq!(cmds[0]["name"], "review");
+            assert_eq!(cmds[0]["description"], "Review current git changes");
+            assert_eq!(cmds[1]["name"], "plan");
+            assert_eq!(cmds[1]["input"]["hint"], "<task description>");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "available_commands did not populate in SessionSnapshot: {current:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Send a slash command prompt and verify the agent receives `/plan build feature`
+    let prompt_res = client
+        .post(format!("{base_url}/api/sessions/{tab_id}/prompt"))
+        .json(&json!({ "text": "/plan build feature" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prompt_res.status(), reqwest::StatusCode::ACCEPTED);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = read_recorded_events(&log_dir, "cmd_agent");
+        if events
+            .iter()
+            .any(|e| e["event"] == "prompt" && e["data"]["text"] == "/plan build feature")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Slash command prompt was not received by mock agent"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
 
     manager.shutdown_all().await;
     server_handle.abort();

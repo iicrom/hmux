@@ -12,7 +12,7 @@ use crate::protocol::{
     SessionSnapshot, TabStatus, TokenUsageBreakdown, WsEnvelope, WsEventType,
 };
 use agent_client_protocol::v1::schema::{
-    PermissionOptionId, RequestPermissionOutcome, RequestPermissionRequest,
+    AvailableCommand, PermissionOptionId, RequestPermissionOutcome, RequestPermissionRequest,
     SelectedPermissionOutcome, SessionConfigOption, SessionConfigOptionValue, SessionNotification,
 };
 use anyhow::{Context, Result, bail};
@@ -52,6 +52,7 @@ struct SessionNode {
     session_cost: Option<SessionCost>,
     token_usage: Option<TokenUsageBreakdown>,
     config_options: Vec<SessionConfigOption>,
+    available_commands: Vec<AvailableCommand>,
     child: Option<Arc<Mutex<Child>>>,
     cmd_tx: Option<mpsc::Sender<AgentCommand>>,
     close_notify: Option<Arc<Notify>>,
@@ -79,6 +80,7 @@ impl SessionNode {
             session_cost: self.session_cost.clone(),
             token_usage: self.token_usage.clone(),
             config_options: self.config_options.clone(),
+            available_commands: self.available_commands.clone(),
         }
     }
 }
@@ -189,6 +191,7 @@ impl SessionManager {
                     context_window,
                     token_usage,
                     config_options,
+                    available_commands,
                 ) = {
                     let mut sessions = self.sessions.write().await;
                     if let Some(node) = sessions.get_mut(&tab_id) {
@@ -208,6 +211,7 @@ impl SessionManager {
                             node.context_window,
                             node.token_usage.clone(),
                             node.config_options.clone(),
+                            node.available_commands.clone(),
                         )
                     } else {
                         return;
@@ -226,6 +230,7 @@ impl SessionManager {
                         "context_window": context_window,
                         "token_usage": token_usage,
                         "config_options": config_options,
+                        "available_commands": available_commands,
                     }),
                 ))
                 .await;
@@ -259,6 +264,13 @@ impl SessionManager {
                                 )
                             {
                                 node.config_options = opts;
+                            } else if update_kind == Some("available_commands_update")
+                                && let Some(cmds_val) = update.get("availableCommands")
+                                && let Ok(cmds) = serde_json::from_value::<Vec<AvailableCommand>>(
+                                    cmds_val.clone(),
+                                )
+                            {
+                                node.available_commands = cmds;
                             }
                         }
                         node.parent_tab_id.clone()
@@ -599,6 +611,7 @@ impl SessionManager {
             session_cost: None,
             token_usage: None,
             config_options: Vec::new(),
+            available_commands: Vec::new(),
             child: Some(handle.child),
             cmd_tx: Some(handle.cmd_tx),
             close_notify: Some(handle.close_notify),

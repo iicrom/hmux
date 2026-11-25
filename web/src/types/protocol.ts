@@ -124,6 +124,17 @@ export type SessionConfigOption =
       currentValue: boolean;
     };
 
+export interface AvailableCommandInput {
+  hint?: string | null;
+  [key: string]: unknown;
+}
+
+export interface AvailableCommand {
+  name: string;
+  description: string;
+  input?: AvailableCommandInput | null;
+}
+
 export interface SessionSnapshot {
   tab_id: string;
   parent_tab_id: string | null;
@@ -144,6 +155,7 @@ export interface SessionSnapshot {
   session_cost?: SessionCost | null;
   token_usage?: TokenUsageBreakdown | null;
   config_options?: SessionConfigOption[];
+  available_commands?: AvailableCommand[];
 }
 
 export type WsEventType =
@@ -245,6 +257,10 @@ export type SessionUpdatePayload =
   | {
       sessionUpdate: "config_option_update";
       configOptions: SessionConfigOption[];
+    }
+  | {
+      sessionUpdate: "available_commands_update";
+      availableCommands: AvailableCommand[];
     }
   | {
       sessionUpdate: string;

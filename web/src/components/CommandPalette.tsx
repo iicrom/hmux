@@ -8,10 +8,13 @@ import {
   IconSearch,
   IconShieldAlert,
   IconSliders,
+  IconSparkles,
   IconSun,
   IconSwap,
   IconTerminal,
+  IconTrash,
 } from "./Icons";
+import { normalizeCommandName } from "./SlashCommandMenu";
 import { StatusDot } from "./StatusBadge";
 
 interface CommandItem {
@@ -38,7 +41,9 @@ export const CommandPalette: React.FC = () => {
     setDrawerOpen,
     cycleThemeMode,
     setSidebarCollapsed,
+    sendPrompt,
     cancelSession,
+    clearTimeline,
   } = useHub();
 
   const [query, setQuery] = useState("");
@@ -163,11 +168,39 @@ export const CommandPalette: React.FC = () => {
 
     if (state.activeTabId && state.sessions[state.activeTabId]) {
       const active = state.sessions[state.activeTabId];
+
+      // Expose ACP slash commands of the active session in Command Palette
+      for (const cmd of active.available_commands ?? []) {
+        const clean = normalizeCommandName(cmd.name);
+        if (!clean) continue;
+        list.push({
+          id: `acp-cmd-${active.tab_id}-${clean}`,
+          category: `${active.agent_name} /命令`,
+          title: `/${clean}${cmd.input?.hint ? ` ${cmd.input.hint}` : ""}`,
+          subtitle: cmd.description || `向 ${active.agent_name} 发送 /${clean}`,
+          icon: <IconSparkles size={15} className="text-indigo-500" />,
+          action: () => {
+            if (active.status === "idle" || active.status === "starting") {
+              void sendPrompt(active.tab_id, `/${clean}`);
+            }
+          },
+        });
+      }
+
+      list.push({
+        id: "clear-active-timeline",
+        category: "会话控制",
+        title: `/clear · 清空当前会话本地消息视图 (${active.agent_name})`,
+        subtitle: "仅清理前端时间线消息展示，不关闭后台 ACP 进程",
+        icon: <IconTrash size={15} className="text-amber-500" />,
+        action: () => clearTimeline(active.tab_id),
+      });
+
       if (active.status === "running" || active.status === "waiting_permission") {
         list.push({
           id: "cancel-active",
           category: "会话控制",
-          title: `停止当前会话 (${active.agent_name})`,
+          title: `/stop · 停止当前会话 (${active.agent_name})`,
           subtitle: "发送 session/cancel 并级联取消所有活跃子代理",
           icon: <IconShieldAlert size={15} className="text-rose-500" />,
           action: () => void cancelSession(active.tab_id),
@@ -196,7 +229,9 @@ export const CommandPalette: React.FC = () => {
     cycleThemeMode,
     setDrawerOpen,
     setSidebarCollapsed,
+    sendPrompt,
     cancelSession,
+    clearTimeline,
   ]);
 
   const filtered = useMemo(() => {

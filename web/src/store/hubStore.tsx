@@ -10,6 +10,7 @@ import React, {
 import type {
   AgentInfo,
   AgentUpsertPayload,
+  AvailableCommand,
   DebugLogEntry,
   PaneTarget,
   PendingPermissionItem,
@@ -149,6 +150,8 @@ type Action =
   | { type: "SET_THEME_MODE"; mode: ThemeMode; resolved: ResolvedTheme }
   | { type: "SET_RECENT_CWDS"; cwds: string[] }
   | { type: "APPEND_USER_PROMPT"; tabId: string; text: string }
+  | { type: "APPEND_ASSISTANT_MESSAGE"; tabId: string; text: string }
+  | { type: "CLEAR_TIMELINE"; tabId: string }
   | { type: "SET_SESSION_CONFIG_OPTIONS"; tabId: string; configOptions: SessionConfigOption[] }
   | { type: "CLEAR_LOGS"; tabId: string }
   | { type: "WS_EVENT"; envelope: WsEnvelope };
@@ -226,6 +229,10 @@ function applyWsEnvelope(
               snap.config_options && snap.config_options.length > 0
                 ? snap.config_options
                 : (existing.config_options ?? []),
+            available_commands:
+              snap.available_commands && snap.available_commands.length > 0
+                ? snap.available_commands
+                : (existing.available_commands ?? []),
           }
         : snap;
       const sessions = { ...state.sessions, [snap.tab_id]: mergedSnap };
@@ -281,6 +288,7 @@ function applyWsEnvelope(
         context_window?: number | null;
         token_usage?: TokenUsageBreakdown | null;
         config_options?: SessionConfigOption[];
+        available_commands?: AvailableCommand[];
       };
       const existing = state.sessions[tab_id];
       const sessions = existing
@@ -302,6 +310,10 @@ function applyWsEnvelope(
                 p.config_options !== undefined
                   ? p.config_options
                   : existing.config_options,
+              available_commands:
+                p.available_commands !== undefined
+                  ? p.available_commands
+                  : existing.available_commands,
             },
           }
         : state.sessions;
@@ -356,6 +368,18 @@ function applyWsEnvelope(
               [tab_id]: {
                 ...existing,
                 config_options: cfgUpd.configOptions,
+              },
+            };
+          }
+        } else if (kind === "available_commands_update") {
+          const cmdUpd = update as { availableCommands?: AvailableCommand[] };
+          const existing = state.sessions[tab_id];
+          if (existing && Array.isArray(cmdUpd.availableCommands)) {
+            sessions = {
+              ...state.sessions,
+              [tab_id]: {
+                ...existing,
+                available_commands: cmdUpd.availableCommands,
               },
             };
           }
@@ -770,6 +794,31 @@ function reducer(state: HubState, action: Action): HubState {
       };
     }
 
+    case "APPEND_ASSISTANT_MESSAGE": {
+      const list = state.timelines[action.tabId] ?? [];
+      return {
+        ...state,
+        timelines: {
+          ...state.timelines,
+          [action.tabId]: [
+            ...list,
+            {
+              id: nextId("msg"),
+              kind: "assistant",
+              text: action.text,
+              timestamp: Date.now(),
+            },
+          ],
+        },
+      };
+    }
+
+    case "CLEAR_TIMELINE":
+      return {
+        ...state,
+        timelines: { ...state.timelines, [action.tabId]: [] },
+      };
+
     case "SET_SESSION_CONFIG_OPTIONS": {
       const existing = state.sessions[action.tabId];
       if (!existing) return state;
@@ -841,6 +890,8 @@ export interface HubContextValue {
     decision: { outcome: "selected"; option_id: string } | { outcome: "cancelled" }
   ) => Promise<void>;
   clearLogs: (tabId: string) => void;
+  clearTimeline: (tabId: string) => void;
+  appendLocalAssistantMessage: (tabId: string, text: string) => void;
 }
 
 const HubContext = createContext<HubContextValue | null>(null);
@@ -1239,6 +1290,14 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     dispatch({ type: "CLEAR_LOGS", tabId });
   }, []);
 
+  const clearTimeline = useCallback((tabId: string) => {
+    dispatch({ type: "CLEAR_TIMELINE", tabId });
+  }, []);
+
+  const appendLocalAssistantMessage = useCallback((tabId: string, text: string) => {
+    dispatch({ type: "APPEND_ASSISTANT_MESSAGE", tabId, text });
+  }, []);
+
   const allPendingPermissions = useMemo<PendingPermissionItem[]>(() => {
     const items: PendingPermissionItem[] = [];
     for (const [tabId, list] of Object.entries(state.pendingPermissions)) {
@@ -1292,6 +1351,8 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         closeSession,
         resolvePermission,
         clearLogs,
+        clearTimeline,
+        appendLocalAssistantMessage,
       }}
     >
       {children}
