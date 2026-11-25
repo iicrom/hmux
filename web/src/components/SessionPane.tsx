@@ -350,7 +350,7 @@ export const SessionPane: React.FC<{
     return (
       <div
         onClick={() => setFocusedPane(pane)}
-        className="flex min-w-0 flex-1 flex-col items-center justify-center p-6 text-center"
+        className="flex h-full min-h-0 min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto p-6 text-center"
       >
         <div className="hmux-elevated max-w-md rounded-2xl border p-6">
           <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-500">
@@ -459,14 +459,14 @@ export const SessionPane: React.FC<{
   return (
     <section
       onClick={() => setFocusedPane(pane)}
-      className={`flex min-w-0 flex-1 flex-col transition-colors ${
+      className={`flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden transition-colors ${
         state.splitMode && isFocused
           ? "ring-1 ring-inset ring-indigo-500/30"
           : ""
       }`}
     >
       {/* Session Header Bar */}
-      <div className="hmux-panel-alt flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-1.5">
+      <div className="hmux-panel-alt relative z-20 flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-1.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           {state.splitMode && (
             <span
@@ -759,7 +759,7 @@ export const SessionPane: React.FC<{
 
       {/* Non-blocking ACP initialization status banner */}
       {session.status === "starting" && (
-        <div className="flex items-center justify-between gap-2 border-b border-indigo-500/30 bg-indigo-500/10 px-4 py-1.5 text-xs text-indigo-600 dark:text-indigo-300">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-indigo-500/30 bg-indigo-500/10 px-4 py-1.5 text-xs text-indigo-600 dark:text-indigo-300">
           <div className="flex items-center gap-2">
             <span className="h-2 w-2 animate-ping rounded-full bg-indigo-500" />
             <span>
@@ -776,7 +776,7 @@ export const SessionPane: React.FC<{
 
       {/* Sub-Agent Collaboration Fleet Strip (when parent session has child sessions) */}
       {childSessions.length > 0 && (
-        <div className="flex items-center gap-2 overflow-x-auto border-b border-[var(--border-subtle)] bg-indigo-500/[0.05] px-4 py-1.5 text-xs">
+        <div className="flex shrink-0 items-center gap-2 overflow-x-auto border-b border-[var(--border-subtle)] bg-indigo-500/[0.05] px-4 py-1.5 text-xs">
           <span className="flex shrink-0 items-center gap-1 font-semibold text-indigo-600 dark:text-indigo-300">
             <IconNetwork size={13} />
             <span>协作子代理 ({childSessions.length}):</span>
@@ -851,7 +851,7 @@ export const SessionPane: React.FC<{
       <PermissionBar tabId={session.tab_id} />
 
       {/* Prompt Input Composer */}
-      <div className="hmux-panel border-t px-4 py-3">
+      <div className="hmux-panel relative z-20 shrink-0 border-t px-4 py-3">
         <SessionConfigBar session={session} onError={setSendError} />
 
         {sendError && (

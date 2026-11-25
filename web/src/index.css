@@ -90,7 +90,10 @@ html.dark {
   body,
   #root {
     height: 100%;
+    width: 100%;
     margin: 0;
+    overflow: hidden;
+    overscroll-behavior: none;
     background-color: var(--bg-app);
     color: var(--text-primary);
     font-family:

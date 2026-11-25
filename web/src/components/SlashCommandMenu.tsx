@@ -332,7 +332,14 @@ export const SlashCommandMenu: React.FC<{
     const activeEl = container.querySelector<HTMLElement>(
       `[data-slash-idx="${selectedIndex}"]`
     );
-    activeEl?.scrollIntoView({ block: "nearest" });
+    if (!activeEl) return;
+    const elTop = activeEl.offsetTop;
+    const elBottom = elTop + activeEl.offsetHeight;
+    if (elTop < container.scrollTop) {
+      container.scrollTop = elTop;
+    } else if (elBottom > container.scrollTop + container.clientHeight) {
+      container.scrollTop = elBottom - container.clientHeight;
+    }
   }, [selectedIndex]);
 
   if (entries.length === 0) return null;

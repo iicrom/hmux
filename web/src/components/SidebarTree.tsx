@@ -268,10 +268,10 @@ export const SidebarTree: React.FC = () => {
   return (
     <aside
       style={{ width: `${state.sidebarWidth}px` }}
-      className="hmux-panel relative flex h-full shrink-0 flex-col border-r"
+      className="hmux-panel relative flex h-full min-h-0 shrink-0 flex-col overflow-hidden border-r"
     >
       {/* Search & Status Filter Bar */}
-      <div className=" space-y-2 border-b border-[var(--border-subtle)] p-2.5">
+      <div className="shrink-0 space-y-2 border-b border-[var(--border-subtle)] p-2.5">
         <div className="relative">
           <IconSearch
             size={13}
@@ -326,7 +326,7 @@ export const SidebarTree: React.FC = () => {
       </div>
 
       {/* Session Tree List */}
-      <div className="flex-1 space-y-1 overflow-y-auto p-2">
+      <div className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain p-2">
         {roots.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center px-4 py-10 text-center">
             <div className="mb-2 flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-muted)]">
@@ -357,7 +357,7 @@ export const SidebarTree: React.FC = () => {
       </div>
 
       {/* Bottom Registered Agents Quick Bar */}
-      <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-panel-alt)] p-2.5">
+      <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-panel-alt)] p-2.5">
         <div className="mb-1.5 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
           <span className="flex items-center gap-1 font-medium">
             <IconCpu size={12} />

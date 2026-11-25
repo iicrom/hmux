@@ -269,21 +269,64 @@ export const ChatStream: React.FC<{
   onQuickPrompt?: (text: string) => void;
 }> = ({ items, session, onQuickPrompt }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const endRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const prevTabIdRef = useRef(session.tab_id);
+  const prevItemsLenRef = useRef(items.length);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
 
   const handleScroll = () => {
     const el = containerRef.current;
     if (!el) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setShowScrollBottom(distFromBottom > 140);
+    const scrolledUp = el.scrollTop < lastScrollTopRef.current - 2;
+    lastScrollTopRef.current = el.scrollTop;
+
+    if (scrolledUp && distFromBottom > 24) {
+      stickToBottomRef.current = false;
+    } else if (distFromBottom <= 32) {
+      stickToBottomRef.current = true;
+    }
+    setShowScrollBottom(distFromBottom > 120);
+  };
+
+  const scrollToBottom = (behavior: ScrollBehavior = "auto") => {
+    const el = containerRef.current;
+    if (!el) return;
+    stickToBottomRef.current = true;
+    setShowScrollBottom(false);
+    if (behavior === "smooth") {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+    }
   };
 
   useEffect(() => {
-    if (!showScrollBottom) {
-      endRef.current?.scrollIntoView({ behavior: "smooth" });
+    const tabChanged = prevTabIdRef.current !== session.tab_id;
+    const lastItem = items[items.length - 1];
+    const userJustSent =
+      !tabChanged &&
+      items.length > prevItemsLenRef.current &&
+      lastItem?.kind === "user";
+
+    prevTabIdRef.current = session.tab_id;
+    prevItemsLenRef.current = items.length;
+
+    if (tabChanged || userJustSent) {
+      stickToBottomRef.current = true;
+      setShowScrollBottom(false);
     }
-  }, [items.length, items[items.length - 1], showScrollBottom]);
+
+    if (stickToBottomRef.current) {
+      const el = containerRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+        lastScrollTopRef.current = el.scrollTop;
+      }
+    }
+  }, [session.tab_id, items.length, items[items.length - 1]]);
 
   if (items.length === 0) {
     const suggestions = session.collaboration_enabled
@@ -299,7 +342,7 @@ export const ChatStream: React.FC<{
         ];
 
     return (
-      <div className="flex flex-1 flex-col items-center justify-center px-6 py-8 text-center">
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto overscroll-contain px-6 py-8 text-center">
         <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl border border-indigo-500/30 bg-indigo-500/10 text-indigo-500">
           <IconSparkles size={20} />
         </div>
@@ -357,7 +400,7 @@ export const ChatStream: React.FC<{
     <div
       ref={containerRef}
       onScroll={handleScroll}
-      className="relative flex-1 space-y-3.5 overflow-y-auto px-4 py-4 sm:px-5"
+      className="relative min-h-0 flex-1 space-y-3.5 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5"
     >
       {items.map((item) => {
         switch (item.kind) {
@@ -430,16 +473,16 @@ export const ChatStream: React.FC<{
             );
         }
       })}
-      <div ref={endRef} />
-
       {showScrollBottom && (
-        <button
-          type="button"
-          onClick={() => endRef.current?.scrollIntoView({ behavior: "smooth" })}
-          className="hmux-float sticky bottom-3 left-1/2 -translate-x-1/2 rounded-full border px-3 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface)]"
-        >
-          ↓ 回到底部
-        </button>
+        <div className="pointer-events-none sticky bottom-2 flex justify-center">
+          <button
+            type="button"
+            onClick={() => scrollToBottom("smooth")}
+            className="hmux-float pointer-events-auto rounded-full border px-3 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface)]"
+          >
+            ↓ 回到底部
+          </button>
+        </div>
       )}
     </div>
   );

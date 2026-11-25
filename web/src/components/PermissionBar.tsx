@@ -60,7 +60,7 @@ export const PermissionBar: React.FC<{ tabId: string }> = ({ tabId }) => {
   };
 
   return (
-    <div className="mx-4 mb-2 rounded-xl border border-amber-500/50 bg-amber-500/10 px-4 py-3 shadow-md backdrop-blur-xs">
+    <div className="mx-4 mb-2 shrink-0 rounded-xl border border-amber-500/50 bg-amber-500/10 px-4 py-3 shadow-md backdrop-blur-xs">
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-amber-500/20 text-amber-500">

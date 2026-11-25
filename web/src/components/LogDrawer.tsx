@@ -18,7 +18,7 @@ export const LogDrawer: React.FC = () => {
   const [autoScroll, setAutoScroll] = useState(true);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const endRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
 
   // Default to the currently focused pane's tabId unless overridden
   const defaultTabId =
@@ -49,8 +49,8 @@ export const LogDrawer: React.FC = () => {
   }, [logs, filter, searchQuery]);
 
   useEffect(() => {
-    if (state.drawerOpen && autoScroll) {
-      endRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (state.drawerOpen && autoScroll && listRef.current) {
+      listRef.current.scrollTop = listRef.current.scrollHeight;
     }
   }, [filtered.length, state.drawerOpen, autoScroll]);
 
@@ -217,8 +217,9 @@ export const LogDrawer: React.FC = () => {
       {/* Drawer Content */}
       {state.drawerOpen && (
         <div
+          ref={listRef}
           style={{ height: `${state.drawerHeight}px` }}
-          className="overflow-y-auto border-t border-[var(--border-subtle)] bg-[var(--bg-code)] px-4 py-2 font-mono text-[11px] text-slate-300 select-text"
+          className="overflow-y-auto overscroll-contain border-t border-[var(--border-subtle)] bg-[var(--bg-code)] px-4 py-2 font-mono text-[11px] text-slate-300 select-text"
         >
           {filtered.length === 0 ? (
             <div className="py-10 text-center font-sans text-xs text-slate-500">
@@ -277,7 +278,6 @@ export const LogDrawer: React.FC = () => {
               </details>
             ))
           )}
-          <div ref={endRef} />
         </div>
       )}
     </div>

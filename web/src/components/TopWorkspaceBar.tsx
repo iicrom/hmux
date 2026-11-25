@@ -50,7 +50,7 @@ export const TopWorkspaceBar: React.FC = () => {
   const pendingTotal = allPendingPermissions.length;
 
   return (
-    <header className="hmux-panel flex h-12 shrink-0 items-center justify-between border-b px-3 select-none">
+    <header className="hmux-panel relative z-30 flex h-12 shrink-0 items-center justify-between border-b px-3 select-none">
       {/* Left: Brand, Sidebar Toggle, WS state & Stats */}
       <div className="flex items-center gap-2.5">
         <button

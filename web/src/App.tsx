@@ -125,7 +125,7 @@ export default function App() {
   };
 
   return (
-    <div className="hmux-app-bg flex h-screen w-screen flex-col overflow-hidden">
+    <div className="hmux-app-bg flex h-full w-full flex-col overflow-hidden">
       {/* Top Global Workbench Bar */}
       <TopWorkspaceBar />
 
@@ -133,14 +133,14 @@ export default function App() {
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <SidebarTree />
 
-        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           <div ref={stageRef} className="flex min-h-0 flex-1 overflow-hidden">
             {/* Primary Pane */}
             <div
               style={{
                 width: state.splitMode ? `${splitRatio * 100}%` : "100%",
               }}
-              className="flex min-w-0 flex-col overflow-hidden"
+              className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden"
             >
               <SessionPane tabId={state.activeTabId} pane="primary" />
             </div>
@@ -155,7 +155,7 @@ export default function App() {
                 />
                 <div
                   style={{ width: `${(1 - splitRatio) * 100}%` }}
-                  className="flex min-w-0 flex-col overflow-hidden"
+                  className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden"
                 >
                   <SessionPane tabId={state.secondaryTabId} pane="secondary" />
                 </div>
