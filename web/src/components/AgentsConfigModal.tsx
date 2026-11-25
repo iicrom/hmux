@@ -147,12 +147,16 @@ export const AgentsConfigModal: React.FC = () => {
   useEffect(() => {
     if (!state.agentsModalOpen) return;
     if (state.agents.length > 0) {
-      loadAgentIntoForm(state.agents[0]);
+      const targetAgent =
+        (state.agentsModalInitialAgentId
+          ? state.agents.find((a) => a.id === state.agentsModalInitialAgentId)
+          : undefined) ?? state.agents[0];
+      loadAgentIntoForm(targetAgent);
     } else {
       resetToNewForm();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.agentsModalOpen]);
+  }, [state.agentsModalOpen, state.agentsModalInitialAgentId]);
 
   useEffect(() => {
     if (!state.agentsModalOpen) return;
@@ -618,8 +622,9 @@ export const AgentsConfigModal: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => {
+                      const targetAgentId = mode !== "new" ? mode : undefined;
                       setAgentsModalOpen(false);
-                      setNewModalOpen(true, "primary");
+                      setNewModalOpen(true, "primary", targetAgentId);
                     }}
                     className="shrink-0 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
                   >

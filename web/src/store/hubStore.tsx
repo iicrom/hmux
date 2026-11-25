@@ -93,7 +93,9 @@ export interface HubState {
   sidebarCollapsed: boolean;
   newModalOpen: boolean;
   newModalTargetPane: PaneTarget;
+  newModalInitialAgentId: string | null;
   agentsModalOpen: boolean;
+  agentsModalInitialAgentId: string | null;
   approvalCenterOpen: boolean;
   commandPaletteOpen: boolean;
   themeMode: ThemeMode;
@@ -121,7 +123,9 @@ const initialState: HubState = {
   sidebarCollapsed: false,
   newModalOpen: false,
   newModalTargetPane: "primary",
+  newModalInitialAgentId: null,
   agentsModalOpen: false,
+  agentsModalInitialAgentId: null,
   approvalCenterOpen: false,
   commandPaletteOpen: false,
   themeMode: initialThemeMode,
@@ -143,8 +147,17 @@ type Action =
   | { type: "SET_DRAWER_HEIGHT"; height: number }
   | { type: "SET_SIDEBAR_WIDTH"; width: number }
   | { type: "SET_SIDEBAR_COLLAPSED"; collapsed: boolean }
-  | { type: "SET_NEW_MODAL_OPEN"; open: boolean; targetPane?: PaneTarget }
-  | { type: "SET_AGENTS_MODAL_OPEN"; open: boolean }
+  | {
+      type: "SET_NEW_MODAL_OPEN";
+      open: boolean;
+      targetPane?: PaneTarget;
+      initialAgentId?: string | null;
+    }
+  | {
+      type: "SET_AGENTS_MODAL_OPEN";
+      open: boolean;
+      initialAgentId?: string | null;
+    }
   | { type: "SET_APPROVAL_CENTER_OPEN"; open: boolean }
   | { type: "SET_COMMAND_PALETTE_OPEN"; open: boolean }
   | { type: "SET_THEME_MODE"; mode: ThemeMode; resolved: ResolvedTheme }
@@ -754,10 +767,15 @@ function reducer(state: HubState, action: Action): HubState {
         ...state,
         newModalOpen: action.open,
         newModalTargetPane: action.targetPane ?? "primary",
+        newModalInitialAgentId: action.open ? (action.initialAgentId ?? null) : null,
       };
 
     case "SET_AGENTS_MODAL_OPEN":
-      return { ...state, agentsModalOpen: action.open };
+      return {
+        ...state,
+        agentsModalOpen: action.open,
+        agentsModalInitialAgentId: action.open ? (action.initialAgentId ?? null) : null,
+      };
 
     case "SET_APPROVAL_CENTER_OPEN":
       return { ...state, approvalCenterOpen: action.open };
@@ -860,8 +878,12 @@ export interface HubContextValue {
   setDrawerHeight: (height: number) => void;
   setSidebarWidth: (width: number) => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
-  setNewModalOpen: (open: boolean, targetPane?: PaneTarget) => void;
-  setAgentsModalOpen: (open: boolean) => void;
+  setNewModalOpen: (
+    open: boolean,
+    targetPane?: PaneTarget,
+    initialAgentId?: string | null
+  ) => void;
+  setAgentsModalOpen: (open: boolean, initialAgentId?: string | null) => void;
   setApprovalCenterOpen: (open: boolean) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setThemeMode: (mode: ThemeMode) => void;
@@ -1079,13 +1101,28 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     dispatch({ type: "SET_SIDEBAR_COLLAPSED", collapsed });
   }, []);
 
-  const setNewModalOpen = useCallback((open: boolean, targetPane: PaneTarget = "primary") => {
-    dispatch({ type: "SET_NEW_MODAL_OPEN", open, targetPane });
-  }, []);
+  const setNewModalOpen = useCallback(
+    (
+      open: boolean,
+      targetPane: PaneTarget = "primary",
+      initialAgentId?: string | null
+    ) => {
+      dispatch({
+        type: "SET_NEW_MODAL_OPEN",
+        open,
+        targetPane,
+        initialAgentId,
+      });
+    },
+    []
+  );
 
-  const setAgentsModalOpen = useCallback((open: boolean) => {
-    dispatch({ type: "SET_AGENTS_MODAL_OPEN", open });
-  }, []);
+  const setAgentsModalOpen = useCallback(
+    (open: boolean, initialAgentId?: string | null) => {
+      dispatch({ type: "SET_AGENTS_MODAL_OPEN", open, initialAgentId });
+    },
+    []
+  );
 
   const setApprovalCenterOpen = useCallback((open: boolean) => {
     dispatch({ type: "SET_APPROVAL_CENTER_OPEN", open });

@@ -32,12 +32,26 @@ export const NewSessionModal: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!state.newModalOpen) return;
+    if (
+      state.newModalInitialAgentId &&
+      state.agents.some((a) => a.id === state.newModalInitialAgentId)
+    ) {
+      setAgentId(state.newModalInitialAgentId);
+    }
+  }, [state.newModalOpen, state.newModalInitialAgentId, state.agents]);
+
+  useEffect(() => {
     if (state.agents.length > 0 && (!agentId || !state.agents.some((a) => a.id === agentId))) {
       const preferred =
-        state.agents.find((a) => a.installed !== false) ?? state.agents[0];
+        (state.newModalInitialAgentId
+          ? state.agents.find((a) => a.id === state.newModalInitialAgentId)
+          : undefined) ??
+        state.agents.find((a) => a.installed !== false) ??
+        state.agents[0];
       setAgentId(preferred.id);
     }
-  }, [state.agents, agentId]);
+  }, [state.agents, agentId, state.newModalInitialAgentId]);
 
   useEffect(() => {
     if (state.newModalOpen) {
@@ -142,8 +156,9 @@ export const NewSessionModal: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
+                  const selectedId = agentId || undefined;
                   setNewModalOpen(false);
-                  setAgentsModalOpen(true);
+                  setAgentsModalOpen(true, selectedId);
                 }}
                 className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-medium text-indigo-500 transition-colors hover:bg-indigo-500/10"
               >

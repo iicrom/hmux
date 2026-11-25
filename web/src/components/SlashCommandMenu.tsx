@@ -5,6 +5,7 @@ import {
   IconColumns,
   IconCpu,
   IconPlus,
+  IconSlashCommand,
   IconSliders,
   IconSparkles,
   IconStop,
@@ -346,8 +347,8 @@ export const SlashCommandMenu: React.FC<{
     >
       <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-panel-alt)] px-3 py-1.5 text-[11px]">
         <div className="flex items-center gap-2 font-semibold text-[var(--text-secondary)]">
-          <span className="inline-flex h-4 w-4 items-center justify-center rounded bg-indigo-500/15 font-mono text-[11px] font-bold text-indigo-500">
-            /
+          <span className="inline-flex h-5 w-5 items-center justify-center rounded-md border border-indigo-500/30 bg-indigo-500/15 text-indigo-500 shadow-2xs">
+            <IconSlashCommand size={12} />
           </span>
           <span>斜杠命令菜单</span>
           {acpCount > 0 && (

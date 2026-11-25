@@ -120,9 +120,16 @@ export const IconSparkles: React.FC<IconProps> = ({ className = "", size = 14 })
 );
 
 export const IconSend: React.FC<IconProps> = ({ className = "", size = 15 }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
-    <path d="m22 2-7 20-4-9-9-4Z" />
-    <path d="M22 2 11 13" />
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <path d="M3.714 3.048a.498.498 0 0 0-.683.627l2.843 7.627a2 2 0 0 1 0 1.396l-2.842 7.627a.498.498 0 0 0 .682.627l18-8.5a.5.5 0 0 0 0-.904z" />
+    <path d="M6 12h16" />
+  </svg>
+);
+
+export const IconSlashCommand: React.FC<IconProps> = ({ className = "", size = 15 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <path d="M13.5 4.5 7.5 19.5" strokeWidth="2.4" />
+    <path d="M14.25 19.5h4.25" strokeWidth="2.2" opacity="0.65" />
   </svg>
 );
 

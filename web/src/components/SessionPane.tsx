@@ -13,6 +13,7 @@ import {
   IconPlus,
   IconSend,
   IconShieldAlert,
+  IconSlashCommand,
   IconSliders,
   IconStop,
   IconSwap,
@@ -84,6 +85,13 @@ export const SessionPane: React.FC<{
   useEffect(() => {
     setSlashSelectedIndex(0);
     setSlashDismissed(false);
+  }, [input, tabId]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(Math.max(el.scrollHeight, 36), 144)}px`;
   }, [input, tabId]);
 
   const parentSession =
@@ -662,7 +670,7 @@ export const SessionPane: React.FC<{
                   type="button"
                   onClick={() => {
                     setCtxDetailOpen(false);
-                    setAgentsModalOpen(true);
+                    setAgentsModalOpen(true, session.agent_id);
                   }}
                   className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
                 >
@@ -859,127 +867,148 @@ export const SessionPane: React.FC<{
           </div>
         )}
 
-        <div className="flex items-end gap-2">
-          <div className="relative flex-1">
-            {slashMenuOpen && (
-              <SlashCommandMenu
-                entries={slashEntries}
-                selectedIndex={slashSelectedIndex}
-                session={session}
-                onHighlight={setSlashSelectedIndex}
-                onSelect={(entry) => void handleSelectSlashEntry(entry)}
-                onClose={() => setSlashDismissed(true)}
-              />
-            )}
-
-            <button
-              type="button"
-              disabled={session.status !== "idle" && session.status !== "starting"}
-              onClick={() => {
-                if (input.trim().startsWith("/")) {
-                  setSlashDismissed((v) => !v);
-                } else {
-                  setInput("/");
-                  setSlashDismissed(false);
-                }
-                textareaRef.current?.focus();
-              }}
-              title={
-                (session.available_commands?.length ?? 0) > 0
-                  ? `斜杠命令菜单 (${session.available_commands?.length} 项 Agent 原生命令)`
-                  : "打开 / 斜杠命令菜单"
-              }
-              className={` absolute top-2 left-2.5 z-10 inline-flex h-6 items-center gap-1 rounded-md border px-1.5 font-mono text-xs font-bold transition-colors disabled:opacity-40 ${
-                slashMenuOpen
-                  ? "border-indigo-500 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
-                  : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-indigo-500/50 hover:text-[var(--text-primary)]"
-              }`}
-            >
-              <span>/</span>
-              {(session.available_commands?.length ?? 0) > 0 && (
-                <span className="font-sans text-[10px] font-medium text-indigo-500">
-                  {session.available_commands?.length}
-                </span>
-              )}
-            </button>
-
-            <textarea
-              ref={textareaRef}
-              rows={2}
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (slashMenuOpen && slashEntries.length > 0) {
-                  if (e.key === "ArrowDown") {
-                    e.preventDefault();
-                    setSlashSelectedIndex((i) => (i + 1) % slashEntries.length);
-                    return;
-                  }
-                  if (e.key === "ArrowUp") {
-                    e.preventDefault();
-                    setSlashSelectedIndex(
-                      (i) => (i - 1 + slashEntries.length) % slashEntries.length
-                    );
-                    return;
-                  }
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    setSlashDismissed(true);
-                    return;
-                  }
-                  if (e.key === "Tab") {
-                    e.preventDefault();
-                    const picked = slashEntries[slashSelectedIndex];
-                    if (picked) {
-                      setInput(`${picked.commandText} `);
-                      setSlashDismissed(false);
-                    }
-                    return;
-                  }
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    const picked = slashEntries[slashSelectedIndex];
-                    if (picked && parsedSlash) {
-                      // When user hasn't typed custom free-form arguments for an ACP command yet,
-                      // or is selecting a specific sub-option / command from the menu:
-                      const exactWithArgs =
-                        parsedSlash.hasSpaceAfterCmd &&
-                        parsedSlash.argQuery.length > 0 &&
-                        !picked.argValue;
-                      if (!exactWithArgs) {
-                        e.preventDefault();
-                        void handleSelectSlashEntry(picked);
-                        return;
-                      }
-                    }
-                  }
-                }
-
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  void handleSend();
-                }
-              }}
-              placeholder={
-                session.status === "idle"
-                  ? `发送指令给 ${session.agent_name}，输入 / 唤起命令菜单 (Enter 发送，Shift+Enter 换行)...`
-                  : session.status === "starting"
-                    ? `Agent 正在初始化中，可先输入指令或 /命令 给 ${session.agent_name} (Enter 入队自动发送)...`
-                    : session.status === "waiting_permission"
-                      ? "当前会话正在等待权限审批，请先在上方审批条或全局审批中心处理..."
-                      : `Agent 正在执行中 (${session.status})...`
-              }
-              disabled={session.status !== "idle" && session.status !== "starting"}
-              className="hmux-input w-full resize-none rounded-xl border py-2.5 pr-3.5 pl-12 text-sm placeholder-[var(--text-muted)] disabled:opacity-55"
+        <div
+          className={`relative flex items-end gap-2 rounded-2xl border bg-[var(--bg-input)] px-2.5 py-1.5 shadow-2xs transition-all ${
+            slashMenuOpen
+              ? "border-indigo-500/70 ring-3 ring-indigo-500/15"
+              : "border-[var(--border-default)] focus-within:border-[var(--border-accent)] focus-within:ring-3 focus-within:ring-[var(--accent-soft-bg)]"
+          } ${
+            session.status !== "idle" && session.status !== "starting"
+              ? "opacity-75"
+              : ""
+          }`}
+        >
+          {slashMenuOpen && (
+            <SlashCommandMenu
+              entries={slashEntries}
+              selectedIndex={slashSelectedIndex}
+              session={session}
+              onHighlight={setSlashSelectedIndex}
+              onSelect={(entry) => void handleSelectSlashEntry(entry)}
+              onClose={() => setSlashDismissed(true)}
             />
-          </div>
+          )}
+
+          <button
+            type="button"
+            disabled={session.status !== "idle" && session.status !== "starting"}
+            onClick={() => {
+              if (input.trim().startsWith("/")) {
+                setSlashDismissed((v) => !v);
+              } else {
+                setInput("/");
+                setSlashDismissed(false);
+              }
+              textareaRef.current?.focus();
+            }}
+            title={
+              (session.available_commands?.length ?? 0) > 0
+                ? `斜杠命令菜单 (${session.available_commands?.length} 项 Agent 原生命令)`
+                : "打开 / 斜杠命令菜单"
+            }
+            className={`group relative inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-xs font-semibold transition-all duration-150 select-none disabled:cursor-not-allowed disabled:opacity-40 ${
+              slashMenuOpen || input.trim().startsWith("/")
+                ? "border-indigo-500/60 bg-gradient-to-b from-indigo-500/20 to-indigo-600/15 text-indigo-600 shadow-[0_1px_6px_-1px_rgba(99,102,241,0.3),inset_0_1px_0_rgba(255,255,255,0.12)] dark:border-indigo-400/50 dark:text-indigo-300"
+                : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] hover:border-indigo-500/45 hover:bg-indigo-500/10 hover:text-indigo-600 active:scale-95 dark:hover:text-indigo-300"
+            }`}
+          >
+            <IconSlashCommand
+              size={15}
+              className="transition-transform duration-150 group-hover:scale-105"
+            />
+            {(session.available_commands?.length ?? 0) > 0 && (
+              <span
+                className={`inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 font-mono text-[10px] leading-none font-bold transition-colors ${
+                  slashMenuOpen || input.trim().startsWith("/")
+                    ? "bg-indigo-500 text-white"
+                    : "bg-indigo-500/15 text-indigo-600 group-hover:bg-indigo-500/25 dark:bg-indigo-500/20 dark:text-indigo-300"
+                }`}
+              >
+                {session.available_commands?.length}
+              </span>
+            )}
+          </button>
+
+          <textarea
+            ref={textareaRef}
+            rows={1}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (slashMenuOpen && slashEntries.length > 0) {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setSlashSelectedIndex((i) => (i + 1) % slashEntries.length);
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setSlashSelectedIndex(
+                    (i) => (i - 1 + slashEntries.length) % slashEntries.length
+                  );
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setSlashDismissed(true);
+                  return;
+                }
+                if (e.key === "Tab") {
+                  e.preventDefault();
+                  const picked = slashEntries[slashSelectedIndex];
+                  if (picked) {
+                    setInput(`${picked.commandText} `);
+                    setSlashDismissed(false);
+                  }
+                  return;
+                }
+                if (e.key === "Enter" && !e.shiftKey) {
+                  const picked = slashEntries[slashSelectedIndex];
+                  if (picked && parsedSlash) {
+                    // When user hasn't typed custom free-form arguments for an ACP command yet,
+                    // or is selecting a specific sub-option / command from the menu:
+                    const exactWithArgs =
+                      parsedSlash.hasSpaceAfterCmd &&
+                      parsedSlash.argQuery.length > 0 &&
+                      !picked.argValue;
+                    if (!exactWithArgs) {
+                      e.preventDefault();
+                      void handleSelectSlashEntry(picked);
+                      return;
+                    }
+                  }
+                }
+              }
+
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                void handleSend();
+              }
+            }}
+            placeholder={
+              session.status === "idle"
+                ? `发送指令给 ${session.agent_name}，输入 / 唤起命令菜单 (Enter 发送，Shift+Enter 换行)...`
+                : session.status === "starting"
+                  ? `Agent 正在初始化中，可先输入指令或 /命令 给 ${session.agent_name} (Enter 入队自动发送)...`
+                  : session.status === "waiting_permission"
+                    ? "当前会话正在等待权限审批，请先在上方审批条或全局审批中心处理..."
+                    : `Agent 正在执行中 (${session.status})...`
+            }
+            disabled={session.status !== "idle" && session.status !== "starting"}
+            className="block max-h-36 min-h-9 w-full flex-1 resize-none bg-transparent px-1.5 py-2 text-sm leading-5 text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none disabled:cursor-not-allowed"
+          />
 
           {isBusy ? (
             <button
               type="button"
               onClick={() => void cancelSession(session.tab_id)}
-              className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl border border-amber-500/50 bg-amber-500/15 px-4 text-xs font-semibold text-amber-600 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
+              title="停止当前生成轮次 (session/cancel)"
+              className="group inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-amber-500/50 bg-gradient-to-b from-amber-500/20 to-amber-600/15 px-3.5 text-xs font-semibold text-amber-600 shadow-[0_2px_8px_-2px_rgba(245,158,11,0.25),inset_0_1px_0_rgba(255,255,255,0.1)] transition-all duration-150 select-none hover:border-amber-500/70 hover:from-amber-500/30 hover:to-amber-600/25 active:scale-95 dark:text-amber-300"
             >
-              <IconStop size={13} />
+              <IconStop
+                size={12}
+                className="transition-transform duration-150 group-hover:scale-105"
+              />
               <span>停止生成</span>
             </button>
           ) : (
@@ -987,9 +1016,19 @@ export const SessionPane: React.FC<{
               type="button"
               disabled={!canSend}
               onClick={() => void handleSend()}
-              className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl bg-indigo-600 px-4 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-indigo-500 disabled:opacity-40"
+              title={canSend ? "发送指令 (Enter)" : "请输入指令内容后发送"}
+              className={`group inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition-all duration-150 select-none ${
+                canSend
+                  ? "border-indigo-500/80 bg-gradient-to-b from-indigo-500 to-indigo-600 text-white shadow-[0_2px_10px_-2px_rgba(79,70,229,0.55),inset_0_1px_0_rgba(255,255,255,0.22)] hover:from-indigo-400 hover:to-indigo-500 hover:shadow-[0_4px_14px_-2px_rgba(79,70,229,0.65)] active:scale-95"
+                  : "cursor-not-allowed border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 text-[var(--text-muted)] opacity-75"
+              }`}
             >
-              <IconSend size={14} />
+              <IconSend
+                size={13}
+                className={`transition-transform duration-150 ${
+                  canSend ? "group-hover:translate-x-0.5" : "opacity-70"
+                }`}
+              />
               <span>发送</span>
             </button>
           )}
