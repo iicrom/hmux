@@ -4,8 +4,8 @@ use crate::manager::SessionManager;
 use crate::protocol::{
     AgentUpsertRequest, CreateSessionRequest, ElicitationDecisionRequest, FsBreadcrumb,
     FsBrowseEntry, FsBrowseResponse, FsMkdirRequest, FsRootShortcut, InternalDelegateRequest,
-    InternalDelegateStreamItem, PermissionDecisionRequest, ProjectCheckResponse,
-    SendPromptRequest, SetConfigOptionRequest,
+    InternalDelegateStreamItem, LoadHistoricalSessionRequest, PermissionDecisionRequest,
+    ProjectCheckResponse, SendPromptRequest, SetConfigOptionRequest,
 };
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket};
@@ -34,10 +34,16 @@ pub fn build_router(manager: Arc<SessionManager>, web_dir: Option<PathBuf>) -> R
     let api = Router::new()
         .route("/api/agents", get(list_agents).post(create_agent))
         .route("/api/agents/{agent_id}", put(update_agent).delete(delete_agent))
+        .route("/api/agents/{agent_id}/history", get(list_agent_history))
+        .route(
+            "/api/agents/{agent_id}/history/{session_id}",
+            delete(delete_agent_history_session),
+        )
         .route("/api/fs/browse", get(browse_directory))
         .route("/api/fs/mkdir", post(create_directory))
         .route("/api/projects/check", get(check_project))
         .route("/api/sessions", get(list_sessions).post(create_session))
+        .route("/api/sessions/load", post(load_historical_session))
         .route("/api/sessions/{tab_id}", delete(close_session))
         .route("/api/sessions/{tab_id}/events", get(get_session_events))
         .route("/api/sessions/{tab_id}/prompt", post(send_prompt))
@@ -485,6 +491,98 @@ async fn check_project(Query(q): Query<CheckProjectQuery>) -> Json<ProjectCheckR
 async fn list_sessions(State(state): State<AppState>) -> Json<Value> {
     let sessions = state.manager.list_sessions().await;
     Json(serde_json::to_value(sessions).unwrap_or_else(|_| json!([])))
+}
+
+#[derive(Deserialize)]
+struct AgentHistoryQuery {
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
+async fn list_agent_history(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+    Query(q): Query<AgentHistoryQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let filter_cwd = q
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    match state
+        .manager
+        .list_historical_sessions(&agent_id, filter_cwd, q.cursor)
+        .await
+    {
+        Ok(resp) => Ok(Json(serde_json::to_value(resp).unwrap_or(Value::Null))),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("Unknown agent") {
+                StatusCode::NOT_FOUND
+            } else if msg.contains("must be an absolute path") || msg.contains("not found in PATH") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            Err(json_error(status, msg))
+        }
+    }
+}
+
+async fn delete_agent_history_session(
+    State(state): State<AppState>,
+    Path((agent_id, session_id)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state
+        .manager
+        .delete_historical_session(&agent_id, &session_id)
+        .await
+    {
+        Ok(()) => Ok(Json(json!({ "ok": true }))),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("Unknown agent") {
+                StatusCode::NOT_FOUND
+            } else if msg.contains("currently open") {
+                StatusCode::CONFLICT
+            } else if msg.contains("cannot be empty") || msg.contains("does not advertise") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            Err(json_error(status, msg))
+        }
+    }
+}
+
+async fn load_historical_session(
+    State(state): State<AppState>,
+    Json(req): Json<LoadHistoricalSessionRequest>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    match state.manager.load_historical_session(req).await {
+        Ok(snapshot) => Ok((
+            StatusCode::CREATED,
+            Json(serde_json::to_value(snapshot).unwrap_or(Value::Null)),
+        )),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("Unknown agent")
+                || msg.contains("must be an absolute path")
+                || msg.contains("does not exist")
+                || msg.contains("cannot be empty")
+                || msg.contains("does not advertise")
+                || msg.contains("does not support ACP historical")
+            {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            Err(json_error(status, msg))
+        }
+    }
 }
 
 async fn get_session_events(

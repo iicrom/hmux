@@ -53,7 +53,12 @@ export default function App() {
       if (e.altKey && !e.ctrlKey && !e.metaKey && (!inEditable || e.shiftKey)) {
         if (code === "KeyN" || keyLower === "n") {
           e.preventDefault();
-          setNewModalOpen(true, "primary");
+          setNewModalOpen(true, "primary", null, "new");
+          return;
+        }
+        if (code === "KeyH" || keyLower === "h") {
+          e.preventDefault();
+          setNewModalOpen(true, "primary", null, "history");
           return;
         }
         if (code === "KeyG" || keyLower === "g") {

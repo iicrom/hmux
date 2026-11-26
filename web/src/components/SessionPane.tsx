@@ -10,6 +10,7 @@ import {
   IconCopy,
   IconFolder,
   IconGauge,
+  IconHistory,
   IconNetwork,
   IconPlus,
   IconSend,
@@ -150,6 +151,7 @@ export const SessionPane: React.FC<{
     lines.push("- `/clear` — 清空当前会话面板的本地消息时间线");
     lines.push("- `/stop` — 停止当前正在执行的轮次 (`session/cancel`)");
     lines.push("- `/new` — 打开新建 ACP Agent 会话弹窗");
+    lines.push("- `/history` — 打开当前 Agent 的 ACP 历史会话浏览器 (`session/list` / `session/load`)");
     lines.push("- `/split` — 切换左右双屏并列对比视图");
     lines.push("- `/logs` — 展开或收起底部 ACP 调试日志抽屉");
     lines.push("- `/agents` — 打开全局 Agents 配置管理");
@@ -205,7 +207,13 @@ export const SessionPane: React.FC<{
       case "new": {
         setInput("");
         setSendError(null);
-        setNewModalOpen(true, pane);
+        setNewModalOpen(true, pane, session.agent_id, "new");
+        return true;
+      }
+      case "history": {
+        setInput("");
+        setSendError(null);
+        setNewModalOpen(true, pane, session.agent_id, "history");
         return true;
       }
       case "split": {
@@ -401,14 +409,22 @@ export const SessionPane: React.FC<{
             </div>
           )}
 
-          <div className="mt-5 flex items-center justify-center gap-2">
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
             <button
               type="button"
-              onClick={() => setNewModalOpen(true, pane)}
+              onClick={() => setNewModalOpen(true, pane, null, "new")}
               className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-medium text-white shadow-xs hover:bg-indigo-500"
             >
               <IconPlus size={14} />
               <span>在此屏新建会话</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setNewModalOpen(true, pane, null, "history")}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-medium text-[var(--text-secondary)] hover:border-indigo-500/40 hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+            >
+              <IconHistory size={14} className="text-indigo-500" />
+              <span>恢复历史会话</span>
             </button>
             {pane === "secondary" && (
               <button
@@ -490,6 +506,35 @@ export const SessionPane: React.FC<{
           <span className="text-sm font-bold text-[var(--text-primary)]">
             {session.agent_name}
           </span>
+
+          {session.title && (
+            <span
+              className="max-w-[220px] truncate rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-xs font-medium text-[var(--text-primary)]"
+              title={`会话标题: ${session.title}${
+                session.acp_session_id ? ` (${session.acp_session_id})` : ""
+              }`}
+            >
+              {session.title}
+            </span>
+          )}
+
+          {(session.origin === "loaded" || session.origin === "resumed") && (
+            <span
+              className="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-300"
+              title={
+                session.origin === "resumed"
+                  ? `通过 ACP session/resume 恢复${
+                      session.acp_session_id ? ` · ID: ${session.acp_session_id}` : ""
+                    }`
+                  : `通过 ACP session/load 加载历史对话${
+                      session.acp_session_id ? ` · ID: ${session.acp_session_id}` : ""
+                    }`
+              }
+            >
+              <IconHistory size={11} />
+              <span>{session.origin === "resumed" ? "上下文恢复" : "历史会话"}</span>
+            </span>
+          )}
 
           <StatusPill status={session.status} />
 
@@ -770,7 +815,22 @@ export const SessionPane: React.FC<{
           <div className="flex items-center gap-2">
             <span className="h-2 w-2 animate-ping rounded-full bg-indigo-500" />
             <span>
-              正在后台初始化 ACP 会话 (<code>initialize</code> → <code>session/new</code>)... 您可以提前输入指令，就绪后将自动发送。
+              {session.origin === "loaded" ? (
+                <>
+                  正在通过 ACP 加载并回放历史会话记录 (<code>initialize</code> →{" "}
+                  <code>session/load</code>)... 完成后可直接继续对话。
+                </>
+              ) : session.origin === "resumed" ? (
+                <>
+                  正在通过 ACP 恢复历史会话上下文 (<code>initialize</code> →{" "}
+                  <code>session/resume</code>)... 完成后可直接继续对话。
+                </>
+              ) : (
+                <>
+                  正在后台初始化 ACP 会话 (<code>initialize</code> →{" "}
+                  <code>session/new</code>)... 您可以提前输入指令，就绪后将自动发送。
+                </>
+              )}
             </span>
           </div>
           {session.pid && (

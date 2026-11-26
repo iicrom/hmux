@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.1.0-indigo" alt="Version 0.1.0" />
+  <img src="https://img.shields.io/badge/version-0.1.1-indigo" alt="Version 0.1.1" />
   <img src="https://img.shields.io/badge/rust-edition%202024-orange" alt="Rust Edition 2024" />
   <img src="https://img.shields.io/badge/ACP-v1%20native-emerald" alt="ACP v1 Native" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License Apache-2.0" />
@@ -29,7 +29,8 @@ It brings all your locally installed ACP-compatible coding agents—such as **Cl
   - `agent-hub serve`: Persistent local daemon that manages ACP child process pools, enforces process-group cleanup, serves the REST/WebSocket control plane, and hosts the static Web UI.
   - `agent-hub mcp-relay`: Built-in zero-dependency stdio JSON-RPC MCP relay subcommand, dynamically injected into collaboration-enabled root sessions without external wrapper scripts.
 - **Native ACP v1 Full-Lifecycle Engine**
-  - Complete support for `initialize`, `session/new`, `session/prompt`, `session/update`, and `session/cancel`.
+  - Complete support for `initialize`, `session/new`, `session/list`, `session/load`, `session/resume`, `session/delete`, `session/prompt`, `session/update`, and `session/cancel`.
+  - **ACP Historical Sessions**: Query historical sessions per agent via `session/list` (with cursor pagination and directory filtering), replay full conversation history into the timeline via `session/load` (or attach without replay via `session/resume`), delete stale history entries via `session/delete`, and sync live session titles via `session_info_update`.
   - **Dynamic Session Configuration**: Live switching of agent models and reasoning effort / thought levels via `session/set_config_option`.
   - **Interactive Permissions & Elicitations**: Native support for `session/request_permission` and `elicitation/create` (both structured **Form** schema validation and **URL** browser workflows with `elicitation/complete`), accessible inline per pane or via the cross-session **Global Approval & Elicitation Center**.
   - **Slash Commands & Telemetry**: Automatic discovery of ACP `available_commands` with `/` autocomplete, real-time token usage breakdown (input, output, thought, cached read/write), context window usage meters, and session cost badges.
@@ -288,6 +289,7 @@ When collaboration is enabled for a root session, Hmux injects the `agent-hub` s
 | --- | --- |
 | `Cmd+K` / `Ctrl+Shift+K` (or `Ctrl+K` outside inputs) | Open / close the **Command Palette** |
 | `Alt+N` (or `Alt+Shift+N`) | Open **New ACP Session** modal |
+| `Alt+H` (or `Alt+Shift+H`) | Open **ACP Historical Sessions** browser |
 | `Alt+G` (or `Alt+Shift+G`) | Open **Agents Registry Configuration** modal |
 | `Alt+S` (or `Alt+Shift+S`) | Toggle **Side-by-Side Split View** |
 | `Alt+A` (or `Alt+Shift+A`) | Open **Global Approval & Elicitation Center** |
@@ -323,11 +325,14 @@ All `<input>` and `<textarea>` elements in Hmux natively support Emacs Readline 
 | `POST /api/agents` | Register a new agent definition and persist to `agents.json`. |
 | `PUT /api/agents/{agent_id}` | Update an existing agent definition in `agents.json`. |
 | `DELETE /api/agents/{agent_id}` | Remove an agent definition from `agents.json`. |
+| `GET /api/agents/{agent_id}/history?cwd=...&cursor=...` | List historical ACP sessions (`session/list`) and session capabilities for an agent. |
+| `DELETE /api/agents/{agent_id}/history/{session_id}` | Delete a historical session via ACP `session/delete`. |
 | `GET /api/fs/browse?path=...&show_hidden=false` | Browse local directories with breadcrumbs, root shortcuts, Git repo detection, and `.agents/hub.json` detection. |
 | `POST /api/fs/mkdir` | Create a new directory (`{ "parent_path": "/abs/path", "name": "folder" }`). |
 | `GET /api/projects/check?cwd=/abs/path` | Validate a project directory and inspect its parsed `.agents/hub.json` collaboration settings. |
 | `GET /api/sessions` | Return snapshots (`SessionSnapshot`) of all active sessions. |
 | `POST /api/sessions` | Spawn a new root ACP session (`{ "agent_id": "claude", "cwd": "/abs/path" }`). |
+| `POST /api/sessions/load` | Restore a historical ACP session via `session/load` or `session/resume` (`{ "agent_id", "session_id", "cwd", "mode" }`). |
 | `GET /api/sessions/{tab_id}/events` | Fetch buffered historical WebSocket events (up to 2,000 events) for a session tab. |
 | `POST /api/sessions/{tab_id}/prompt` | Send a user prompt (`{ "text": "..." }`) to an idle session. |
 | `POST /api/sessions/{tab_id}/config` | Update an ACP session configuration option (`{ "config_id": "model", "value": "..." }`). |

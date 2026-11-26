@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.1.0-indigo" alt="Version 0.1.0" />
+  <img src="https://img.shields.io/badge/version-0.1.1-indigo" alt="Version 0.1.1" />
   <img src="https://img.shields.io/badge/rust-edition%202024-orange" alt="Rust Edition 2024" />
   <img src="https://img.shields.io/badge/ACP-v1%20native-emerald" alt="ACP v1 Native" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License Apache-2.0" />
@@ -31,7 +31,8 @@
   - `agent-hub serve`：常驻本地守护进程，负责管理 ACP 子进程池、进程组（Process Group）生命周期清理、提供本地 REST/WebSocket 服务并静态托管 Web 前端。
   - `agent-hub mcp-relay`：内置零外部脚本依赖的轻量级 stdio JSON-RPC MCP 代理子命令，仅在开启协作的项目主会话中由网关按需动态注入。
 - **纯原生 ACP v1 全生命周期驱动**
-  - 完整打通 `initialize`、`session/new`、`session/prompt`、`session/update` 与 `session/cancel`。
+  - 完整打通 `initialize`、`session/new`、`session/list`、`session/load`、`session/resume`、`session/delete`、`session/prompt`、`session/update` 与 `session/cancel`。
+  - **ACP 历史会话管理与回放**：支持按 Agent 调用 `session/list` 浏览历史会话（支持游标分页与目录筛选）、通过 `session/load` 完整回放历史消息流并无缝继续多轮对话（或通过 `session/resume` 快速恢复上下文）、通过 `session/delete` 清理历史记录，并实时同步 `session_info_update` 会话标题。
   - **动态会话配置（Model & Effort）**：支持通过 `session/set_config_option` 在线切换 Agent 模型列表与推理强度（Thought Level / Reasoning Effort）。
   - **交互式权限审批与结构化信息采集（Permission & Elicitation）**：原生支持 `session/request_permission` 以及 `elicitation/create`（支持带 JSON Schema 校验的 **Form 表单模式**与带 `elicitation/complete` 追踪的 **URL 外部浏览器交互模式**），既可在单会话底部就地处理，也可在跨会话**全局审批与交互中心**一键集中批复。
   - **斜杠命令与 Token 遥测**：自动同步 ACP `available_commands` 并提供 `/` 自动补全菜单；实时展示输入/输出/思考/缓存 Token 明细、Context Window 容量进度条以及会话费用统计。
@@ -291,6 +292,7 @@ npm run dev
 | --- | --- |
 | `Cmd+K` / `Ctrl+Shift+K`（或输入框外 `Ctrl+K`） | 打开 / 关闭 **全局命令面板（Command Palette）** |
 | `Alt+N`（或 `Alt+Shift+N`） | 打开 **新建 ACP 会话** 弹窗 |
+| `Alt+H`（或 `Alt+Shift+H`） | 打开 **ACP 历史会话浏览器** |
 | `Alt+G`（或 `Alt+Shift+G`） | 打开 **Agents 注册表配置菜单** |
 | `Alt+S`（或 `Alt+Shift+S`） | 开启 / 关闭 **左右双屏并列视图** |
 | `Alt+A`（或 `Alt+Shift+A`） | 打开 **跨会话全局审批与交互中心** |
@@ -326,11 +328,14 @@ npm run dev
 | `POST /api/agents` | 新增 Agent 配置并持久化至 `agents.json`。 |
 | `PUT /api/agents/{agent_id}` | 更新指定 Agent 配置并保存至 `agents.json`。 |
 | `DELETE /api/agents/{agent_id}` | 从 `agents.json` 删除指定 Agent。 |
+| `GET /api/agents/{agent_id}/history?cwd=...&cursor=...` | 通过 ACP `session/list` 查询指定 Agent 的历史会话列表与会话能力。 |
+| `DELETE /api/agents/{agent_id}/history/{session_id}` | 通过 ACP `session/delete` 删除指定的历史会话记录。 |
 | `GET /api/fs/browse?path=...&show_hidden=false` | 浏览本机目录，返回面包屑、快捷根目录、Git 仓库标识与 `.agents/hub.json` 标识。 |
 | `POST /api/fs/mkdir` | 在指定绝对路径下新建文件夹（`{ "parent_path": "/abs/path", "name": "folder" }`）。 |
 | `GET /api/projects/check?cwd=/abs/path` | 校验工作目录是否存在并解析其 `.agents/hub.json` 协作配置。 |
 | `GET /api/sessions` | 获取当前所有存活会话的快照列表（`SessionSnapshot[]`）。 |
 | `POST /api/sessions` | 创建主会话（Body：`{ "agent_id": "claude", "cwd": "/abs/path" }`）。 |
+| `POST /api/sessions/load` | 加载或恢复 ACP 历史会话（Body：`{ "agent_id", "session_id", "cwd", "mode": "auto \| load \| resume" }`）。 |
 | `GET /api/sessions/{tab_id}/events` | 获取指定会话内存缓冲的历史事件流（最多保留最近 2,000 条）。 |
 | `POST /api/sessions/{tab_id}/prompt` | 向空闲会话发送提示词（Body：`{ "text": "..." }`）。 |
 | `POST /api/sessions/{tab_id}/config` | 动态修改会话的 ACP 配置项（Body：`{ "config_id": "model", "value": "..." }`）。 |

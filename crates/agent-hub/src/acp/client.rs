@@ -1,18 +1,21 @@
 use crate::acp::process::{AgentProcessSpec, spawn_agent_process, terminate_process_tree};
-use crate::protocol::{TabStatus, TokenUsageBreakdown};
+use crate::protocol::{
+    AgentSessionCapabilities, SessionOrigin, SessionRestoreMode, TabStatus, TokenUsageBreakdown,
+};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ClientCapabilities, CompleteElicitationNotification, ContentBlock,
-    CreateElicitationRequest, CreateElicitationResponse, ElicitationAction,
-    ElicitationCapabilities, ElicitationFormCapabilities, ElicitationUrlCapabilities, EnvVariable,
-    InitializeRequest, McpServer, McpServerStdio, NewSessionRequest, PromptRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SessionConfigId,
-    SessionConfigOption, SessionConfigOptionValue, SessionNotification,
-    SetSessionConfigOptionRequest, StopReason, TextContent,
+    AgentCapabilities, CancelNotification, ClientCapabilities, CompleteElicitationNotification,
+    ContentBlock, CreateElicitationRequest, CreateElicitationResponse, DeleteSessionRequest,
+    ElicitationAction, ElicitationCapabilities, ElicitationFormCapabilities,
+    ElicitationUrlCapabilities, EnvVariable, InitializeRequest, ListSessionsRequest,
+    ListSessionsResponse, LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest,
+    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    ResumeSessionRequest, SessionConfigId, SessionConfigOption, SessionConfigOptionValue,
+    SessionId, SetSessionConfigOptionRequest, StopReason, TextContent,
 };
-use agent_client_protocol::{Agent, ByteStreams, Client};
-use anyhow::Result;
+use agent_client_protocol::{Agent, ByteStreams, Client, UntypedMessage};
+use anyhow::{Result, bail};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,9 +34,20 @@ pub enum TurnEvent {
 }
 
 #[derive(Debug, Clone)]
+pub enum SessionStartMode {
+    New,
+    Restore {
+        session_id: String,
+        mode: SessionRestoreMode,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct SessionInitInfo {
     pub acp_session_id: String,
     pub config_options: Vec<SessionConfigOption>,
+    pub origin: SessionOrigin,
+    pub capabilities: AgentSessionCapabilities,
 }
 
 pub enum AgentCommand {
@@ -47,6 +61,15 @@ pub enum AgentCommand {
         value: SessionConfigOptionValue,
         reply: oneshot::Sender<Result<Vec<SessionConfigOption>, String>>,
     },
+    ListSessions {
+        cwd: Option<PathBuf>,
+        cursor: Option<String>,
+        reply: oneshot::Sender<Result<(AgentSessionCapabilities, ListSessionsResponse), String>>,
+    },
+    DeleteSession {
+        session_id: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     Cancel,
     Close,
 }
@@ -57,6 +80,8 @@ pub trait SessionCallbacks: Send + Sync + 'static {
         tab_id: &str,
         acp_session_id: String,
         config_options: Vec<SessionConfigOption>,
+        origin: SessionOrigin,
+        capabilities: AgentSessionCapabilities,
     );
     fn on_status(
         &self,
@@ -66,7 +91,7 @@ pub trait SessionCallbacks: Send + Sync + 'static {
         stop_reason: Option<String>,
         usage: Option<TokenUsageBreakdown>,
     );
-    fn on_session_update(&self, tab_id: &str, notif: &SessionNotification, raw_json: Value);
+    fn on_session_update(&self, tab_id: &str, raw_json: Value);
     fn on_stderr(&self, tab_id: &str, line: String);
     fn on_permission_request(
         &self,
@@ -91,6 +116,7 @@ pub struct SessionLaunchParams {
     pub tab_id: String,
     pub process_spec: AgentProcessSpec,
     pub cwd: PathBuf,
+    pub start_mode: SessionStartMode,
     pub depth: u8,
     pub max_depth: u8,
     pub call_stack: Vec<String>,
@@ -106,17 +132,100 @@ pub struct RunningSessionHandle {
     pub cmd_tx: mpsc::Sender<AgentCommand>,
     pub close_notify: Arc<Notify>,
     pub init_rx: oneshot::Receiver<Result<SessionInitInfo, String>>,
+    pub ready_tx: oneshot::Sender<()>,
+}
+
+pub fn extract_session_capabilities(caps: &AgentCapabilities) -> AgentSessionCapabilities {
+    let meta_load = caps
+        .session_capabilities
+        .meta
+        .as_ref()
+        .and_then(|m| m.get("load"))
+        .is_some();
+    AgentSessionCapabilities {
+        load_session: caps.load_session || meta_load,
+        list_sessions: caps.session_capabilities.list.is_some(),
+        resume_session: caps.session_capabilities.resume.is_some(),
+        delete_session: caps.session_capabilities.delete.is_some(),
+    }
+}
+
+fn default_client_capabilities() -> ClientCapabilities {
+    ClientCapabilities::new().elicitation(
+        ElicitationCapabilities::new()
+            .form(ElicitationFormCapabilities::new())
+            .url(ElicitationUrlCapabilities::new()),
+    )
+}
+
+fn normalize_session_update_json(mut raw: Value) -> Value {
+    if let Some(update_obj) = raw.get_mut("update").and_then(Value::as_object_mut)
+        && update_obj.get("sessionUpdate").and_then(Value::as_str) == Some("tool_call")
+    {
+        if !update_obj.contains_key("title") {
+            let fallback_title = update_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Tool call")
+                .to_string();
+            update_obj.insert("title".to_string(), Value::String(fallback_title));
+        }
+        if !update_obj.contains_key("rawInput")
+            && let Some(args_val) = update_obj.get("args").cloned()
+        {
+            update_obj.insert("rawInput".to_string(), args_val);
+        }
+    }
+    raw
+}
+
+fn notify_turn_observer_from_raw(obs: &TurnObserver, raw: &Value) {
+    let Some(update) = raw.get("update") else {
+        return;
+    };
+    match update.get("sessionUpdate").and_then(Value::as_str) {
+        Some("agent_message_chunk") => {
+            if let Some(content) = update.get("content")
+                && content.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(text) = content.get("text").and_then(Value::as_str)
+            {
+                let _ = obs.tx.send(TurnEvent::TextChunk(text.to_string()));
+            }
+            let _ = obs
+                .tx
+                .send(TurnEvent::Heartbeat("streaming response".to_string()));
+        }
+        Some("tool_call") => {
+            let title = update
+                .get("title")
+                .and_then(Value::as_str)
+                .or_else(|| update.get("name").and_then(Value::as_str))
+                .unwrap_or("tool");
+            let _ = obs.tx.send(TurnEvent::Heartbeat(format!("tool: {title}")));
+        }
+        Some("tool_call_update") => {
+            let _ = obs.tx.send(TurnEvent::Heartbeat("tool update".to_string()));
+        }
+        _ => {
+            let _ = obs
+                .tx
+                .send(TurnEvent::Heartbeat("session update".to_string()));
+        }
+    }
 }
 
 /// Spawn the ACP agent subprocess, connect via `agent_client_protocol::Client.v1()`,
-/// perform `initialize` + `session/new`, and drive prompts/cancellations asynchronously.
+/// perform `initialize` + (`session/new` | `session/load` | `session/resume`), and drive commands asynchronously.
 pub async fn start_acp_session(
     params: SessionLaunchParams,
     callbacks: Arc<dyn SessionCallbacks>,
 ) -> Result<RunningSessionHandle> {
+    let (stderr_gate_tx, stderr_gate_rx) = tokio::sync::watch::channel(false);
     let tab_id_stderr = params.tab_id.clone();
     let cb_stderr = callbacks.clone();
     let spawned = spawn_agent_process(&params.process_spec, move |line| {
+        // stderr lines emitted during startup are delivered right away
+        let _ = &stderr_gate_rx;
         cb_stderr.on_stderr(&tab_id_stderr, line);
     })?;
 
@@ -125,23 +234,27 @@ pub async fn start_acp_session(
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<AgentCommand>(32);
     let close_notify = Arc::new(Notify::new());
     let (init_tx, init_rx) = oneshot::channel::<Result<SessionInitInfo, String>>();
+    let (ready_tx, ready_rx) = oneshot::channel::<()>();
 
     let active_observer: Arc<Mutex<Option<TurnObserver>>> = Arc::new(Mutex::new(None));
 
     let mcp_servers = build_mcp_servers(&params)?;
 
-    let transport = ByteStreams::new(
-        spawned.stdin.compat_write(),
-        spawned.stdout.compat(),
-    );
+    let transport = ByteStreams::new(spawned.stdin.compat_write(), spawned.stdout.compat());
 
     let tab_id_task = params.tab_id.clone();
     let cb_task = callbacks.clone();
     let child_for_task = child.clone();
     let close_notify_task = close_notify.clone();
     let cwd = params.cwd.clone();
+    let start_mode = params.start_mode.clone();
 
     tokio::spawn(async move {
+        // Wait until `SessionManager` has registered `SessionNode` and emitted `SessionCreated`
+        // so fast replay notifications (`session/load`) never arrive out of order.
+        let _ = ready_rx.await;
+        let _ = stderr_gate_tx.send(true);
+
         let mut init_tx_opt = Some(init_tx);
 
         let cb_notif = cb_task.clone();
@@ -167,35 +280,22 @@ pub async fn start_acp_session(
             .v1()
             .name("agent-hub")
             .on_receive_notification(
-                async move |notif: SessionNotification, _cx| {
-                    let raw = serde_json::to_value(&notif).unwrap_or(Value::Null);
-                    if let Some(obs) = observer_notif.lock().await.as_ref() {
-                        match &notif.update {
-                            agent_client_protocol::v1::schema::SessionUpdate::AgentMessageChunk(chunk) => {
-                                if let ContentBlock::Text(text) = &chunk.content {
-                                    let _ = obs.tx.send(TurnEvent::TextChunk(text.text.clone()));
-                                }
-                                let _ = obs.tx.send(TurnEvent::Heartbeat("streaming response".to_string()));
-                            }
-                            agent_client_protocol::v1::schema::SessionUpdate::ToolCall(tc) => {
-                                let _ = obs.tx.send(TurnEvent::Heartbeat(format!("tool: {}", tc.title)));
-                            }
-                            agent_client_protocol::v1::schema::SessionUpdate::ToolCallUpdate(_) => {
-                                let _ = obs.tx.send(TurnEvent::Heartbeat("tool update".to_string()));
-                            }
-                            _ => {
-                                let _ = obs.tx.send(TurnEvent::Heartbeat("session update".to_string()));
-                            }
-                        }
-                    }
-                    cb_notif.on_session_update(&tab_notif, &notif, raw);
+                async move |notif: CompleteElicitationNotification, _cx| {
+                    cb_elicit_done.on_elicitation_complete(&tab_elicit_done, &notif);
                     Ok(())
                 },
                 agent_client_protocol::on_receive_notification!(),
             )
             .on_receive_notification(
-                async move |notif: CompleteElicitationNotification, _cx| {
-                    cb_elicit_done.on_elicitation_complete(&tab_elicit_done, &notif);
+                async move |msg: UntypedMessage, _cx| {
+                    if msg.method() == "session/update" {
+                        let (_, params_val) = msg.into_parts();
+                        let raw = normalize_session_update_json(params_val);
+                        if let Some(obs) = observer_notif.lock().await.as_ref() {
+                            notify_turn_observer_from_raw(obs, &raw);
+                        }
+                        cb_notif.on_session_update(&tab_notif, raw);
+                    }
                     Ok(())
                 },
                 agent_client_protocol::on_receive_notification!(),
@@ -206,7 +306,6 @@ pub async fn start_acp_session(
                     let (tx, rx) = oneshot::channel::<RequestPermissionOutcome>();
                     cb_perm.on_permission_request(&tab_perm, request_id, &req, tx);
 
-                    // Move waiting off the dispatch loop to avoid blocking incoming updates/cancellations.
                     cx.spawn(async move {
                         let outcome = rx.await.unwrap_or(RequestPermissionOutcome::Cancelled);
                         responder.respond(RequestPermissionResponse::new(outcome))
@@ -220,17 +319,16 @@ pub async fn start_acp_session(
                     let request_id = uuid::Uuid::new_v4().to_string();
                     let (tx, rx) = oneshot::channel::<CreateElicitationResponse>();
                     if let Some(obs) = observer_elicit.lock().await.as_ref() {
-                        let _ = obs
-                            .tx
-                            .send(TurnEvent::Heartbeat("waiting for user elicitation".to_string()));
+                        let _ = obs.tx.send(TurnEvent::Heartbeat(
+                            "waiting for user elicitation".to_string(),
+                        ));
                     }
                     cb_elicit.on_elicitation_request(&tab_elicit, request_id, &req, tx);
 
-                    // Move waiting off the dispatch loop so incoming notifications/cancellations keep flowing.
                     cx.spawn(async move {
-                        let resp = rx
-                            .await
-                            .unwrap_or_else(|_| CreateElicitationResponse::new(ElicitationAction::Cancel));
+                        let resp = rx.await.unwrap_or_else(|_| {
+                            CreateElicitationResponse::new(ElicitationAction::Cancel)
+                        });
                         responder.respond(resp)
                     })?;
                     Ok(())
@@ -239,45 +337,128 @@ pub async fn start_acp_session(
             )
             .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
                 // Step 1: initialize with elicitation capabilities (form + url), no fs / terminal.
-                let client_caps = ClientCapabilities::new().elicitation(
-                    ElicitationCapabilities::new()
-                        .form(ElicitationFormCapabilities::new())
-                        .url(ElicitationUrlCapabilities::new()),
-                );
-                let init_req =
-                    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(client_caps);
-                if let Err(err) = cx.send_request(init_req).block_task().await {
-                    let msg = format!("ACP initialize failed: {err}");
-                    if let Some(tx) = init_tx_opt.take() {
-                        let _ = tx.send(Err(msg.clone()));
-                    }
-                    return Err(err);
-                }
-
-                // Step 2: session/new
-                let new_req = NewSessionRequest::new(cwd.clone()).mcp_servers(mcp_servers);
-                let new_resp = match cx.send_request(new_req).block_task().await {
+                let init_req = InitializeRequest::new(ProtocolVersion::V1)
+                    .client_capabilities(default_client_capabilities());
+                let init_resp = match cx.send_request(init_req).block_task().await {
                     Ok(resp) => resp,
                     Err(err) => {
-                        let msg = format!("ACP session/new failed: {err}");
+                        let msg = format!("ACP initialize failed: {err}");
                         if let Some(tx) = init_tx_opt.take() {
-                            let _ = tx.send(Err(msg.clone()));
+                            let _ = tx.send(Err(msg));
                         }
                         return Err(err);
                     }
                 };
+                let capabilities = extract_session_capabilities(&init_resp.agent_capabilities);
 
-                let acp_session_id = new_resp.session_id.clone();
-                let config_options = new_resp.config_options.unwrap_or_default();
+                // Step 2: session/new vs session/load vs session/resume
+                let (acp_session_id, config_options, origin) = match start_mode {
+                    SessionStartMode::New => {
+                        let new_req = NewSessionRequest::new(cwd.clone()).mcp_servers(mcp_servers);
+                        match cx.send_request(new_req).block_task().await {
+                            Ok(resp) => (
+                                resp.session_id,
+                                resp.config_options.unwrap_or_default(),
+                                SessionOrigin::New,
+                            ),
+                            Err(err) => {
+                                let msg = format!("ACP session/new failed: {err}");
+                                if let Some(tx) = init_tx_opt.take() {
+                                    let _ = tx.send(Err(msg));
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
+                    SessionStartMode::Restore { session_id, mode } => {
+                        let sid = SessionId::new(session_id);
+                        let use_load = match mode {
+                            SessionRestoreMode::Load => {
+                                if !capabilities.load_session {
+                                    let msg = "Agent does not advertise ACP 'loadSession' capability".to_string();
+                                    if let Some(tx) = init_tx_opt.take() {
+                                        let _ = tx.send(Err(msg.clone()));
+                                    }
+                                    return Err(agent_client_protocol::Error::invalid_params().data(msg));
+                                }
+                                true
+                            }
+                            SessionRestoreMode::Resume => {
+                                if !capabilities.resume_session {
+                                    let msg = "Agent does not advertise ACP 'sessionCapabilities.resume' capability".to_string();
+                                    if let Some(tx) = init_tx_opt.take() {
+                                        let _ = tx.send(Err(msg.clone()));
+                                    }
+                                    return Err(agent_client_protocol::Error::invalid_params().data(msg));
+                                }
+                                false
+                            }
+                            SessionRestoreMode::Auto => {
+                                if capabilities.load_session {
+                                    true
+                                } else if capabilities.resume_session {
+                                    false
+                                } else {
+                                    let msg = "Agent does not support ACP historical session restore (neither loadSession nor sessionCapabilities.resume advertised)".to_string();
+                                    if let Some(tx) = init_tx_opt.take() {
+                                        let _ = tx.send(Err(msg.clone()));
+                                    }
+                                    return Err(agent_client_protocol::Error::invalid_params().data(msg));
+                                }
+                            }
+                        };
+
+                        if use_load {
+                            let load_req = LoadSessionRequest::new(sid.clone(), cwd.clone())
+                                .mcp_servers(mcp_servers);
+                            match cx.send_request(load_req).block_task().await {
+                                Ok(resp) => (
+                                    sid,
+                                    resp.config_options.unwrap_or_default(),
+                                    SessionOrigin::Loaded,
+                                ),
+                                Err(err) => {
+                                    let msg = format!("ACP session/load failed: {err}");
+                                    if let Some(tx) = init_tx_opt.take() {
+                                        let _ = tx.send(Err(msg));
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        } else {
+                            let resume_req = ResumeSessionRequest::new(sid.clone(), cwd.clone())
+                                .mcp_servers(mcp_servers);
+                            match cx.send_request(resume_req).block_task().await {
+                                Ok(resp) => (
+                                    sid,
+                                    resp.config_options.unwrap_or_default(),
+                                    SessionOrigin::Resumed,
+                                ),
+                                Err(err) => {
+                                    let msg = format!("ACP session/resume failed: {err}");
+                                    if let Some(tx) = init_tx_opt.take() {
+                                        let _ = tx.send(Err(msg));
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    }
+                };
+
                 cb_conn.on_initialized(
                     &tab_conn,
                     acp_session_id.to_string(),
                     config_options.clone(),
+                    origin,
+                    capabilities.clone(),
                 );
                 if let Some(tx) = init_tx_opt.take() {
                     let _ = tx.send(Ok(SessionInitInfo {
                         acp_session_id: acp_session_id.to_string(),
                         config_options,
+                        origin,
+                        capabilities: capabilities.clone(),
                     }));
                 }
                 cb_conn.on_status(&tab_conn, TabStatus::Idle, None, None, None);
@@ -362,6 +543,47 @@ pub async fn start_acp_session(
                                         );
                                     }
                                 }
+                                Some(AgentCommand::ListSessions { cwd: filter_cwd, cursor, reply }) => {
+                                    let caps = capabilities.clone();
+                                    if !caps.list_sessions {
+                                        let _ = reply.send(Ok((caps, ListSessionsResponse::new(Vec::new()))));
+                                    } else {
+                                        let req = ListSessionsRequest::new().cwd(filter_cwd).cursor(cursor);
+                                        let sent = cx.send_request(req);
+                                        let _ = cx.spawn(async move {
+                                            match sent.block_task().await {
+                                                Ok(resp) => {
+                                                    let _ = reply.send(Ok((caps, resp)));
+                                                }
+                                                Err(err) => {
+                                                    let _ = reply.send(Err(format!("ACP session/list failed: {err}")));
+                                                }
+                                            }
+                                            Ok(())
+                                        });
+                                    }
+                                }
+                                Some(AgentCommand::DeleteSession { session_id, reply }) => {
+                                    if !capabilities.delete_session {
+                                        let _ = reply.send(Err(
+                                            "Agent does not advertise ACP 'sessionCapabilities.delete' capability".to_string()
+                                        ));
+                                    } else {
+                                        let req = DeleteSessionRequest::new(SessionId::new(session_id));
+                                        let sent = cx.send_request(req);
+                                        let _ = cx.spawn(async move {
+                                            match sent.block_task().await {
+                                                Ok(_) => {
+                                                    let _ = reply.send(Ok(()));
+                                                }
+                                                Err(err) => {
+                                                    let _ = reply.send(Err(format!("ACP session/delete failed: {err}")));
+                                                }
+                                            }
+                                            Ok(())
+                                        });
+                                    }
+                                }
                                 Some(AgentCommand::Cancel) => {
                                     let _ = cx.send_notification(CancelNotification::new(acp_session_id.clone()));
                                 }
@@ -384,7 +606,6 @@ pub async fn start_acp_session(
             })
             .await;
 
-        // Ensure any still-running process tree is terminated and reaped.
         terminate_process_tree(pid, Some(child_for_task)).await;
 
         let close_reason = match conn_res {
@@ -404,10 +625,167 @@ pub async fn start_acp_session(
         cmd_tx,
         close_notify,
         init_rx,
+        ready_tx,
     })
 }
 
-/// Build `mcp_servers` for ACP `session/new` according to Scheme A:
+/// Spawn a short-lived ACP agent subprocess, run `initialize` + `session/list` (when supported),
+/// and cleanly reap the process group.
+pub async fn query_acp_agent_sessions(
+    process_spec: AgentProcessSpec,
+    cwd: Option<PathBuf>,
+    cursor: Option<String>,
+) -> Result<(AgentSessionCapabilities, ListSessionsResponse)> {
+    let spawned = spawn_agent_process(&process_spec, |_line| {})?;
+    let pid = spawned.pid;
+    let child = spawned.child.clone();
+    let transport = ByteStreams::new(spawned.stdin.compat_write(), spawned.stdout.compat());
+    let (res_tx, res_rx) =
+        oneshot::channel::<Result<(AgentSessionCapabilities, ListSessionsResponse), String>>();
+
+    let conn_fut = async move {
+        let mut tx_opt = Some(res_tx);
+        let _ = Client
+            .v1()
+            .name("agent-hub")
+            .on_receive_notification(
+                async move |_msg: UntypedMessage, _cx| Ok(()),
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
+                let init_req = InitializeRequest::new(ProtocolVersion::V1)
+                    .client_capabilities(default_client_capabilities());
+                let init_resp = match cx.send_request(init_req).block_task().await {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        if let Some(tx) = tx_opt.take() {
+                            let _ = tx.send(Err(format!("ACP initialize failed: {err}")));
+                        }
+                        return Err(err);
+                    }
+                };
+                let caps = extract_session_capabilities(&init_resp.agent_capabilities);
+                if !caps.list_sessions {
+                    if let Some(tx) = tx_opt.take() {
+                        let _ = tx.send(Ok((caps, ListSessionsResponse::new(Vec::new()))));
+                    }
+                    return Ok(());
+                }
+
+                let list_req = ListSessionsRequest::new().cwd(cwd).cursor(cursor);
+                match cx.send_request(list_req).block_task().await {
+                    Ok(resp) => {
+                        if let Some(tx) = tx_opt.take() {
+                            let _ = tx.send(Ok((caps, resp)));
+                        }
+                        Ok(())
+                    }
+                    Err(err) => {
+                        if let Some(tx) = tx_opt.take() {
+                            let _ = tx.send(Err(format!("ACP session/list failed: {err}")));
+                        }
+                        Err(err)
+                    }
+                }
+            })
+            .await;
+    };
+
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        conn_fut.await;
+        res_rx.await
+    })
+    .await;
+
+    terminate_process_tree(pid, Some(child)).await;
+
+    match outcome {
+        Ok(Ok(Ok(pair))) => Ok(pair),
+        Ok(Ok(Err(err_msg))) => bail!("{err_msg}"),
+        Ok(Err(_)) => bail!("Agent exited before returning ACP session list"),
+        Err(_) => bail!("Timed out waiting for ACP session/list response"),
+    }
+}
+
+/// Spawn a short-lived ACP agent subprocess, run `initialize` + `session/delete`, and reap cleanly.
+pub async fn delete_acp_agent_session(
+    process_spec: AgentProcessSpec,
+    session_id: String,
+) -> Result<()> {
+    let spawned = spawn_agent_process(&process_spec, |_line| {})?;
+    let pid = spawned.pid;
+    let child = spawned.child.clone();
+    let transport = ByteStreams::new(spawned.stdin.compat_write(), spawned.stdout.compat());
+    let (res_tx, res_rx) = oneshot::channel::<Result<(), String>>();
+
+    let conn_fut = async move {
+        let mut tx_opt = Some(res_tx);
+        let _ = Client
+            .v1()
+            .name("agent-hub")
+            .on_receive_notification(
+                async move |_msg: UntypedMessage, _cx| Ok(()),
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
+                let init_req = InitializeRequest::new(ProtocolVersion::V1)
+                    .client_capabilities(default_client_capabilities());
+                let init_resp = match cx.send_request(init_req).block_task().await {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        if let Some(tx) = tx_opt.take() {
+                            let _ = tx.send(Err(format!("ACP initialize failed: {err}")));
+                        }
+                        return Err(err);
+                    }
+                };
+                let caps = extract_session_capabilities(&init_resp.agent_capabilities);
+                if !caps.delete_session {
+                    if let Some(tx) = tx_opt.take() {
+                        let _ = tx.send(Err(
+                            "Agent does not advertise ACP 'sessionCapabilities.delete' capability"
+                                .to_string(),
+                        ));
+                    }
+                    return Ok(());
+                }
+
+                let del_req = DeleteSessionRequest::new(SessionId::new(session_id));
+                match cx.send_request(del_req).block_task().await {
+                    Ok(_) => {
+                        if let Some(tx) = tx_opt.take() {
+                            let _ = tx.send(Ok(()));
+                        }
+                        Ok(())
+                    }
+                    Err(err) => {
+                        if let Some(tx) = tx_opt.take() {
+                            let _ = tx.send(Err(format!("ACP session/delete failed: {err}")));
+                        }
+                        Err(err)
+                    }
+                }
+            })
+            .await;
+    };
+
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        conn_fut.await;
+        res_rx.await
+    })
+    .await;
+
+    terminate_process_tree(pid, Some(child)).await;
+
+    match outcome {
+        Ok(Ok(Ok(()))) => Ok(()),
+        Ok(Ok(Err(err_msg))) => bail!("{err_msg}"),
+        Ok(Err(_)) => bail!("Agent exited before completing ACP session/delete"),
+        Err(_) => bail!("Timed out waiting for ACP session/delete response"),
+    }
+}
+
+/// Build `mcp_servers` for ACP `session/new` / `session/load` / `session/resume` according to Scheme A:
 /// Only inject `agent-hub mcp-relay` when `depth == 0` AND `collaboration_enabled == true`.
 /// Sub-agents (`depth > 0`) and ordinary projects receive an empty list.
 pub fn build_mcp_servers(params: &SessionLaunchParams) -> Result<Vec<McpServer>> {

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useHub } from "../store/hubStore";
 import {
   IconColumns,
+  IconHistory,
   IconMoon,
   IconNetwork,
   IconPlus,
@@ -78,10 +79,11 @@ export const CommandPalette: React.FC = () => {
       const s = state.sessions[id];
       if (!s) continue;
       const folder = s.cwd.split("/").filter(Boolean).pop() || s.cwd;
+      const titleSuffix = s.title ? ` · ${s.title}` : "";
       list.push({
         id: `switch-${s.tab_id}`,
         category: "会话切换",
-        title: `切换主屏至: ${s.agent_name} (${folder})`,
+        title: `切换主屏至: ${s.agent_name} (${folder})${titleSuffix}`,
         subtitle: `${s.depth > 0 ? `子代理 D${s.depth} · ` : ""}${s.cwd}`,
         icon: <StatusDot status={s.status} />,
         action: () => selectTab(s.tab_id, "primary"),
@@ -90,7 +92,7 @@ export const CommandPalette: React.FC = () => {
       list.push({
         id: `split-${s.tab_id}`,
         category: "分屏对比",
-        title: `在右侧副屏并列打开: ${s.agent_name} (${folder})`,
+        title: `在右侧副屏并列打开: ${s.agent_name} (${folder})${titleSuffix}`,
         subtitle: `同屏对比查看 ${s.cwd}`,
         icon: <IconColumns size={14} className="text-indigo-500" />,
         action: () => openInSplit(s.tab_id),
@@ -104,7 +106,16 @@ export const CommandPalette: React.FC = () => {
       title: "新建 ACP Agent 会话",
       subtitle: "选择本地 Agent 与工作目录启动新会话 (Alt+N)",
       icon: <IconPlus size={15} className="text-indigo-500" />,
-      action: () => setNewModalOpen(true, "primary"),
+      action: () => setNewModalOpen(true, "primary", null, "new"),
+    });
+
+    list.push({
+      id: "history-sessions",
+      category: "工作台命令",
+      title: "打开 ACP 历史会话浏览器 (加载 / 恢复历史对话)",
+      subtitle: "通过 ACP session/list 查询并用 session/load 或 session/resume 恢复历史会话 (Alt+H)",
+      icon: <IconHistory size={15} className="text-indigo-500" />,
+      action: () => setNewModalOpen(true, "primary", null, "history"),
     });
 
     list.push({

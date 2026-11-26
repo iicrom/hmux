@@ -10,6 +10,44 @@ export type TabStatus =
 export type ThemeMode = "dark" | "light" | "system";
 export type ResolvedTheme = "dark" | "light";
 export type PaneTarget = "primary" | "secondary";
+export type NewModalTab = "new" | "history";
+export type SessionOrigin = "new" | "loaded" | "resumed";
+export type SessionRestoreMode = "auto" | "load" | "resume";
+
+export interface AgentSessionCapabilities {
+  load_session: boolean;
+  list_sessions: boolean;
+  resume_session: boolean;
+  delete_session: boolean;
+}
+
+export interface HistoricalSessionItem {
+  session_id: string;
+  agent_id: string;
+  agent_name: string;
+  cwd: string;
+  title: string | null;
+  updated_at: string | null;
+  additional_directories?: string[];
+  active_tab_id: string | null;
+}
+
+export interface ListHistoricalSessionsResponse {
+  agent_id: string;
+  agent_name: string;
+  capabilities: AgentSessionCapabilities;
+  sessions: HistoricalSessionItem[];
+  next_cursor: string | null;
+}
+
+export interface LoadHistoricalSessionPayload {
+  agent_id: string;
+  session_id: string;
+  cwd: string;
+  title?: string | null;
+  updated_at?: string | null;
+  mode?: SessionRestoreMode;
+}
 
 export interface AgentInfo {
   id: string;
@@ -144,6 +182,10 @@ export interface SessionSnapshot {
   agent_name: string;
   cwd: string;
   acp_session_id: string | null;
+  title?: string | null;
+  updated_at?: string | null;
+  origin?: SessionOrigin;
+  session_capabilities?: AgentSessionCapabilities;
   depth: number;
   call_stack: string[];
   collaboration_enabled: boolean;
@@ -265,6 +307,11 @@ export type SessionUpdatePayload =
   | {
       sessionUpdate: "available_commands_update";
       availableCommands: AvailableCommand[];
+    }
+  | {
+      sessionUpdate: "session_info_update";
+      title?: string | null;
+      updatedAt?: string | null;
     }
   | {
       sessionUpdate: string;
@@ -434,18 +481,22 @@ export type TimelineItem =
       kind: "user";
       text: string;
       timestamp: number;
+      messageId?: string;
+      local?: boolean;
     }
   | {
       id: string;
       kind: "assistant";
       text: string;
       timestamp: number;
+      messageId?: string;
     }
   | {
       id: string;
       kind: "thought";
       text: string;
       timestamp: number;
+      messageId?: string;
     }
   | {
       id: string;

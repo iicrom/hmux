@@ -395,15 +395,133 @@ for raw_line in sys.stdin:
 
     if method == "initialize":
         log_event("initialize", params)
+        caps = {}
+        hist_caps_mode = os.environ.get("MOCK_HISTORY_CAPS", "")
+        if hist_caps_mode == "full":
+            caps = {
+                "loadSession": True,
+                "sessionCapabilities": {
+                    "list": {},
+                    "resume": {},
+                    "delete": {}
+                }
+            }
+        elif hist_caps_mode == "resume_only":
+            caps = {
+                "loadSession": False,
+                "sessionCapabilities": {
+                    "list": {},
+                    "resume": {}
+                }
+            }
         send({
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
                 "protocolVersion": 1,
-                "agentCapabilities": {},
+                "agentCapabilities": caps,
                 "agentInfo": {"name": agent_tag, "version": "0.1"}
             }
         })
+    elif method == "session/list":
+        log_event("session/list", params)
+        hist_file = os.environ.get("MOCK_HISTORY_FILE", "")
+        items = []
+        if hist_file and os.path.exists(hist_file):
+            with open(hist_file, "r") as f:
+                items = json.load(f)
+        if os.environ.get("MOCK_IGNORE_LIST_CWD") != "1" and params.get("cwd"):
+            items = [x for x in items if x.get("cwd") == params.get("cwd")]
+        page_size = int(os.environ.get("MOCK_PAGE_SIZE", "0"))
+        cursor = params.get("cursor")
+        start = int(cursor) if cursor else 0
+        if page_size > 0:
+            sliced = items[start:start + page_size]
+            next_cursor = str(start + page_size) if (start + page_size) < len(items) else None
+        else:
+            sliced = items[start:]
+            next_cursor = None
+        result = {"sessions": sliced}
+        if next_cursor is not None:
+            result["nextCursor"] = next_cursor
+        send({"jsonrpc": "2.0", "id": req_id, "result": result})
+    elif method == "session/delete":
+        log_event("session/delete", params)
+        sid = params.get("sessionId")
+        hist_file = os.environ.get("MOCK_HISTORY_FILE", "")
+        if hist_file and os.path.exists(hist_file):
+            with open(hist_file, "r") as f:
+                items = json.load(f)
+            items = [x for x in items if x.get("sessionId") != sid]
+            with open(hist_file, "w") as f:
+                json.dump(items, f)
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/load":
+        mcp_servers_seen = params.get("mcpServers", [])
+        log_event("session/load", params)
+        sid = params["sessionId"]
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": "hist-u-1",
+                    "content": {"type": "text", "text": "Fix login bug"}
+                }
+            }
+        })
+        # Also exercise loose tool_call without `title` field (real-world agent compatibility)
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "hist-tc-1",
+                    "name": "read_auth_rs",
+                    "args": {"path": "src/auth.rs"},
+                    "status": "completed"
+                }
+            }
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "hist-a-1",
+                    "content": {"type": "text", "text": "Historical reply: fixed auth token check."}
+                }
+            }
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "session_info_update",
+                    "title": "Auth Token Fix (Updated)",
+                    "updatedAt": "2026-11-26T15:00:00Z"
+                }
+            }
+        })
+        res_obj = {}
+        if os.environ.get("MOCK_CONFIG_OPTIONS") == "1":
+            res_obj["configOptions"] = build_mock_config_options()
+        send({"jsonrpc": "2.0", "id": req_id, "result": res_obj})
+    elif method == "session/resume":
+        mcp_servers_seen = params.get("mcpServers", [])
+        log_event("session/resume", params)
+        res_obj = {}
+        if os.environ.get("MOCK_CONFIG_OPTIONS") == "1":
+            res_obj["configOptions"] = build_mock_config_options()
+        send({"jsonrpc": "2.0", "id": req_id, "result": res_obj})
     elif method == "session/new":
         mcp_servers_seen = params.get("mcpServers", [])
         log_event("session/new", params)
@@ -1984,5 +2102,338 @@ async fn acp_elicitation_form_url_decline_and_cancel_roundtrip() {
     assert!(history_str.contains(r#"\"action\": \"cancel\""#) || history_str.contains(r#"\"action\":\"cancel\""#));
 
     manager.shutdown_all().await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn acp_historical_sessions_list_load_resume_delete_and_no_orphans() {
+    let temp = TempDir::new().unwrap();
+    let log_dir = temp.path().join("logs");
+    let proj_a = temp.path().join("proj_a");
+    let proj_b = temp.path().join("proj_b");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir_all(proj_a.join(".agents")).unwrap();
+    std::fs::create_dir_all(&proj_b).unwrap();
+
+    // Enable Scheme A collaboration on proj_a to verify session/load also injects Loopback MCP
+    std::fs::write(
+        proj_a.join(".agents/hub.json"),
+        r#"{ "collaboration": { "enabled": true, "maxDepth": 1, "maxFanOut": 2 } }"#,
+    )
+    .unwrap();
+
+    let proj_a_canon = std::fs::canonicalize(&proj_a).unwrap();
+    let proj_b_canon = std::fs::canonicalize(&proj_b).unwrap();
+
+    let hist_file = temp.path().join("history.json");
+    let initial_history = json!([
+        {
+            "sessionId": "hist-sess-1",
+            "cwd": proj_a_canon,
+            "title": "Auth Token Fix",
+            "updatedAt": "2026-11-26T14:00:00Z"
+        },
+        {
+            "sessionId": "hist-sess-2",
+            "cwd": proj_b_canon,
+            "title": "Refactor UI Layout",
+            "updatedAt": "2026-11-26T13:00:00Z"
+        },
+        {
+            "sessionId": "hist-sess-3",
+            "cwd": proj_a_canon,
+            "title": "Old Draft Session",
+            "updatedAt": "2026-11-25T10:00:00Z"
+        }
+    ]);
+    std::fs::write(&hist_file, serde_json::to_string(&initial_history).unwrap()).unwrap();
+
+    let script = write_mock_agent_script(temp.path());
+
+    let mut env_full = HashMap::new();
+    env_full.insert("MOCK_LOG_DIR".to_string(), log_dir.display().to_string());
+    env_full.insert("MOCK_AGENT_TAG".to_string(), "hist_full".to_string());
+    env_full.insert("MOCK_HISTORY_CAPS".to_string(), "full".to_string());
+    env_full.insert("MOCK_HISTORY_FILE".to_string(), hist_file.display().to_string());
+    env_full.insert("MOCK_IGNORE_LIST_CWD".to_string(), "1".to_string());
+    env_full.insert("MOCK_PAGE_SIZE".to_string(), "2".to_string());
+    env_full.insert("MOCK_CONFIG_OPTIONS".to_string(), "1".to_string());
+
+    let mut env_resume_only = HashMap::new();
+    env_resume_only.insert("MOCK_LOG_DIR".to_string(), log_dir.display().to_string());
+    env_resume_only.insert("MOCK_AGENT_TAG".to_string(), "hist_resume".to_string());
+    env_resume_only.insert("MOCK_HISTORY_CAPS".to_string(), "resume_only".to_string());
+    env_resume_only.insert("MOCK_HISTORY_FILE".to_string(), hist_file.display().to_string());
+
+    let agents = vec![
+        AgentDefinition {
+            id: "hist_full".to_string(),
+            name: "History Full Agent".to_string(),
+            description: "Supports list/load/resume/delete".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: env_full,
+            context_window: None,
+        },
+        AgentDefinition {
+            id: "hist_resume".to_string(),
+            name: "Resume Only Agent".to_string(),
+            description: "Supports list/resume only".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: env_resume_only,
+            context_window: None,
+        },
+    ];
+
+    let (base_url, manager, server_handle) = start_test_server(agents).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
+    let (mut ws, _) = connect_async(&ws_url).await.unwrap();
+
+    // 1. Cold-start `GET /api/agents/hist_full/history` with pagination (page 1 + page 2)
+    let page1: Value = client
+        .get(format!("{base_url}/api/agents/hist_full/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page1["capabilities"]["load_session"], json!(true));
+    assert_eq!(page1["capabilities"]["list_sessions"], json!(true));
+    assert_eq!(page1["capabilities"]["resume_session"], json!(true));
+    assert_eq!(page1["capabilities"]["delete_session"], json!(true));
+    assert_eq!(page1["sessions"].as_array().unwrap().len(), 2);
+    let next_cursor = page1["next_cursor"].as_str().expect("expected next_cursor");
+
+    let page2: Value = client
+        .get(format!(
+            "{base_url}/api/agents/hist_full/history?cursor={next_cursor}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page2["sessions"].as_array().unwrap().len(), 1);
+    assert!(page2["next_cursor"].is_null());
+
+    // Verify server-side cwd filtering even when agent ignores `params.cwd`
+    let filtered_b: Value = client
+        .get(format!("{base_url}/api/agents/hist_full/history"))
+        .query(&[("cwd", proj_b.display().to_string())])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let b_sessions = filtered_b["sessions"].as_array().unwrap();
+    assert_eq!(b_sessions.len(), 1);
+    assert_eq!(b_sessions[0]["session_id"], json!("hist-sess-2"));
+
+    // Verify short-lived list subprocesses were cleanly reaped
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    for pid in read_recorded_pids(&log_dir) {
+        assert!(
+            !is_pid_alive(pid),
+            "Short-lived session/list subprocess {pid} leaked!"
+        );
+    }
+
+    // 2. Load `hist-sess-1` via `POST /api/sessions/load` (auto -> uses `session/load`)
+    let load_res = client
+        .post(format!("{base_url}/api/sessions/load"))
+        .json(&json!({
+            "agent_id": "hist_full",
+            "session_id": "hist-sess-1",
+            "cwd": proj_a_canon,
+            "title": "Auth Token Fix",
+            "mode": "auto"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(load_res.status(), reqwest::StatusCode::CREATED);
+    let loaded_snap: Value = load_res.json().await.unwrap();
+    let tab_id = loaded_snap["tab_id"].as_str().unwrap().to_string();
+    assert_eq!(loaded_snap["acp_session_id"], json!("hist-sess-1"));
+    assert_eq!(loaded_snap["origin"], json!("loaded"));
+    assert_eq!(loaded_snap["collaboration_enabled"], json!(true));
+    assert!(!loaded_snap["config_options"].as_array().unwrap().is_empty());
+
+    // Wait until session_info_update & idle status have settled
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        let sessions_now: Vec<Value> = client
+            .get(format!("{base_url}/api/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(s) = sessions_now.iter().find(|s| s["tab_id"] == tab_id)
+            && s["status"] == json!("idle")
+            && s["title"] == json!("Auth Token Fix (Updated)")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Verify event history captured `SessionCreated` FIRST, followed by replayed chunks & normalized tool_call
+    let loaded_events: Vec<WsEnvelope> = client
+        .get(format!("{base_url}/api/sessions/{tab_id}/events"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            loaded_events[0].event_type,
+            agent_hub::protocol::WsEventType::SessionCreated
+        ),
+        "SessionCreated must precede all replayed session/load updates"
+    );
+    let events_json = serde_json::to_string(&loaded_events).unwrap();
+    assert!(events_json.contains("Fix login bug"));
+    assert!(events_json.contains("read_auth_rs"));
+    assert!(events_json.contains("Historical reply: fixed auth token check."));
+    assert!(events_json.contains("Auth Token Fix (Updated)"));
+
+    // Verify Scheme A MCP server was injected into `session/load`
+    let rec_full = read_recorded_events(&log_dir, "hist_full");
+    let load_ev = rec_full
+        .iter()
+        .find(|e| e["event"] == "session/load")
+        .expect("expected session/load event");
+    assert_eq!(load_ev["data"]["mcpServers"].as_array().unwrap().len(), 1);
+
+    // 3. Duplicate-open protection: loading `hist-sess-1` again returns the same `tab_id`
+    let dup_snap: Value = client
+        .post(format!("{base_url}/api/sessions/load"))
+        .json(&json!({
+            "agent_id": "hist_full",
+            "session_id": "hist-sess-1",
+            "cwd": proj_a_canon,
+            "mode": "auto"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dup_snap["tab_id"], json!(tab_id));
+
+    // Warm `GET /api/agents/hist_full/history` reuses the active connection and marks `active_tab_id`
+    let warm_list: Value = client
+        .get(format!("{base_url}/api/agents/hist_full/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item1 = warm_list["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["session_id"] == json!("hist-sess-1"))
+        .unwrap();
+    assert_eq!(item1["active_tab_id"], json!(tab_id));
+
+    // 4. Send a follow-up prompt on the loaded historical session
+    let follow_res = client
+        .post(format!("{base_url}/api/sessions/{tab_id}/prompt"))
+        .json(&json!({ "text": "Add unit tests for auth" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(follow_res.status(), reqwest::StatusCode::ACCEPTED);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut saw_followup_reply = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) =
+            tokio::time::timeout(Duration::from_millis(300), ws.next()).await
+            && txt.contains("[hist_full] echo: Add unit tests for auth")
+        {
+            saw_followup_reply = true;
+            break;
+        }
+    }
+    assert!(saw_followup_reply, "Loaded session failed to process follow-up prompt");
+
+    // 5. Deleting an active open session is rejected with 409 Conflict; deleting an inactive one succeeds
+    let del_active = client
+        .delete(format!(
+            "{base_url}/api/agents/hist_full/history/hist-sess-1"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_active.status(), reqwest::StatusCode::CONFLICT);
+
+    let del_inactive = client
+        .delete(format!(
+            "{base_url}/api/agents/hist_full/history/hist-sess-3"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert!(del_inactive.status().is_success());
+
+    let after_del_disk: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(&hist_file).unwrap()).unwrap();
+    assert!(!after_del_disk.iter().any(|x| x["sessionId"] == json!("hist-sess-3")));
+
+    // 6. Resume-only agent automatically falls back to `session/resume` on `mode: "auto"` (and rejects `mode: "load"`)
+    let reject_strict_load = client
+        .post(format!("{base_url}/api/sessions/load"))
+        .json(&json!({
+            "agent_id": "hist_resume",
+            "session_id": "hist-sess-2",
+            "cwd": proj_b_canon,
+            "mode": "load"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reject_strict_load.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let resume_res = client
+        .post(format!("{base_url}/api/sessions/load"))
+        .json(&json!({
+            "agent_id": "hist_resume",
+            "session_id": "hist-sess-2",
+            "cwd": proj_b_canon,
+            "title": "Refactor UI Layout",
+            "mode": "auto"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resume_res.status(), reqwest::StatusCode::CREATED);
+    let resumed_snap: Value = resume_res.json().await.unwrap();
+    assert_eq!(resumed_snap["origin"], json!("resumed"));
+    assert_eq!(resumed_snap["title"], json!("Refactor UI Layout"));
+
+    let rec_resume = read_recorded_events(&log_dir, "hist_resume");
+    assert!(rec_resume.iter().any(|e| e["event"] == "session/resume"));
+
+    // 7. Shutdown all and verify zero orphan subprocesses
+    manager.shutdown_all().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for pid in read_recorded_pids(&log_dir) {
+        assert!(!is_pid_alive(pid), "Orphan process {pid} still alive!");
+    }
+
     server_handle.abort();
 }

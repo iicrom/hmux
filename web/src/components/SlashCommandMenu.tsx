@@ -4,6 +4,7 @@ import {
   IconBrain,
   IconColumns,
   IconCpu,
+  IconHistory,
   IconPlus,
   IconSlashCommand,
   IconSliders,
@@ -214,6 +215,12 @@ export function buildSlashEntries(
       mode: "local_action",
     },
     {
+      name: "history",
+      commandText: "/history",
+      description: "浏览并加载当前 Agent 的 ACP 历史会话 (session/list & session/load)",
+      mode: "local_action",
+    },
+    {
       name: "split",
       commandText: "/split",
       description: "切换左右双屏并列对比视图",
@@ -295,6 +302,8 @@ function renderEntryIcon(entry: SlashMenuEntry) {
       return <IconStop size={12} className="text-amber-500" />;
     case "new":
       return <IconPlus size={13} className="text-indigo-500" />;
+    case "history":
+      return <IconHistory size={13} className="text-indigo-500" />;
     case "split":
       return <IconColumns size={13} className="text-indigo-500" />;
     case "logs":

@@ -5,6 +5,7 @@ import {
   IconColumns,
   IconCpu,
   IconFolder,
+  IconHistory,
   IconNetwork,
   IconPlus,
   IconSearch,
@@ -74,7 +75,9 @@ export const SidebarTree: React.FC = () => {
       node.agent_name.toLowerCase().includes(q) ||
       node.agent_id.toLowerCase().includes(q) ||
       node.cwd.toLowerCase().includes(q) ||
-      node.tab_id.toLowerCase().includes(q);
+      node.tab_id.toLowerCase().includes(q) ||
+      Boolean(node.title && node.title.toLowerCase().includes(q)) ||
+      Boolean(node.acp_session_id && node.acp_session_id.toLowerCase().includes(q));
 
     const selfPending =
       (state.pendingPermissions[node.tab_id] ?? []).length > 0 ||
@@ -182,17 +185,41 @@ export const SidebarTree: React.FC = () => {
                     {node.sub_agent_mode === "read-only" ? "只读子代理" : `D${node.depth}`}
                   </span>
                 ) : (
-                  node.collaboration_enabled && (
-                    <span
-                      className="inline-flex items-center gap-0.5 rounded border border-indigo-500/30 bg-indigo-500/10 px-1 py-0.2 text-[10px] font-medium text-indigo-600 dark:text-indigo-300"
-                      title="已启用方案 A 项目级 Loopback MCP 协作"
-                    >
-                      <IconNetwork size={10} />
-                      <span>协作</span>
-                    </span>
-                  )
+                  <>
+                    {(node.origin === "loaded" || node.origin === "resumed") && (
+                      <span
+                        className="inline-flex items-center gap-0.5 rounded border border-emerald-500/30 bg-emerald-500/10 px-1 py-0.2 text-[10px] font-medium text-emerald-600 dark:text-emerald-300"
+                        title={
+                          node.origin === "resumed"
+                            ? "通过 ACP session/resume 恢复的历史会话"
+                            : "通过 ACP session/load 加载的历史会话"
+                        }
+                      >
+                        <IconHistory size={9} />
+                        <span>{node.origin === "resumed" ? "恢复" : "历史"}</span>
+                      </span>
+                    )}
+                    {node.collaboration_enabled && (
+                      <span
+                        className="inline-flex items-center gap-0.5 rounded border border-indigo-500/30 bg-indigo-500/10 px-1 py-0.2 text-[10px] font-medium text-indigo-600 dark:text-indigo-300"
+                        title="已启用方案 A 项目级 Loopback MCP 协作"
+                      >
+                        <IconNetwork size={10} />
+                        <span>协作</span>
+                      </span>
+                    )}
+                  </>
                 )}
               </div>
+
+              {node.title && (
+                <div
+                  className="mt-0.5 truncate text-[11px] font-medium text-[var(--text-primary)] opacity-90"
+                  title={node.title}
+                >
+                  {node.title}
+                </div>
+              )}
 
               <div
                 className="mt-0.5 flex items-center gap-1 truncate text-[11px] text-[var(--text-muted)]"
@@ -356,14 +383,24 @@ export const SidebarTree: React.FC = () => {
             <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">
               启动一个或多个本地编程 Agent，支持树形嵌套子代理与同屏分栏对比
             </p>
-            <button
-              type="button"
-              onClick={() => setNewModalOpen(true, "primary")}
-              className="mt-3 flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-indigo-500"
-            >
-              <IconPlus size={13} />
-              <span>新建主会话</span>
-            </button>
+            <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => setNewModalOpen(true, "primary", null, "new")}
+                className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-indigo-500"
+              >
+                <IconPlus size={13} />
+                <span>新建主会话</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setNewModalOpen(true, "primary", null, "history")}
+                className="flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
+              >
+                <IconHistory size={13} className="text-indigo-500" />
+                <span>历史会话</span>
+              </button>
+            </div>
           </div>
         ) : filteredRoots.length === 0 ? (
           <div className="py-8 text-center text-xs text-[var(--text-muted)]">
@@ -393,7 +430,16 @@ export const SidebarTree: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => setNewModalOpen(true, "primary")}
+              onClick={() => setNewModalOpen(true, "primary", null, "history")}
+              className="inline-flex items-center gap-0.5 font-medium text-[var(--text-secondary)] hover:text-indigo-500"
+              title="查看并恢复 ACP 历史会话 (Alt+H)"
+            >
+              <IconHistory size={11} />
+              <span>历史</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setNewModalOpen(true, "primary", null, "new")}
               className="font-medium text-indigo-500 hover:underline"
             >
               + 启动

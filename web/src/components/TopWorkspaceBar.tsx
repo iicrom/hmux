@@ -3,6 +3,7 @@ import { useHub } from "../store/hubStore";
 import {
   IconBell,
   IconColumns,
+  IconHistory,
   IconMonitor,
   IconMoon,
   IconPanelLeft,
@@ -269,10 +270,21 @@ export const TopWorkspaceBar: React.FC = () => {
           </button>
         </div>
 
+        {/* Historical Sessions CTA */}
+        <button
+          type="button"
+          onClick={() => setNewModalOpen(true, "primary", null, "history")}
+          className="flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-indigo-500/40 hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+          title="浏览并恢复 ACP 历史会话 (Alt+H)"
+        >
+          <IconHistory size={14} className="text-indigo-500" />
+          <span className="hidden md:inline">历史会话</span>
+        </button>
+
         {/* New Session CTA */}
         <button
           type="button"
-          onClick={() => setNewModalOpen(true, "primary")}
+          onClick={() => setNewModalOpen(true, "primary", null, "new")}
           className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition-colors hover:bg-indigo-500"
           title="新建 ACP 会话 (Alt+N)"
         >

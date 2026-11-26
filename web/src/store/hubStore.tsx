@@ -10,11 +10,15 @@ import React, {
 import type {
   ActiveUrlElicitation,
   AgentInfo,
+  AgentSessionCapabilities,
   AgentUpsertPayload,
   AvailableCommand,
   DebugLogEntry,
   ElicitationDecisionPayload,
   ElicitationRequestPayload,
+  ListHistoricalSessionsResponse,
+  LoadHistoricalSessionPayload,
+  NewModalTab,
   PaneTarget,
   PendingElicitationItem,
   PendingPermissionItem,
@@ -23,6 +27,7 @@ import type {
   SessionConfigOption,
   SessionCost,
   SessionNotificationPayload,
+  SessionOrigin,
   SessionSnapshot,
   TabStatus,
   ThemeMode,
@@ -100,6 +105,7 @@ export interface HubState {
   newModalOpen: boolean;
   newModalTargetPane: PaneTarget;
   newModalInitialAgentId: string | null;
+  newModalInitialTab: NewModalTab;
   agentsModalOpen: boolean;
   agentsModalInitialAgentId: string | null;
   approvalCenterOpen: boolean;
@@ -132,6 +138,7 @@ const initialState: HubState = {
   newModalOpen: false,
   newModalTargetPane: "primary",
   newModalInitialAgentId: null,
+  newModalInitialTab: "new",
   agentsModalOpen: false,
   agentsModalInitialAgentId: null,
   approvalCenterOpen: false,
@@ -160,6 +167,7 @@ type Action =
       open: boolean;
       targetPane?: PaneTarget;
       initialAgentId?: string | null;
+      initialTab?: NewModalTab;
     }
   | {
       type: "SET_AGENTS_MODAL_OPEN";
@@ -255,6 +263,11 @@ function applyWsEnvelope(
                 ? existing.status
                 : snap.status,
             acp_session_id: snap.acp_session_id ?? existing.acp_session_id,
+            title: snap.title ?? existing.title,
+            updated_at: snap.updated_at ?? existing.updated_at,
+            origin: snap.origin ?? existing.origin,
+            session_capabilities:
+              snap.session_capabilities ?? existing.session_capabilities,
             error_message: snap.error_message ?? existing.error_message,
             config_options:
               snap.config_options && snap.config_options.length > 0
@@ -313,6 +326,10 @@ function applyWsEnvelope(
       const p = payload as {
         status: TabStatus;
         acp_session_id?: string | null;
+        title?: string | null;
+        updated_at?: string | null;
+        origin?: SessionOrigin;
+        session_capabilities?: AgentSessionCapabilities;
         error_message?: string | null;
         stop_reason?: string | null;
         context_used?: number | null;
@@ -329,6 +346,12 @@ function applyWsEnvelope(
               ...existing,
               status: p.status,
               acp_session_id: p.acp_session_id ?? existing.acp_session_id,
+              title: p.title !== undefined ? p.title : existing.title,
+              updated_at:
+                p.updated_at !== undefined ? p.updated_at : existing.updated_at,
+              origin: p.origin ?? existing.origin,
+              session_capabilities:
+                p.session_capabilities ?? existing.session_capabilities,
               error_message:
                 p.error_message ?? (p.status === "error" ? existing.error_message : null),
               context_used:
@@ -418,30 +441,135 @@ function applyWsEnvelope(
               },
             };
           }
+        } else if (kind === "session_info_update") {
+          const infoUpd = update as {
+            title?: string | null;
+            updatedAt?: string | null;
+          };
+          const existing = state.sessions[tab_id];
+          if (existing) {
+            const nextTitle =
+              infoUpd.title === undefined
+                ? existing.title
+                : infoUpd.title === null || infoUpd.title.trim() === ""
+                  ? null
+                  : infoUpd.title.trim();
+            const nextUpdatedAt =
+              infoUpd.updatedAt === undefined ? existing.updated_at : infoUpd.updatedAt;
+            sessions = {
+              ...state.sessions,
+              [tab_id]: {
+                ...existing,
+                title: nextTitle,
+                updated_at: nextUpdatedAt,
+              },
+            };
+          }
         } else if (kind === "agent_message_chunk") {
-          const text = (update as { content?: { text?: string } }).content?.text ?? "";
+          const upd = update as {
+            messageId?: string;
+            content?: { text?: string };
+          };
+          const text = upd.content?.text ?? "";
+          const msgId = typeof upd.messageId === "string" ? upd.messageId : undefined;
           if (text) {
             const last = list[list.length - 1];
-            if (last && last.kind === "assistant") {
-              list[list.length - 1] = { ...last, text: last.text + text };
+            const canMerge =
+              last &&
+              last.kind === "assistant" &&
+              (!last.messageId || !msgId || last.messageId === msgId);
+            if (canMerge) {
+              list[list.length - 1] = {
+                ...last,
+                text: last.text + text,
+                messageId: last.messageId ?? msgId,
+              };
             } else {
-              list.push({ id: nextId("msg"), kind: "assistant", text, timestamp });
+              list.push({
+                id: nextId("msg"),
+                kind: "assistant",
+                text,
+                timestamp,
+                messageId: msgId,
+              });
             }
           }
         } else if (kind === "agent_thought_chunk") {
-          const text = (update as { content?: { text?: string } }).content?.text ?? "";
+          const upd = update as {
+            messageId?: string;
+            content?: { text?: string };
+          };
+          const text = upd.content?.text ?? "";
+          const msgId = typeof upd.messageId === "string" ? upd.messageId : undefined;
           if (text) {
             const last = list[list.length - 1];
-            if (last && last.kind === "thought") {
-              list[list.length - 1] = { ...last, text: last.text + text };
+            const canMerge =
+              last &&
+              last.kind === "thought" &&
+              (!last.messageId || !msgId || last.messageId === msgId);
+            if (canMerge) {
+              list[list.length - 1] = {
+                ...last,
+                text: last.text + text,
+                messageId: last.messageId ?? msgId,
+              };
             } else {
-              list.push({ id: nextId("thought"), kind: "thought", text, timestamp });
+              list.push({
+                id: nextId("thought"),
+                kind: "thought",
+                text,
+                timestamp,
+                messageId: msgId,
+              });
             }
           }
         } else if (kind === "user_message_chunk") {
-          const text = (update as { content?: { text?: string } }).content?.text ?? "";
+          const upd = update as {
+            messageId?: string;
+            _hmuxLocalPrompt?: boolean;
+            content?: { text?: string };
+          };
+          const text = upd.content?.text ?? "";
+          const msgId = typeof upd.messageId === "string" ? upd.messageId : undefined;
+          const isHmuxLocal = Boolean(upd._hmuxLocalPrompt);
           if (text) {
-            list.push({ id: nextId("user"), kind: "user", text, timestamp });
+            const last = list[list.length - 1];
+            if (!isReplay && last && last.kind === "user" && last.local && last.text === text) {
+              // Deduplicate optimistic local prompt when echoed by Hmux or ACP agent
+              list[list.length - 1] = {
+                ...last,
+                local: false,
+                messageId: msgId ?? last.messageId,
+              };
+            } else if (isHmuxLocal) {
+              list.push({
+                id: nextId("user"),
+                kind: "user",
+                text,
+                timestamp,
+                messageId: msgId,
+              });
+            } else if (
+              last &&
+              last.kind === "user" &&
+              !last.local &&
+              ((last.messageId && msgId && last.messageId === msgId) ||
+                (!last.messageId && !msgId))
+            ) {
+              list[list.length - 1] = {
+                ...last,
+                text: last.text + text,
+                messageId: last.messageId ?? msgId,
+              };
+            } else {
+              list.push({
+                id: nextId("user"),
+                kind: "user",
+                text,
+                timestamp,
+                messageId: msgId,
+              });
+            }
           }
         } else if (kind === "tool_call") {
           const tc = update as unknown as ToolCallData;
@@ -873,6 +1001,9 @@ function reducer(state: HubState, action: Action): HubState {
         newModalOpen: action.open,
         newModalTargetPane: action.targetPane ?? "primary",
         newModalInitialAgentId: action.open ? (action.initialAgentId ?? null) : null,
+        newModalInitialTab: action.open
+          ? (action.initialTab ?? state.newModalInitialTab ?? "new")
+          : state.newModalInitialTab,
       };
 
     case "SET_AGENTS_MODAL_OPEN":
@@ -911,6 +1042,7 @@ function reducer(state: HubState, action: Action): HubState {
               kind: "user",
               text: action.text,
               timestamp: Date.now(),
+              local: true,
             },
           ],
         },
@@ -1014,7 +1146,8 @@ export interface HubContextValue {
   setNewModalOpen: (
     open: boolean,
     targetPane?: PaneTarget,
-    initialAgentId?: string | null
+    initialAgentId?: string | null,
+    initialTab?: NewModalTab
   ) => void;
   setAgentsModalOpen: (open: boolean, initialAgentId?: string | null) => void;
   setApprovalCenterOpen: (open: boolean) => void;
@@ -1027,6 +1160,15 @@ export interface HubContextValue {
   addAgent: (payload: AgentUpsertPayload) => Promise<AgentInfo>;
   updateAgent: (agentId: string, payload: AgentUpsertPayload) => Promise<AgentInfo>;
   deleteAgent: (agentId: string) => Promise<void>;
+  fetchAgentHistory: (
+    agentId: string,
+    opts?: { cwd?: string; cursor?: string }
+  ) => Promise<ListHistoricalSessionsResponse>;
+  loadHistoricalSession: (
+    payload: LoadHistoricalSessionPayload,
+    targetPane?: PaneTarget
+  ) => Promise<SessionSnapshot>;
+  deleteHistoricalSession: (agentId: string, sessionId: string) => Promise<void>;
   createSession: (
     agentId: string,
     cwd: string,
@@ -1245,13 +1387,15 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     (
       open: boolean,
       targetPane: PaneTarget = "primary",
-      initialAgentId?: string | null
+      initialAgentId?: string | null,
+      initialTab: NewModalTab = "new"
     ) => {
       dispatch({
         type: "SET_NEW_MODAL_OPEN",
         open,
         targetPane,
         initialAgentId,
+        initialTab,
       });
     },
     []
@@ -1370,6 +1514,71 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     [refreshAgents]
   );
 
+  const fetchAgentHistory = useCallback(
+    async (agentId: string, opts?: { cwd?: string; cursor?: string }) => {
+      const params = new URLSearchParams();
+      if (opts?.cwd && opts.cwd.trim()) {
+        params.set("cwd", opts.cwd.trim());
+      }
+      if (opts?.cursor && opts.cursor.trim()) {
+        params.set("cursor", opts.cursor.trim());
+      }
+      const qs = params.toString();
+      const url = `/api/agents/${encodeURIComponent(agentId)}/history${qs ? `?${qs}` : ""}`;
+      const res = await fetch(url);
+      const body = (await res.json().catch(() => ({}))) as ListHistoricalSessionsResponse & {
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(body.error ?? `Failed to list historical sessions (${res.status})`);
+      }
+      return body;
+    },
+    []
+  );
+
+  const loadHistoricalSession = useCallback(
+    async (payload: LoadHistoricalSessionPayload, targetPane: PaneTarget = "primary") => {
+      const res = await fetch("/api/sessions/load", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const body = (await res.json().catch(() => ({}))) as SessionSnapshot & { error?: string };
+      if (!res.ok) {
+        throw new Error(body.error ?? `Failed to load historical session (${res.status})`);
+      }
+      addRecentCwd(payload.cwd);
+      dispatch({
+        type: "WS_EVENT",
+        envelope: {
+          type: "session_created",
+          tab_id: body.tab_id,
+          parent_tab_id: body.parent_tab_id,
+          timestamp: Date.now(),
+          payload: body,
+        },
+      });
+      dispatch({ type: "SELECT_TAB", tabId: body.tab_id, pane: targetPane });
+      if (!hydratedTabsRef.current.has(body.tab_id)) {
+        void hydrateTabEvents(body.tab_id);
+      }
+      return body;
+    },
+    [addRecentCwd, hydrateTabEvents]
+  );
+
+  const deleteHistoricalSession = useCallback(async (agentId: string, sessionId: string) => {
+    const res = await fetch(
+      `/api/agents/${encodeURIComponent(agentId)}/history/${encodeURIComponent(sessionId)}`,
+      { method: "DELETE" }
+    );
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    if (!res.ok) {
+      throw new Error(body.error ?? `Failed to delete historical session (${res.status})`);
+    }
+  }, []);
+
   const createSession = useCallback(
     async (agentId: string, cwd: string, targetPane: PaneTarget = "primary") => {
       const res = await fetch("/api/sessions", {
@@ -1382,7 +1591,6 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         throw new Error(body.error ?? `Failed to create session (${res.status})`);
       }
       addRecentCwd(cwd);
-      hydratedTabsRef.current.add(body.tab_id);
       dispatch({
         type: "WS_EVENT",
         envelope: {
@@ -1394,9 +1602,12 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         },
       });
       dispatch({ type: "SELECT_TAB", tabId: body.tab_id, pane: targetPane });
+      if (!hydratedTabsRef.current.has(body.tab_id)) {
+        void hydrateTabEvents(body.tab_id);
+      }
       return body;
     },
-    [addRecentCwd]
+    [addRecentCwd, hydrateTabEvents]
   );
 
   const sendPrompt = useCallback(async (tabId: string, text: string) => {
@@ -1584,6 +1795,9 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         addAgent,
         updateAgent,
         deleteAgent,
+        fetchAgentHistory,
+        loadHistoricalSession,
+        deleteHistoricalSession,
         createSession,
         sendPrompt,
         setConfigOption,

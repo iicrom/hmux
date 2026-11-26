@@ -26,6 +26,35 @@ pub enum TabStatus {
     Closed,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionOrigin {
+    #[default]
+    New,
+    Loaded,
+    Resumed,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRestoreMode {
+    /// Prefer `session/load` (with history replay), falling back to `session/resume` if needed.
+    #[default]
+    Auto,
+    /// Require `session/load` (with history replay).
+    Load,
+    /// Require `session/resume` (without history replay).
+    Resume,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentSessionCapabilities {
+    pub load_session: bool,
+    pub list_sessions: bool,
+    pub resume_session: bool,
+    pub delete_session: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionCost {
     pub amount: f64,
@@ -54,6 +83,14 @@ pub struct SessionSnapshot {
     pub agent_name: String,
     pub cwd: PathBuf,
     pub acp_session_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub origin: SessionOrigin,
+    #[serde(default)]
+    pub session_capabilities: AgentSessionCapabilities,
     pub depth: u8,
     pub call_stack: Vec<String>,
     pub collaboration_enabled: bool,
@@ -122,6 +159,41 @@ impl WsEnvelope {
 pub struct CreateSessionRequest {
     pub agent_id: String,
     pub cwd: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoadHistoricalSessionRequest {
+    pub agent_id: String,
+    pub session_id: String,
+    pub cwd: PathBuf,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub mode: SessionRestoreMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoricalSessionItem {
+    pub session_id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub cwd: PathBuf,
+    pub title: Option<String>,
+    pub updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_directories: Vec<PathBuf>,
+    pub active_tab_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListHistoricalSessionsResponse {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub capabilities: AgentSessionCapabilities,
+    pub sessions: Vec<HistoricalSessionItem>,
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

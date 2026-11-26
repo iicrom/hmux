@@ -1,5 +1,6 @@
 use crate::acp::client::{
-    AgentCommand, SessionCallbacks, SessionInitInfo, SessionLaunchParams, TurnEvent, TurnObserver,
+    AgentCommand, SessionCallbacks, SessionInitInfo, SessionLaunchParams, SessionStartMode,
+    TurnEvent, TurnObserver, delete_acp_agent_session, query_acp_agent_sessions,
     start_acp_session,
 };
 use crate::acp::process::{AgentProcessSpec, terminate_process_tree};
@@ -8,26 +9,37 @@ use crate::config::{
 };
 use crate::discovery::discover_system_proxy_env;
 use crate::protocol::{
-    ElicitationDecisionRequest, InternalAgentSummary, InternalDelegateStreamItem,
-    PermissionDecisionRequest, SessionCost, SessionSnapshot, TabStatus, TokenUsageBreakdown,
-    WsEnvelope, WsEventType,
+    AgentSessionCapabilities, ElicitationDecisionRequest, HistoricalSessionItem,
+    InternalAgentSummary, InternalDelegateStreamItem, ListHistoricalSessionsResponse,
+    LoadHistoricalSessionRequest, PermissionDecisionRequest, SessionCost, SessionOrigin,
+    SessionSnapshot, TabStatus, TokenUsageBreakdown, WsEnvelope, WsEventType,
 };
 use agent_client_protocol::v1::schema::{
     AvailableCommand, CompleteElicitationNotification, CreateElicitationRequest,
     CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction, PermissionOptionId,
     RequestPermissionOutcome, RequestPermissionRequest, SelectedPermissionOutcome,
-    SessionConfigOption, SessionConfigOptionValue, SessionNotification,
+    SessionConfigOption, SessionConfigOptionValue,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Child;
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc, oneshot};
 
-const MAX_EVENT_HISTORY_PER_TAB: usize = 2000;
+const MAX_EVENT_HISTORY_PER_TAB: usize = 10_000;
+
+fn paths_equivalent(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
 
 struct PendingPermission {
     tab_id: String,
@@ -47,6 +59,10 @@ struct SessionNode {
     agent_name: String,
     cwd: PathBuf,
     acp_session_id: Option<String>,
+    title: Option<String>,
+    updated_at: Option<String>,
+    origin: SessionOrigin,
+    session_capabilities: AgentSessionCapabilities,
     depth: u8,
     call_stack: Vec<String>,
     session_token: String,
@@ -77,6 +93,10 @@ impl SessionNode {
             agent_name: self.agent_name.clone(),
             cwd: self.cwd.clone(),
             acp_session_id: self.acp_session_id.clone(),
+            title: self.title.clone(),
+            updated_at: self.updated_at.clone(),
+            origin: self.origin,
+            session_capabilities: self.session_capabilities.clone(),
             depth: self.depth,
             call_stack: self.call_stack.clone(),
             collaboration_enabled: self.collaboration.enabled,
@@ -113,6 +133,8 @@ enum ManagerCallbackMsg {
         tab_id: String,
         acp_session_id: String,
         config_options: Vec<SessionConfigOption>,
+        origin: SessionOrigin,
+        capabilities: AgentSessionCapabilities,
     },
     Status {
         tab_id: String,
@@ -189,11 +211,15 @@ impl SessionManager {
                 tab_id,
                 acp_session_id,
                 config_options,
+                origin,
+                capabilities,
             } => {
                 let mut sessions = self.sessions.write().await;
                 if let Some(node) = sessions.get_mut(&tab_id) {
                     node.acp_session_id = Some(acp_session_id);
                     node.config_options = config_options;
+                    node.origin = origin;
+                    node.session_capabilities = capabilities;
                     if node.status == TabStatus::Starting {
                         node.status = TabStatus::Idle;
                     }
@@ -209,6 +235,10 @@ impl SessionManager {
                 let (
                     parent_tab_id,
                     acp_session_id,
+                    title,
+                    updated_at,
+                    origin,
+                    session_capabilities,
                     context_used,
                     context_window,
                     token_usage,
@@ -235,6 +265,10 @@ impl SessionManager {
                         (
                             node.parent_tab_id.clone(),
                             node.acp_session_id.clone(),
+                            node.title.clone(),
+                            node.updated_at.clone(),
+                            node.origin,
+                            node.session_capabilities.clone(),
                             node.context_used,
                             node.context_window,
                             node.token_usage.clone(),
@@ -252,6 +286,10 @@ impl SessionManager {
                     json!({
                         "status": status,
                         "acp_session_id": acp_session_id,
+                        "title": title,
+                        "updated_at": updated_at,
+                        "origin": origin,
+                        "session_capabilities": session_capabilities,
                         "error_message": error,
                         "stop_reason": stop_reason,
                         "context_used": context_used,
@@ -299,6 +337,26 @@ impl SessionManager {
                                 )
                             {
                                 node.available_commands = cmds;
+                            } else if update_kind == Some("session_info_update") {
+                                if let Some(title_val) = update.get("title") {
+                                    if title_val.is_null() {
+                                        node.title = None;
+                                    } else if let Some(s) = title_val.as_str() {
+                                        let trimmed = s.trim();
+                                        node.title = if trimmed.is_empty() {
+                                            None
+                                        } else {
+                                            Some(trimmed.to_string())
+                                        };
+                                    }
+                                }
+                                if let Some(upd_val) = update.get("updatedAt") {
+                                    if upd_val.is_null() {
+                                        node.updated_at = None;
+                                    } else if let Some(s) = upd_val.as_str() {
+                                        node.updated_at = Some(s.to_string());
+                                    }
+                                }
                             }
                         }
                         node.parent_tab_id.clone()
@@ -623,6 +681,268 @@ impl SessionManager {
         let _ = self.ws_tx.send(envelope);
     }
 
+    fn build_standalone_agent_process_spec(
+        &self,
+        agent: &AgentDefinition,
+        preferred_cwd: Option<&Path>,
+    ) -> AgentProcessSpec {
+        let mut env = discover_system_proxy_env();
+        for (k, v) in &agent.env {
+            env.insert(k.clone(), v.clone());
+        }
+        let spawn_cwd = preferred_cwd
+            .filter(|p| p.is_absolute() && p.is_dir())
+            .map(Path::to_path_buf)
+            .or_else(dirs::home_dir)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("/"));
+
+        AgentProcessSpec {
+            agent_id: agent.id.clone(),
+            command: agent.command.clone(),
+            args: agent.args.clone(),
+            env,
+            cwd: spawn_cwd,
+        }
+    }
+
+    async fn find_active_cmd_tx_for_agent(&self, agent_id: &str) -> Option<mpsc::Sender<AgentCommand>> {
+        let sessions = self.sessions.read().await;
+        sessions
+            .values()
+            .find(|n| {
+                n.agent_id == agent_id
+                    && n.acp_session_id.is_some()
+                    && !matches!(
+                        n.status,
+                        TabStatus::Starting | TabStatus::Error | TabStatus::Closed
+                    )
+            })
+            .and_then(|n| n.cmd_tx.clone())
+    }
+
+    /// List historical sessions for an ACP agent via `session/list` (reusing a live connection if
+    /// available, or spawning a short-lived ACP subprocess otherwise).
+    pub async fn list_historical_sessions(
+        &self,
+        agent_id: &str,
+        cwd: Option<PathBuf>,
+        cursor: Option<String>,
+    ) -> Result<ListHistoricalSessionsResponse> {
+        let agent = {
+            let cfg = self.config.read().await;
+            cfg.find_agent(agent_id)
+                .cloned()
+                .with_context(|| format!("Unknown agent '{agent_id}'"))?
+        };
+
+        if let Some(ref p) = cwd
+            && !p.is_absolute()
+        {
+            bail!(
+                "Working directory '{}' must be an absolute path",
+                p.display()
+            );
+        }
+
+        let clean_cursor = cursor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let mut reused_result = None;
+        if let Some(cmd_tx) = self.find_active_cmd_tx_for_agent(agent_id).await {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if cmd_tx
+                .send(AgentCommand::ListSessions {
+                    cwd: cwd.clone(),
+                    cursor: clean_cursor.clone(),
+                    reply: reply_tx,
+                })
+                .await
+                .is_ok()
+                && let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(8), reply_rx).await
+            {
+                reused_result = Some(res);
+            }
+        }
+
+        let (capabilities, list_resp) = match reused_result {
+            Some(Ok(pair)) => pair,
+            Some(Err(err_msg)) => bail!("{err_msg}"),
+            None => {
+                let spec = self.build_standalone_agent_process_spec(&agent, cwd.as_deref());
+                query_acp_agent_sessions(spec, cwd.clone(), clean_cursor).await?
+            }
+        };
+
+        let active_by_acp_id: HashMap<String, String> = {
+            let sessions = self.sessions.read().await;
+            sessions
+                .values()
+                .filter(|n| {
+                    n.agent_id == agent.id
+                        && n.parent_tab_id.is_none()
+                        && !matches!(n.status, TabStatus::Closed | TabStatus::Error)
+                })
+                .filter_map(|n| {
+                    n.acp_session_id
+                        .as_ref()
+                        .map(|sid| (sid.clone(), n.tab_id.clone()))
+                })
+                .collect()
+        };
+
+        let mut items: Vec<HistoricalSessionItem> = list_resp
+            .sessions
+            .into_iter()
+            .filter(|info| match &cwd {
+                Some(filter_cwd) => paths_equivalent(&info.cwd, filter_cwd),
+                None => true,
+            })
+            .map(|info| {
+                let sid = info.session_id.to_string();
+                let active_tab_id = active_by_acp_id.get(&sid).cloned();
+                HistoricalSessionItem {
+                    session_id: sid,
+                    agent_id: agent.id.clone(),
+                    agent_name: agent.name.clone(),
+                    cwd: info.cwd,
+                    title: info.title,
+                    updated_at: info.updated_at,
+                    additional_directories: info.additional_directories,
+                    active_tab_id,
+                }
+            })
+            .collect();
+
+        if list_resp.next_cursor.is_none() {
+            items.sort_by(|a, b| match (&b.updated_at, &a.updated_at) {
+                (Some(bu), Some(au)) => bu.cmp(au),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            });
+        }
+
+        Ok(ListHistoricalSessionsResponse {
+            agent_id: agent.id,
+            agent_name: agent.name,
+            capabilities,
+            sessions: items,
+            next_cursor: list_resp.next_cursor,
+        })
+    }
+
+    /// Delete a historical session from an ACP agent via `session/delete`.
+    pub async fn delete_historical_session(&self, agent_id: &str, session_id: &str) -> Result<()> {
+        let trimmed_sid = session_id.trim();
+        if trimmed_sid.is_empty() {
+            bail!("session_id cannot be empty");
+        }
+
+        let agent = {
+            let cfg = self.config.read().await;
+            cfg.find_agent(agent_id)
+                .cloned()
+                .with_context(|| format!("Unknown agent '{agent_id}'"))?
+        };
+
+        {
+            let sessions = self.sessions.read().await;
+            if sessions.values().any(|n| {
+                n.agent_id == agent_id
+                    && n.acp_session_id.as_deref() == Some(trimmed_sid)
+                    && n.status != TabStatus::Closed
+            }) {
+                bail!(
+                    "Session '{trimmed_sid}' is currently open in an active tab; close the tab first"
+                );
+            }
+        }
+
+        if let Some(cmd_tx) = self.find_active_cmd_tx_for_agent(agent_id).await {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if cmd_tx
+                .send(AgentCommand::DeleteSession {
+                    session_id: trimmed_sid.to_string(),
+                    reply: reply_tx,
+                })
+                .await
+                .is_ok()
+                && let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(8), reply_rx).await
+            {
+                return res.map_err(|err_msg| anyhow::anyhow!("{err_msg}"));
+            }
+        }
+
+        let spec = self.build_standalone_agent_process_spec(&agent, None);
+        delete_acp_agent_session(spec, trimmed_sid.to_string()).await
+    }
+
+    /// Load or resume an existing historical ACP root session (`depth = 0`).
+    /// If the exact `(agent_id, session_id)` is already open in an active tab, returns that tab snapshot.
+    pub async fn load_historical_session(
+        self: &Arc<Self>,
+        req: LoadHistoricalSessionRequest,
+    ) -> Result<SessionSnapshot> {
+        let session_id = req.session_id.trim().to_string();
+        if session_id.is_empty() {
+            bail!("session_id cannot be empty");
+        }
+        if !req.cwd.is_absolute() {
+            bail!(
+                "Working directory '{}' must be an absolute path",
+                req.cwd.display()
+            );
+        }
+        if !req.cwd.exists() || !req.cwd.is_dir() {
+            bail!(
+                "Working directory '{}' does not exist or is not a directory",
+                req.cwd.display()
+            );
+        }
+
+        // Prevent duplicate live tabs for the exact same ACP session ID.
+        {
+            let sessions = self.sessions.read().await;
+            if let Some(existing) = sessions.values().find(|n| {
+                n.agent_id == req.agent_id
+                    && n.parent_tab_id.is_none()
+                    && n.acp_session_id.as_deref() == Some(session_id.as_str())
+                    && !matches!(n.status, TabStatus::Closed | TabStatus::Error)
+            }) {
+                return Ok(existing.snapshot());
+            }
+        }
+
+        let collaboration = load_project_collaboration(&req.cwd)?;
+        let initial_title = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        self.create_session_internal(
+            &req.agent_id,
+            req.cwd,
+            SessionStartMode::Restore {
+                session_id,
+                mode: req.mode,
+            },
+            initial_title,
+            req.updated_at,
+            None,
+            0,
+            vec![],
+            collaboration,
+            None,
+        )
+        .await
+    }
+
     /// Create a new root (`depth = 0`) session.
     pub async fn create_root_session(
         self: &Arc<Self>,
@@ -642,14 +962,29 @@ impl SessionManager {
             );
         }
         let collaboration = load_project_collaboration(&cwd)?;
-        self.create_session_internal(agent_id, cwd, None, 0, vec![], collaboration, None)
-            .await
+        self.create_session_internal(
+            agent_id,
+            cwd,
+            SessionStartMode::New,
+            None,
+            None,
+            None,
+            0,
+            vec![],
+            collaboration,
+            None,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn create_session_internal(
         self: &Arc<Self>,
         agent_id: &str,
         cwd: PathBuf,
+        start_mode: SessionStartMode,
+        initial_title: Option<String>,
+        initial_updated_at: Option<String>,
         parent_tab_id: Option<String>,
         depth: u8,
         parent_call_stack: Vec<String>,
@@ -691,6 +1026,17 @@ impl SessionManager {
         );
         env.insert("AGENT_HUB_CALL_STACK".to_string(), call_stack.join(","));
 
+        let (initial_acp_session_id, initial_origin, is_restore) = match &start_mode {
+            SessionStartMode::New => (None, SessionOrigin::New, false),
+            SessionStartMode::Restore { session_id, mode } => {
+                let origin = match mode {
+                    crate::protocol::SessionRestoreMode::Resume => SessionOrigin::Resumed,
+                    _ => SessionOrigin::Loaded,
+                };
+                (Some(session_id.clone()), origin, true)
+            }
+        };
+
         let launch_params = SessionLaunchParams {
             tab_id: tab_id.clone(),
             process_spec: AgentProcessSpec {
@@ -701,6 +1047,7 @@ impl SessionManager {
                 cwd: cwd.clone(),
             },
             cwd: cwd.clone(),
+            start_mode,
             depth,
             max_depth: collaboration.max_depth,
             call_stack: call_stack.clone(),
@@ -718,6 +1065,7 @@ impl SessionManager {
         // and `pid`, `child`, `cmd_tx`, `close_notify` are owned by `SessionNode` from the start.
         let handle = start_acp_session(launch_params, callbacks).await?;
         let mut init_rx = handle.init_rx;
+        let ready_tx = handle.ready_tx;
 
         let node = SessionNode {
             tab_id: tab_id.clone(),
@@ -726,7 +1074,11 @@ impl SessionManager {
             agent_id: agent.id.clone(),
             agent_name: agent.name.clone(),
             cwd,
-            acp_session_id: None,
+            acp_session_id: initial_acp_session_id,
+            title: initial_title,
+            updated_at: initial_updated_at,
+            origin: initial_origin,
+            session_capabilities: AgentSessionCapabilities::default(),
             depth,
             call_stack,
             session_token: session_token.clone(),
@@ -770,20 +1122,26 @@ impl SessionManager {
         ))
         .await;
 
-        // Step 2: Wait up to a short initial grace window for fast ACP agents (e.g. mock agents
-        // or fast local binaries). If the agent takes longer (e.g. `agy acp` booting its language
-        // server), return the `Starting` snapshot immediately for root sessions so the UI modal
-        // never hangs, while the ACP handshake completes asynchronously in the background.
-        let wait_budget = if depth == 0 {
-            Duration::from_millis(600)
-        } else {
+        // Release the ACP handshake/replay gate now that `SessionNode` and `SessionCreated` are committed.
+        let _ = ready_tx.send(());
+
+        // Step 2: Wait up to a short initial grace window for fast ACP agents. If the agent takes
+        // longer (e.g. booting its language server or replaying a huge history), return `Starting`
+        // immediately for root sessions so the UI never hangs while replay streams over WebSocket.
+        let wait_budget = if depth > 0 {
             Duration::from_secs(45)
+        } else if is_restore {
+            Duration::from_millis(1500)
+        } else {
+            Duration::from_millis(600)
         };
 
         match tokio::time::timeout(wait_budget, &mut init_rx).await {
             Ok(Ok(Ok(SessionInitInfo {
                 acp_session_id,
                 config_options,
+                origin,
+                capabilities,
             }))) => {
                 let snapshot = {
                     let mut sessions = self.sessions.write().await;
@@ -792,6 +1150,8 @@ impl SessionManager {
                         .context("Session disappeared during startup")?;
                     node.acp_session_id = Some(acp_session_id);
                     node.config_options = config_options;
+                    node.origin = origin;
+                    node.session_capabilities = capabilities;
                     if node.status == TabStatus::Starting {
                         node.status = TabStatus::Idle;
                     }
@@ -820,11 +1180,15 @@ impl SessionManager {
                         Ok(Ok(SessionInitInfo {
                             acp_session_id,
                             config_options,
+                            origin,
+                            capabilities,
                         })) => {
                             let mut sessions = mgr.sessions.write().await;
                             if let Some(node) = sessions.get_mut(&tab_bg) {
                                 node.acp_session_id = Some(acp_session_id);
                                 node.config_options = config_options;
+                                node.origin = origin;
+                                node.session_capabilities = capabilities;
                                 if node.status == TabStatus::Starting {
                                     node.status = TabStatus::Idle;
                                 }
@@ -899,15 +1263,36 @@ impl SessionManager {
 
     /// Send a prompt turn to an existing Idle or Starting session (non-blocking for REST clients).
     pub async fn send_prompt(self: &Arc<Self>, tab_id: &str, text: String) -> Result<()> {
-        let cmd_tx = {
+        let (cmd_tx, parent_tab_id) = {
             let sessions = self.sessions.read().await;
             let node = sessions
                 .get(tab_id)
                 .with_context(|| format!("Session '{tab_id}' not found"))?;
-            node.cmd_tx
+            let tx = node
+                .cmd_tx
                 .clone()
-                .context("Session command channel not ready")?
+                .context("Session command channel not ready")?;
+            (tx, node.parent_tab_id.clone())
         };
+
+        let prompt_msg_id = format!("hmux-user-{}", uuid::Uuid::new_v4());
+        self.emit_event(WsEnvelope::new(
+            WsEventType::SessionUpdate,
+            tab_id.to_string(),
+            parent_tab_id,
+            json!({
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": prompt_msg_id,
+                    "_hmuxLocalPrompt": true,
+                    "content": {
+                        "type": "text",
+                        "text": text.clone(),
+                    }
+                }
+            }),
+        ))
+        .await;
 
         let (reply_tx, _reply_rx) = oneshot::channel();
         cmd_tx
@@ -1520,6 +1905,9 @@ impl SessionManager {
                 .create_session_internal(
                     &target_agent_id,
                     parent_cwd,
+                    SessionStartMode::New,
+                    None,
+                    None,
                     Some(parent_tab_id.clone()),
                     parent_depth + 1,
                     parent_call_stack,
@@ -1639,6 +2027,8 @@ impl SessionCallbacks for ManagerCallbacks {
         tab_id: &str,
         acp_session_id: String,
         config_options: Vec<SessionConfigOption>,
+        origin: SessionOrigin,
+        capabilities: AgentSessionCapabilities,
     ) {
         let _ = self
             .manager
@@ -1647,6 +2037,8 @@ impl SessionCallbacks for ManagerCallbacks {
                 tab_id: tab_id.to_string(),
                 acp_session_id,
                 config_options,
+                origin,
+                capabilities,
             });
     }
 
@@ -1667,7 +2059,7 @@ impl SessionCallbacks for ManagerCallbacks {
         });
     }
 
-    fn on_session_update(&self, tab_id: &str, _notif: &SessionNotification, raw_json: Value) {
+    fn on_session_update(&self, tab_id: &str, raw_json: Value) {
         let _ = self
             .manager
             .callback_tx
