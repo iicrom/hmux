@@ -39,6 +39,19 @@ html.light {
   --diff-del-bg: rgba(244, 63, 94, 0.14);
   --diff-del-text: #9f1239;
 
+  --thought-bg: rgba(248, 250, 252, 0.85);
+  --thought-bg-hover: rgba(241, 245, 249, 0.95);
+  --thought-bg-open: #f8fafc;
+  --thought-bg-streaming: rgba(139, 92, 246, 0.045);
+  --thought-border: rgba(148, 163, 184, 0.36);
+  --thought-border-hover: rgba(100, 116, 139, 0.45);
+  --thought-border-streaming: rgba(124, 58, 237, 0.38);
+  --thought-rail: rgba(124, 58, 237, 0.32);
+  --thought-badge-bg: rgba(124, 58, 237, 0.1);
+  --thought-badge-text: #6d28d9;
+  --thought-shimmer-base: #5b21b6;
+  --thought-shimmer-peak: #a78bfa;
+
   --shadow-card: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
   --shadow-float: 0 12px 32px -4px rgba(15, 23, 42, 0.16), 0 4px 12px -2px rgba(15, 23, 42, 0.08);
   --selection-bg: rgba(79, 70, 229, 0.24);
@@ -82,6 +95,19 @@ html.dark {
   --diff-add-text: #6ee7b7;
   --diff-del-bg: rgba(244, 63, 94, 0.16);
   --diff-del-text: #fda4af;
+
+  --thought-bg: rgba(15, 22, 38, 0.68);
+  --thought-bg-hover: rgba(23, 32, 51, 0.86);
+  --thought-bg-open: rgba(15, 22, 38, 0.92);
+  --thought-bg-streaming: rgba(139, 92, 246, 0.075);
+  --thought-border: rgba(56, 73, 107, 0.48);
+  --thought-border-hover: rgba(99, 102, 241, 0.42);
+  --thought-border-streaming: rgba(167, 139, 250, 0.42);
+  --thought-rail: rgba(167, 139, 250, 0.32);
+  --thought-badge-bg: rgba(139, 92, 246, 0.16);
+  --thought-badge-text: #c4b5fd;
+  --thought-shimmer-base: #a78bfa;
+  --thought-shimmer-peak: #f5f3ff;
 
   --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.35);
   --shadow-float: 0 20px 45px -10px rgba(0, 0, 0, 0.65), 0 8px 18px -6px rgba(0, 0, 0, 0.45);
@@ -343,4 +369,113 @@ html.dark {
   border: 0;
   border-top: 1px solid var(--border-subtle);
   margin: 0.85rem 0;
+}
+
+/* Thinking / Reasoning Card Styling */
+@keyframes hmux-thought-shimmer {
+  0% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: -100% 50%;
+  }
+}
+
+.hmux-thinking-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    var(--thought-shimmer-base) 0%,
+    var(--thought-shimmer-base) 36%,
+    var(--thought-shimmer-peak) 50%,
+    var(--thought-shimmer-base) 64%,
+    var(--thought-shimmer-base) 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: hmux-thought-shimmer 2.2s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hmux-thinking-shimmer {
+    animation: none;
+    background-image: none;
+    color: var(--thought-badge-text);
+  }
+}
+
+.hmux-thought-card {
+  background-color: var(--thought-bg);
+  border-color: var(--thought-border);
+  transition:
+    background-color 160ms ease,
+    border-color 160ms ease,
+    box-shadow 160ms ease;
+}
+
+.hmux-thought-card:hover {
+  background-color: var(--thought-bg-hover);
+  border-color: var(--thought-border-hover);
+}
+
+.hmux-thought-card[data-open="true"] {
+  background-color: var(--thought-bg-open);
+}
+
+.hmux-thought-card[data-streaming="true"] {
+  background-color: var(--thought-bg-streaming);
+  border-color: var(--thought-border-streaming);
+}
+
+.hmux-thought-markdown {
+  color: var(--text-secondary);
+  font-size: 0.785rem;
+  line-height: 1.66;
+}
+
+.hmux-thought-markdown p {
+  margin: 0.35rem 0;
+}
+
+.hmux-thought-markdown ul,
+.hmux-thought-markdown ol {
+  margin: 0.35rem 0;
+  padding-left: 1.25rem;
+}
+
+.hmux-thought-markdown li {
+  margin: 0.15rem 0;
+}
+
+.hmux-thought-markdown h1,
+.hmux-thought-markdown h2,
+.hmux-thought-markdown h3,
+.hmux-thought-markdown h4 {
+  font-size: 0.83rem;
+  font-weight: 600;
+  margin-top: 0.65rem;
+  margin-bottom: 0.25rem;
+  border-bottom: 0;
+  padding-bottom: 0;
+  color: var(--text-primary);
+}
+
+.hmux-thought-markdown h1:first-child,
+.hmux-thought-markdown h2:first-child,
+.hmux-thought-markdown h3:first-child,
+.hmux-thought-markdown h4:first-child {
+  margin-top: 0;
+}
+
+.hmux-thought-markdown strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.hmux-thought-markdown blockquote {
+  margin: 0.45rem 0;
+  padding-left: 0.7rem;
+  border-left: 2px solid var(--thought-rail);
+  color: var(--text-muted);
 }

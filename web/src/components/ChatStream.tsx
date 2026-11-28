@@ -11,6 +11,8 @@ import remarkGfm from "remark-gfm";
 import { useHub } from "../store/hubStore";
 import type { PlanEntry, SessionSnapshot, TimelineItem } from "../types/protocol";
 import {
+  IconArrowUp,
+  IconBrain,
   IconCheck,
   IconChevronDown,
   IconChevronRight,
@@ -188,33 +190,275 @@ const AssistantBubble = memo<{ text: string }>(({ text }) => (
 ));
 AssistantBubble.displayName = "AssistantBubble";
 
-const ThoughtBlock = memo<{ text: string }>(({ text }) => {
+function stripInlineMarkdown(line: string): string {
+  return line
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^>\s*/, "")
+    .replace(/^[-*+]\s+\[[ xX]\]\s+/, "")
+    .replace(/^[-*+]\s+/, "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/(\*\*|__)(.*?)\1/g, "$2")
+    .replace(/(\*|_)(.*?)\1/g, "$2")
+    .replace(/~~(.*?)~~/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractThoughtPreview(text: string, pickLatest: boolean): string {
+  const lines = text.split("\n");
+  if (pickLatest) {
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const raw = lines[i].trim();
+      if (!raw || raw.startsWith("```") || /^[-*_]{3,}$/.test(raw)) continue;
+      const cleaned = stripInlineMarkdown(raw);
+      if (cleaned) return cleaned.slice(0, 96);
+    }
+    return "";
+  }
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i].trim();
+    if (!raw || raw.startsWith("```") || /^[-*_]{3,}$/.test(raw)) continue;
+    const cleaned = stripInlineMarkdown(raw);
+    if (cleaned) return cleaned.slice(0, 96);
+  }
+  return "";
+}
+
+function formatThoughtDuration(ms: number): string {
+  if (ms < 10_000) {
+    return `${(ms / 1000).toFixed(1)}s`;
+  }
+  if (ms < 60_000) {
+    return `${Math.round(ms / 1000)}s`;
+  }
+  const mins = Math.floor(ms / 60_000);
+  const secs = Math.round((ms % 60_000) / 1000);
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+function formatThoughtLength(charCount: number): string {
+  if (charCount >= 1000) {
+    return `${(charCount / 1000).toFixed(1)}k 字`;
+  }
+  return `${charCount} 字`;
+}
+
+const ThoughtBlock = memo<{
+  text: string;
+  timestamp: number;
+  updatedAt?: number;
+  endedAt?: number;
+  isStreaming: boolean;
+}>(({ text, timestamp, updatedAt, endedAt, isStreaming }) => {
   const [open, setOpen] = useState(false);
-  const preview = text.trim().split("\n")[0]?.slice(0, 75) ?? "";
+  const [expandedHeight, setExpandedHeight] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [liveNow, setLiveNow] = useState(() => Date.now());
+  const bodyScrollRef = useRef<HTMLDivElement | null>(null);
+  const stickThoughtBottomRef = useRef(true);
+
+  useEffect(() => {
+    if (!isStreaming) return;
+    setLiveNow(Date.now());
+    const timer = window.setInterval(() => {
+      setLiveNow(Date.now());
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [isStreaming]);
+
+  useEffect(() => {
+    if (!open || !isStreaming || expandedHeight) return;
+    const el = bodyScrollRef.current;
+    if (el && stickThoughtBottomRef.current && !hasActiveSelectionIn(el)) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [text, open, isStreaming, expandedHeight]);
+
+  const handleBodyScroll = () => {
+    const el = bodyScrollRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickThoughtBottomRef.current = dist <= 28;
+  };
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // ignore
+    }
+  };
+
+  const preview = extractThoughtPreview(text, isStreaming);
+  const lineCount = text.trim() ? text.trim().split("\n").length : 0;
+  const isLongThought = lineCount > 14 || text.length > 680;
+
+  const endRefTs = endedAt ?? updatedAt;
+  const settledDurationMs =
+    !isStreaming && endRefTs !== undefined && endRefTs > timestamp
+      ? endRefTs - timestamp
+      : 0;
+  const liveDurationMs = isStreaming ? Math.max(0, liveNow - timestamp) : 0;
+  const durationLabel = isStreaming
+    ? liveDurationMs >= 300 && liveDurationMs < 3_600_000
+      ? formatThoughtDuration(liveDurationMs)
+      : null
+    : settledDurationMs >= 1000 && settledDurationMs < 3_600_000
+      ? formatThoughtDuration(settledDurationMs)
+      : null;
 
   return (
-    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel-alt)] text-xs">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full select-none items-center justify-between gap-2 px-3.5 py-2 text-left text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
-      >
-        <div className="flex min-w-0 items-center gap-2">
-          {open ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
-          <span className="font-medium text-[var(--text-secondary)]">思考推理过程</span>
-          {!open && preview && (
-            <span className="truncate text-[11px] text-[var(--text-muted)] opacity-80">
-              — {preview}
+    <div
+      data-open={open ? "true" : "false"}
+      data-streaming={isStreaming ? "true" : "false"}
+      className="hmux-thought-card group/thought max-w-4xl overflow-hidden rounded-xl border text-xs"
+    >
+      <div className="flex items-center justify-between gap-2 pr-2.5">
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          className="flex min-w-0 flex-1 cursor-pointer select-none items-center gap-2.5 py-2 pl-3 pr-1 text-left transition-colors"
+        >
+          {/* Brain Badge */}
+          <span
+            style={{
+              backgroundColor: "var(--thought-badge-bg)",
+              color: "var(--thought-badge-text)",
+            }}
+            className="relative flex h-5 w-5 shrink-0 items-center justify-center rounded-md"
+          >
+            {isStreaming && (
+              <span className="absolute inset-0 animate-ping rounded-md bg-violet-400/30" />
+            )}
+            <IconBrain size={12} className="relative" />
+          </span>
+
+          {/* Title & Optional Duration */}
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span
+              className={`shrink-0 font-medium ${
+                isStreaming
+                  ? "hmux-thinking-shimmer font-semibold"
+                  : "text-[var(--text-secondary)] group-hover/thought:text-[var(--text-primary)]"
+              }`}
+            >
+              {isStreaming ? "思考中…" : "思考过程"}
             </span>
-          )}
+
+            {durationLabel && (
+              <span className="shrink-0 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-1.5 py-px font-mono text-[10px] text-[var(--text-muted)]">
+                {durationLabel}
+              </span>
+            )}
+
+            {!open && preview && (
+              <>
+                <span className="shrink-0 text-[var(--border-strong)] select-none">·</span>
+                <span className="truncate text-[11.5px] text-[var(--text-muted)] transition-colors group-hover/thought:text-[var(--text-secondary)]">
+                  {preview}
+                </span>
+              </>
+            )}
+          </div>
+        </button>
+
+        {/* Right Metadata & Actions */}
+        <div className="flex shrink-0 select-none items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => void handleCopy()}
+            title="复制思考内容"
+            className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)] transition-all hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] ${
+              open || copied
+                ? "opacity-100"
+                : "opacity-0 group-hover/thought:opacity-100"
+            }`}
+          >
+            {copied ? (
+              <>
+                <IconCheck size={11} className="text-emerald-500" />
+                <span className="text-emerald-500">已复制</span>
+              </>
+            ) : (
+              <>
+                <IconCopy size={11} />
+                <span className="hidden sm:inline">复制</span>
+              </>
+            )}
+          </button>
+
+          <span className="hidden font-mono text-[10px] text-[var(--text-muted)] opacity-80 sm:inline">
+            {formatThoughtLength(text.length)}
+          </span>
+
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-hidden="true"
+            onClick={() => setOpen((v) => !v)}
+            className="cursor-pointer rounded p-0.5 text-[var(--text-muted)] transition-colors group-hover/thought:text-[var(--text-primary)]"
+          >
+            <IconChevronRight
+              size={13}
+              className={`transition-transform duration-200 ${open ? "rotate-90" : ""}`}
+            />
+          </button>
         </div>
-        <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
-          {text.length} chars
-        </span>
-      </button>
+      </div>
+
       {open && (
-        <div className="border-t border-[var(--border-subtle)] px-3.5 py-2.5 whitespace-pre-wrap leading-relaxed text-[var(--text-secondary)] select-text">
-          {text}
+        <div className="border-t border-[var(--border-subtle)]/80 px-3.5 py-2.5">
+          <div
+            ref={bodyScrollRef}
+            onScroll={handleBodyScroll}
+            className={`border-l-2 border-[var(--thought-rail)] pl-3.5 pr-1 ${
+              expandedHeight ? "" : "max-h-80 overflow-y-auto overscroll-contain"
+            }`}
+          >
+            <div className="markdown-body hmux-thought-markdown select-text">
+              <ReactMarkdown
+                remarkPlugins={REMARK_PLUGINS}
+                components={MARKDOWN_COMPONENTS}
+              >
+                {text}
+              </ReactMarkdown>
+            </div>
+          </div>
+
+          {isLongThought && (
+            <div className="mt-2 flex select-none items-center justify-between border-t border-[var(--border-subtle)]/60 pt-1.5 text-[11px] text-[var(--text-muted)]">
+              <button
+                type="button"
+                onClick={() => setExpandedHeight((v) => !v)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+              >
+                {expandedHeight ? (
+                  <>
+                    <IconChevronRight size={11} className="-rotate-90" />
+                    <span>恢复限高滚动</span>
+                  </>
+                ) : (
+                  <>
+                    <IconChevronDown size={11} />
+                    <span>展开完整高度 ({lineCount} 行)</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setOpen(false)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+              >
+                <IconArrowUp size={11} />
+                <span>收起思考</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -564,14 +808,25 @@ export const ChatStream: React.FC<{
         }}
         className="min-h-0 flex-1 space-y-3.5 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5"
       >
-        {items.map((item) => {
+        {items.map((item, idx) => {
           switch (item.kind) {
             case "user":
               return <UserBubble key={item.id} text={item.text} />;
             case "assistant":
               return <AssistantBubble key={item.id} text={item.text} />;
             case "thought":
-              return <ThoughtBlock key={item.id} text={item.text} />;
+              return (
+                <ThoughtBlock
+                  key={item.id}
+                  text={item.text}
+                  timestamp={item.timestamp}
+                  updatedAt={item.updatedAt}
+                  endedAt={item.endedAt}
+                  isStreaming={
+                    idx === items.length - 1 && session.status === "running"
+                  }
+                />
+              );
             case "tool":
               return (
                 <ToolCard

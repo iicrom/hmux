@@ -496,6 +496,8 @@ export type TimelineItem =
       kind: "thought";
       text: string;
       timestamp: number;
+      updatedAt?: number;
+      endedAt?: number;
       messageId?: string;
     }
   | {

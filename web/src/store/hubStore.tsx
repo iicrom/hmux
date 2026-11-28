@@ -214,6 +214,23 @@ function appendLog(
   };
 }
 
+function finalizeTrailingThought(
+  list: TimelineItem[],
+  endedAt: number
+): TimelineItem[] {
+  if (list.length === 0) return list;
+  const last = list[list.length - 1];
+  if (last.kind !== "thought" || last.endedAt !== undefined) {
+    return list;
+  }
+  const copy = [...list];
+  copy[copy.length - 1] = {
+    ...last,
+    endedAt: Math.max(endedAt, last.updatedAt ?? last.timestamp),
+  };
+  return copy;
+}
+
 function ensureSubagentTimelineItem(
   timelines: Record<string, TimelineItem[]>,
   parentTabId: string,
@@ -382,7 +399,17 @@ function applyWsEnvelope(
         p.status === "idle" || p.status === "error" || p.status === "closed"
           ? { ...state.activeUrlElicitations, [tab_id]: [] }
           : state.activeUrlElicitations;
-      return { ...state, sessions, activeUrlElicitations, logs };
+      let timelines = state.timelines;
+      if (p.status !== "running") {
+        const prevList = state.timelines[tab_id];
+        if (prevList && prevList.length > 0) {
+          const nextList = finalizeTrailingThought(prevList, timestamp);
+          if (nextList !== prevList) {
+            timelines = { ...state.timelines, [tab_id]: nextList };
+          }
+        }
+      }
+      return { ...state, sessions, timelines, activeUrlElicitations, logs };
     }
 
     case "session_update": {
@@ -474,15 +501,22 @@ function applyWsEnvelope(
           const msgId = typeof upd.messageId === "string" ? upd.messageId : undefined;
           if (text) {
             const last = list[list.length - 1];
-            const canMerge =
-              last &&
-              last.kind === "assistant" &&
-              (!last.messageId || !msgId || last.messageId === msgId);
-            if (canMerge) {
+            if (last && last.kind === "thought" && last.endedAt === undefined) {
               list[list.length - 1] = {
                 ...last,
-                text: last.text + text,
-                messageId: last.messageId ?? msgId,
+                endedAt: Math.max(timestamp, last.updatedAt ?? last.timestamp),
+              };
+            }
+            const currentLast = list[list.length - 1];
+            const canMerge =
+              currentLast &&
+              currentLast.kind === "assistant" &&
+              (!currentLast.messageId || !msgId || currentLast.messageId === msgId);
+            if (canMerge) {
+              list[list.length - 1] = {
+                ...currentLast,
+                text: currentLast.text + text,
+                messageId: currentLast.messageId ?? msgId,
               };
             } else {
               list.push({
@@ -511,6 +545,7 @@ function applyWsEnvelope(
               list[list.length - 1] = {
                 ...last,
                 text: last.text + text,
+                updatedAt: timestamp,
                 messageId: last.messageId ?? msgId,
               };
             } else {
@@ -519,6 +554,7 @@ function applyWsEnvelope(
                 kind: "thought",
                 text,
                 timestamp,
+                updatedAt: timestamp,
                 messageId: msgId,
               });
             }
@@ -533,6 +569,13 @@ function applyWsEnvelope(
           const msgId = typeof upd.messageId === "string" ? upd.messageId : undefined;
           const isHmuxLocal = Boolean(upd._hmuxLocalPrompt);
           if (text) {
+            const prevLast = list[list.length - 1];
+            if (prevLast && prevLast.kind === "thought" && prevLast.endedAt === undefined) {
+              list[list.length - 1] = {
+                ...prevLast,
+                endedAt: Math.max(timestamp, prevLast.updatedAt ?? prevLast.timestamp),
+              };
+            }
             const last = list[list.length - 1];
             if (!isReplay && last && last.kind === "user" && last.local && last.text === text) {
               // Deduplicate optimistic local prompt when echoed by Hmux or ACP agent
@@ -573,6 +616,13 @@ function applyWsEnvelope(
           }
         } else if (kind === "tool_call") {
           const tc = update as unknown as ToolCallData;
+          const last = list[list.length - 1];
+          if (last && last.kind === "thought" && last.endedAt === undefined) {
+            list[list.length - 1] = {
+              ...last,
+              endedAt: Math.max(timestamp, last.updatedAt ?? last.timestamp),
+            };
+          }
           const idx = list.findIndex(
             (item) => item.kind === "tool" && item.tool.toolCallId === tc.toolCallId
           );
@@ -584,6 +634,13 @@ function applyWsEnvelope(
           }
         } else if (kind === "tool_call_update") {
           const upd = update as unknown as Partial<ToolCallData> & { toolCallId: string };
+          const last = list[list.length - 1];
+          if (last && last.kind === "thought" && last.endedAt === undefined) {
+            list[list.length - 1] = {
+              ...last,
+              endedAt: Math.max(timestamp, last.updatedAt ?? last.timestamp),
+            };
+          }
           const idx = list.findIndex(
             (item) => item.kind === "tool" && item.tool.toolCallId === upd.toolCallId
           );
@@ -610,6 +667,13 @@ function applyWsEnvelope(
             });
           }
         } else if (kind === "plan") {
+          const last = list[list.length - 1];
+          if (last && last.kind === "thought" && last.endedAt === undefined) {
+            list[list.length - 1] = {
+              ...last,
+              endedAt: Math.max(timestamp, last.updatedAt ?? last.timestamp),
+            };
+          }
           const entries = (update as { entries?: [] }).entries ?? [];
           const idx = list.findIndex((item) => item.kind === "plan");
           if (idx >= 0) {
@@ -622,6 +686,13 @@ function applyWsEnvelope(
             plan?: { type?: string; entries?: []; content?: string };
           }).plan;
           if (plan) {
+            const last = list[list.length - 1];
+            if (last && last.kind === "thought" && last.endedAt === undefined) {
+              list[list.length - 1] = {
+                ...last,
+                endedAt: Math.max(timestamp, last.updatedAt ?? last.timestamp),
+              };
+            }
             const idx = list.findIndex((item) => item.kind === "plan");
             const item: TimelineItem = {
               id: idx >= 0 ? list[idx].id : nextId("plan"),
