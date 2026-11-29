@@ -55,6 +55,7 @@ export const SessionPane: React.FC<{
     setApprovalCenterOpen,
     sendPrompt,
     setConfigOption,
+    setSessionMode,
     cancelSession,
     closeSession,
     clearTimeline,
@@ -238,6 +239,91 @@ export const SessionPane: React.FC<{
         setInput("");
         setSendError(null);
         await closeSession(session.tab_id);
+        return true;
+      }
+      case "collab": {
+        if (argText) {
+          return false;
+        }
+        setInput("");
+        setSendError(null);
+        const stack =
+          session.call_stack.length > 0 ? session.call_stack.join(" -> ") : "-";
+        appendLocalAssistantMessage(
+          session.tab_id,
+          [
+            "### 当前会话协作状态",
+            `- **MCP Sub-Agent 注入**: ${session.collaboration_enabled ? "已启用" : "未启用"}`,
+            `- **层级 Depth**: \`${session.depth}\` (上限 \`${session.max_depth ?? 1}\`)`,
+            `- **调用链 Call Stack**: \`${stack}\``,
+            `- **逻辑 Sub-Agent 模式**: \`${session.sub_agent_mode ?? "默认"}\``,
+            `- **已应用 ACP Mode**: \`${session.applied_session_mode ?? "默认/未设置"}\``,
+          ].join("\n")
+        );
+        return true;
+      }
+      case "mode": {
+        const nativeModes = session.session_modes?.available_modes ?? [];
+        if (nativeModes.length > 0) {
+          if (!argText) {
+            setInput("/mode ");
+            setSlashDismissed(false);
+            textareaRef.current?.focus();
+            return true;
+          }
+          const matched = nativeModes.find(
+            (m) =>
+              m.id.toLowerCase() === argText.toLowerCase() ||
+              m.name.toLowerCase() === argText.toLowerCase()
+          );
+          if (!matched) {
+            setSendError(
+              `未找到会话 Mode "${argText}"，可选: ${nativeModes.map((m) => m.id).join(", ")}`
+            );
+            return true;
+          }
+          setInput("");
+          setSendError(null);
+          try {
+            await setSessionMode(session.tab_id, matched.id);
+          } catch (err) {
+            setSendError(err instanceof Error ? err.message : String(err));
+          }
+          return true;
+        }
+        const modeOpt = session.config_options?.find(
+          (o): o is Extract<typeof o, { type: "select" }> =>
+            o.type === "select" && (o.category === "mode" || o.id === "mode")
+        );
+        if (!modeOpt) {
+          setSendError("当前 Agent 会话未声明可用的 Mode 列表");
+          return true;
+        }
+        const modeChoices = flattenSelectOptions(modeOpt.options);
+        if (!argText) {
+          setInput("/mode ");
+          setSlashDismissed(false);
+          textareaRef.current?.focus();
+          return true;
+        }
+        const matched = modeChoices.find(
+          (c) =>
+            c.value.toLowerCase() === argText.toLowerCase() ||
+            c.name.toLowerCase() === argText.toLowerCase()
+        );
+        if (!matched) {
+          setSendError(
+            `未找到会话 Mode "${argText}"，可选: ${modeChoices.map((c) => c.value).join(", ")}`
+          );
+          return true;
+        }
+        setInput("");
+        setSendError(null);
+        try {
+          await setConfigOption(session.tab_id, modeOpt.id, matched.value);
+        } catch (err) {
+          setSendError(err instanceof Error ? err.message : String(err));
+        }
         return true;
       }
       case "model": {
@@ -566,6 +652,14 @@ export const SessionPane: React.FC<{
               <span className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
                 {session.sub_agent_mode ?? "read-only"} · D{session.depth}
               </span>
+              {session.applied_session_mode && (
+                <span
+                  className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-600 dark:text-emerald-300"
+                  title="实际通过 ACP session/set_mode 应用的模式"
+                >
+                  ACP: {session.applied_session_mode}
+                </span>
+              )}
             </div>
           ) : (
             <span
@@ -574,10 +668,17 @@ export const SessionPane: React.FC<{
                   ? "border-indigo-500/30 bg-indigo-500/10 text-indigo-600 dark:text-indigo-300"
                   : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-muted)]"
               }`}
+              title={
+                session.collaboration_enabled
+                  ? `已注入 Loopback MCP Sub-Agent 工具 (maxDepth=${session.max_depth ?? 1})`
+                  : "独立 ACP 会话（无额外 MCP 注入）"
+              }
             >
               <IconNetwork size={11} />
               <span>
-                {session.collaboration_enabled ? "协作已启用 (Depth 0)" : "独立会话"}
+                {session.collaboration_enabled
+                  ? `协作已启用 (D0..${session.max_depth ?? 1})`
+                  : "独立会话"}
               </span>
             </span>
           )}
@@ -878,7 +979,8 @@ export const SessionPane: React.FC<{
                     {child.agent_name}
                   </button>
                   <span className="text-[10px] text-[var(--text-muted)]">
-                    ({child.sub_agent_mode ?? "read-only"})
+                    ({child.sub_agent_mode ?? "read-only"}
+                    {child.applied_session_mode ? ` · ACP:${child.applied_session_mode}` : ""})
                   </span>
 
                   {childPending > 0 && (

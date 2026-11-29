@@ -1,8 +1,9 @@
+use crate::config::{CollaborationConfig, SubAgentModeMapping};
 use crate::protocol::{
     AgentUpsertRequest, CreateSessionRequest, ElicitationDecisionRequest, FsBrowseResponse,
     FsMkdirRequest, ListHistoricalSessionsResponse, LoadHistoricalSessionRequest,
-    PermissionDecisionRequest, ProjectCheckResponse, SendPromptRequest, SessionSnapshot,
-    SetConfigOptionRequest, WsEnvelope,
+    PermissionDecisionRequest, ProjectCheckResponse, SaveProjectCollaborationRequest,
+    SendPromptRequest, SessionSnapshot, SetConfigOptionRequest, SetSessionModePayload, WsEnvelope,
 };
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
@@ -28,10 +29,20 @@ pub struct AgentInfo {
     pub env: HashMap<String, String>,
     #[serde(default)]
     pub context_window: Option<u64>,
+    #[serde(default = "default_allow_sub")]
+    pub allow_as_sub_agent: bool,
+    #[serde(default)]
+    pub is_antigravity: bool,
+    #[serde(default)]
+    pub sub_agent_modes: SubAgentModeMapping,
     #[serde(default = "default_installed")]
     pub installed: bool,
     #[serde(default)]
     pub resolved_path: Option<String>,
+}
+
+fn default_allow_sub() -> bool {
+    true
 }
 
 fn default_installed() -> bool {
@@ -180,14 +191,51 @@ impl HubApiClient {
         Self::parse_json_or_error(resp).await
     }
 
-    pub async fn create_session(&self, agent_id: &str, cwd: &Path) -> Result<SessionSnapshot> {
+    pub async fn create_session(
+        &self,
+        agent_id: &str,
+        cwd: &Path,
+        collaboration_override: Option<CollaborationConfig>,
+    ) -> Result<SessionSnapshot> {
         let body = CreateSessionRequest {
             agent_id: agent_id.to_string(),
             cwd: cwd.to_path_buf(),
+            collaboration_override,
         };
         let resp = self
             .http
             .post(format!("{}/api/sessions", self.base_url))
+            .json(&body)
+            .send()
+            .await?;
+        Self::parse_json_or_error(resp).await
+    }
+
+    pub async fn save_project_collaboration(
+        &self,
+        cwd: &Path,
+        collaboration: &CollaborationConfig,
+    ) -> Result<ProjectCheckResponse> {
+        let body = SaveProjectCollaborationRequest {
+            cwd: cwd.to_path_buf(),
+            collaboration: collaboration.clone(),
+        };
+        let resp = self
+            .http
+            .put(format!("{}/api/projects/collaboration", self.base_url))
+            .json(&body)
+            .send()
+            .await?;
+        Self::parse_json_or_error(resp).await
+    }
+
+    pub async fn set_session_mode(&self, tab_id: &str, mode_id: &str) -> Result<SessionSnapshot> {
+        let body = SetSessionModePayload {
+            mode_id: mode_id.to_string(),
+        };
+        let resp = self
+            .http
+            .post(format!("{}/api/sessions/{tab_id}/mode", self.base_url))
             .json(&body)
             .send()
             .await?;

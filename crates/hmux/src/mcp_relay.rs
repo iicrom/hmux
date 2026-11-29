@@ -1,10 +1,14 @@
-use crate::protocol::{InternalAgentSummary, InternalDelegateRequest, InternalDelegateStreamItem};
+use crate::protocol::{
+    InternalAgentSummary, InternalCancelDelegateRequest, InternalDelegateRequest,
+    InternalDelegateStreamItem, InternalWaitSubAgentsRequest, SubAgentSummary,
+};
 use anyhow::{Context, Result};
 use futures::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter, Stdout};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -64,7 +68,7 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
         "tools": [
             {
                 "name": "list_agents",
-                "description": "List available sub-agents allowed for delegation in the current project.",
+                "description": "List available sub-agents allowed for delegation in the current session, including mode ceiling and configured ACP session modes.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -73,7 +77,7 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
             },
             {
                 "name": "delegate_task",
-                "description": "Delegate a task to an allowed sub-agent and wait for its turn to complete.",
+                "description": "Synchronously delegate a task to an allowed sub-agent and wait for its turn to complete.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -85,12 +89,136 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
                             "type": "string",
                             "description": "Prompt/instructions for the sub-agent"
                         },
+                        "title": {
+                            "type": "string",
+                            "description": "Optional short title displayed on the UI sub-agent card"
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["read-only", "read-write"],
+                            "description": "Optional permission mode within the session's allowed ceiling"
+                        },
                         "sub_session_id": {
                             "type": "string",
                             "description": "Optional existing sub_session_id from a previous delegation to send a follow-up"
+                        },
+                        "auto_close": {
+                            "type": "boolean",
+                            "description": "If true, close the sub-agent subprocess immediately after this turn while keeping its result"
                         }
                     },
                     "required": ["agent_id", "prompt"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "start_sub_agent",
+                "description": "Non-blocking: start a sub-agent task or follow-up turn in the background and immediately return its sub_session_id for parallel fan-out.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "agent_id": {
+                            "type": "string",
+                            "description": "ID of the sub-agent to start"
+                        },
+                        "prompt": {
+                            "type": "string",
+                            "description": "Prompt/instructions for the sub-agent"
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "Optional short title displayed on the UI sub-agent card"
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["read-only", "read-write"],
+                            "description": "Optional permission mode within the session's allowed ceiling"
+                        },
+                        "sub_session_id": {
+                            "type": "string",
+                            "description": "Optional existing idle sub_session_id to send a follow-up turn"
+                        },
+                        "auto_close": {
+                            "type": "boolean",
+                            "description": "If true, close the sub-agent subprocess after the turn settles while retaining its summary"
+                        }
+                    },
+                    "required": ["agent_id", "prompt"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "wait_sub_agents",
+                "description": "Wait until at least one running sub-agent completes or requires user approval, or until timeout_ms elapses.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sub_session_ids": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional list of sub_session_ids to wait on (omit or empty for all child sub-agents)"
+                        },
+                        "timeout_ms": {
+                            "type": "integer",
+                            "minimum": 1000,
+                            "maximum": 300000,
+                            "description": "Wait timeout in milliseconds (default 30000)"
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "get_sub_agent",
+                "description": "Inspect the current status, latest output, and token usage of a sub-agent without blocking.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sub_session_id": {
+                            "type": "string",
+                            "description": "The sub_session_id to inspect"
+                        }
+                    },
+                    "required": ["sub_session_id"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "list_sub_sessions",
+                "description": "List all sub-agent sessions spawned by the current session.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "cancel_sub_agent",
+                "description": "Cancel the currently running turn of a sub-agent.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sub_session_id": {
+                            "type": "string",
+                            "description": "The sub_session_id to cancel"
+                        }
+                    },
+                    "required": ["sub_session_id"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "close_sub_agent",
+                "description": "Terminate a sub-agent subprocess to free resources while preserving its settled summary.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sub_session_id": {
+                            "type": "string",
+                            "description": "The sub_session_id to close"
+                        }
+                    },
+                    "required": ["sub_session_id"],
                     "additionalProperties": false
                 }
             }
@@ -126,6 +254,26 @@ fn jsonrpc_err(id: Value, code: i64, message: impl Into<String>) -> Value {
     })
 }
 
+struct InFlightCall {
+    handle: JoinHandle<()>,
+    cancel_delegate_id: Option<String>,
+}
+
+async fn send_cancel_delegate_request(
+    http: &reqwest::Client,
+    env: &RelayEnv,
+    client_request_id: String,
+) {
+    let url = format!("{}/cancel_request", env.internal_url);
+    let _ = http
+        .post(&url)
+        .timeout(Duration::from_secs(2))
+        .header("X-Hub-Token", &env.session_token)
+        .json(&InternalCancelDelegateRequest { client_request_id })
+        .send()
+        .await;
+}
+
 pub async fn run_mcp_relay() -> Result<()> {
     let env = RelayEnv::from_env()?;
     let http = reqwest::Client::builder()
@@ -134,7 +282,7 @@ pub async fn run_mcp_relay() -> Result<()> {
         .context("Failed to build HTTP client for mcp-relay")?;
 
     let stdout_writer = Arc::new(Mutex::new(BufWriter::new(tokio::io::stdout())));
-    let in_flight: Arc<Mutex<HashMap<String, JoinHandle<()>>>> =
+    let in_flight: Arc<Mutex<HashMap<String, InFlightCall>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
     let stdin = BufReader::new(tokio::io::stdin());
@@ -160,8 +308,35 @@ pub async fn run_mcp_relay() -> Result<()> {
                 && let Some(req_id) = incoming.params.get("requestId")
             {
                 let key = req_id.to_string();
-                if let Some(handle) = in_flight.lock().await.remove(&key) {
-                    handle.abort();
+                let (has_entry, maybe_crid) = {
+                    let guard = in_flight.lock().await;
+                    match guard.get(&key) {
+                        Some(entry) => (true, entry.cancel_delegate_id.clone()),
+                        None => (false, None),
+                    }
+                };
+                if has_entry {
+                    if let Some(crid) = maybe_crid {
+                        let http_c = http.clone();
+                        let env_c = env.clone();
+                        let in_flight_c = in_flight.clone();
+                        let writer_c = stdout_writer.clone();
+                        let req_id_clone = req_id.clone();
+                        tokio::spawn(async move {
+                            send_cancel_delegate_request(&http_c, &env_c, crid).await;
+                            tokio::time::sleep(Duration::from_millis(2500)).await;
+                            if let Some(entry) = in_flight_c.lock().await.remove(&key) {
+                                entry.handle.abort();
+                                let err_resp =
+                                    jsonrpc_err(req_id_clone, -32800, "Request cancelled");
+                                let _ = write_jsonrpc_line(&writer_c, &err_resp).await;
+                            }
+                        });
+                    } else if let Some(entry) = in_flight.lock().await.remove(&key) {
+                        entry.handle.abort();
+                        let err_resp = jsonrpc_err(req_id.clone(), -32800, "Request cancelled");
+                        let _ = write_jsonrpc_line(&stdout_writer, &err_resp).await;
+                    }
                 }
             }
             continue;
@@ -204,6 +379,13 @@ pub async fn run_mcp_relay() -> Result<()> {
             }
             "tools/call" => {
                 let id_key = id.to_string();
+                let is_sync_delegate = incoming
+                    .params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    == Some("delegate_task");
+                let cancel_delegate_id = is_sync_delegate.then(|| id_key.clone());
+
                 let env_c = env.clone();
                 let http_c = http.clone();
                 let writer_c = stdout_writer.clone();
@@ -216,7 +398,13 @@ pub async fn run_mcp_relay() -> Result<()> {
                     let _ = write_jsonrpc_line(&writer_c, &resp).await;
                     in_flight_c.lock().await.remove(&id_key_done);
                 });
-                in_flight.lock().await.insert(id_key, handle);
+                in_flight.lock().await.insert(
+                    id_key,
+                    InFlightCall {
+                        handle,
+                        cancel_delegate_id,
+                    },
+                );
             }
             other => {
                 let resp = jsonrpc_err(id, -32601, format!("Method not found: {other}"));
@@ -225,13 +413,191 @@ pub async fn run_mcp_relay() -> Result<()> {
         }
     }
 
-    // Abort any remaining in-flight tasks on stdin EOF.
-    let mut guard = in_flight.lock().await;
-    for (_, handle) in guard.drain() {
-        handle.abort();
+    // Abort any remaining in-flight tasks on stdin EOF and propagate cancellations.
+    let pending: Vec<InFlightCall> = {
+        let mut guard = in_flight.lock().await;
+        guard.drain().map(|(_, v)| v).collect()
+    };
+    for entry in pending {
+        entry.handle.abort();
+        if let Some(crid) = entry.cancel_delegate_id {
+            send_cancel_delegate_request(&http, &env, crid).await;
+        }
     }
 
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct SubSessionIdArg {
+    sub_session_id: String,
+}
+
+fn parse_sub_session_id(args: Value, id: &Value) -> std::result::Result<String, Value> {
+    let parsed: SubSessionIdArg = serde_json::from_value(args)
+        .map_err(|err| jsonrpc_err(id.clone(), -32602, format!("Invalid arguments: {err}")))?;
+    let trimmed = parsed.sub_session_id.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(jsonrpc_err(
+            id.clone(),
+            -32602,
+            "sub_session_id cannot be empty",
+        ));
+    }
+    Ok(trimmed)
+}
+
+async fn execute_bridge_json<T>(
+    req: reqwest::RequestBuilder,
+    token: &str,
+    id: Value,
+    action_label: &str,
+) -> Value
+where
+    T: serde::de::DeserializeOwned + Serialize,
+{
+    let res = req.header("X-Hub-Token", token).send().await;
+    match res {
+        Ok(resp) if resp.status().is_success() => match resp.json::<T>().await {
+            Ok(decoded) => mcp_tool_ok(
+                id,
+                serde_json::to_string_pretty(&decoded).unwrap_or_default(),
+            ),
+            Err(err) => mcp_tool_error(id, format!("Failed to decode {action_label} response: {err}")),
+        },
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            mcp_tool_error(id, format!("{action_label} rejected ({status}): {body}"))
+        }
+        Err(err) => mcp_tool_error(id, format!("Failed to reach bridge: {err}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn consume_bridge_ndjson_stream<B: Serialize>(
+    env: &RelayEnv,
+    http: &reqwest::Client,
+    writer: &Arc<Mutex<BufWriter<Stdout>>>,
+    id: Value,
+    endpoint: &str,
+    body: &B,
+    progress_token: Option<Value>,
+    action_label: &str,
+) -> Value {
+    let url = format!("{}{}", env.internal_url, endpoint);
+    let res = http
+        .post(&url)
+        .header("X-Hub-Token", &env.session_token)
+        .json(body)
+        .send()
+        .await;
+
+    let resp = match res {
+        Ok(r) => r,
+        Err(err) => return mcp_tool_error(id, format!("Failed to contact bridge: {err}")),
+    };
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return mcp_tool_error(id, format!("{action_label} rejected ({status}): {body}"));
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut buffer = String::new();
+    let mut progress_count: u64 = 0;
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return mcp_tool_error(
+                    id,
+                    format!("Stream interrupted during {action_label}: {err}"),
+                );
+            }
+        };
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(pos) = buffer.find('\n') {
+            let line = buffer[..pos].trim().to_string();
+            buffer.drain(..=pos);
+            if line.is_empty() {
+                continue;
+            }
+
+            let item: InternalDelegateStreamItem = match serde_json::from_str(&line) {
+                Ok(item) => item,
+                Err(err) => {
+                    tracing::warn!(error = %err, %line, "Invalid NDJSON line from bridge");
+                    continue;
+                }
+            };
+
+            match item {
+                InternalDelegateStreamItem::Heartbeat { message } => {
+                    progress_count += 1;
+                    if let Some(token) = &progress_token {
+                        let notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/progress",
+                            "params": {
+                                "progressToken": token,
+                                "progress": progress_count,
+                                "message": message,
+                            }
+                        });
+                        let _ = write_jsonrpc_line(writer, &notif).await;
+                    }
+                }
+                InternalDelegateStreamItem::Result {
+                    sub_session_id,
+                    final_response,
+                    status,
+                    applied_session_mode,
+                    token_usage,
+                } => {
+                    let mut payload = json!({
+                        "sub_session_id": sub_session_id,
+                        "final_response": final_response,
+                        "status": status,
+                    });
+                    if let Some(mode) = applied_session_mode {
+                        payload["applied_session_mode"] = Value::String(mode);
+                    }
+                    if let Some(usage) = token_usage
+                        && let Ok(v) = serde_json::to_value(usage)
+                    {
+                        payload["token_usage"] = v;
+                    }
+                    return mcp_tool_ok(id, serde_json::to_string(&payload).unwrap_or_default());
+                }
+                InternalDelegateStreamItem::WaitCompleted {
+                    timed_out,
+                    settled,
+                    waiting_approval,
+                    running,
+                } => {
+                    let payload = json!({
+                        "timed_out": timed_out,
+                        "settled": settled,
+                        "waiting_approval": waiting_approval,
+                        "running": running,
+                    });
+                    return mcp_tool_ok(id, serde_json::to_string(&payload).unwrap_or_default());
+                }
+                InternalDelegateStreamItem::Error { message } => {
+                    return mcp_tool_error(id, message);
+                }
+            }
+        }
+    }
+
+    mcp_tool_error(
+        id,
+        format!("Bridge closed {action_label} stream before returning a result"),
+    )
 }
 
 async fn handle_tool_call(
@@ -251,131 +617,133 @@ async fn handle_tool_call(
         .and_then(|m| m.get("progressToken"))
         .cloned();
 
+    if env.depth_limit_reached()
+        && matches!(
+            tool_name,
+            "list_agents"
+                | "delegate_task"
+                | "start_sub_agent"
+                | "wait_sub_agents"
+                | "get_sub_agent"
+                | "list_sub_sessions"
+                | "cancel_sub_agent"
+                | "close_sub_agent"
+        )
+    {
+        return mcp_tool_error(id, "Recursion depth limit reached; collaboration denied");
+    }
+
     match tool_name {
         "list_agents" => {
-            if env.depth_limit_reached() {
-                return mcp_tool_error(id, "Recursion depth limit reached; no sub-agents available");
-            }
             let url = format!("{}/agents", env.internal_url);
-            let res = http
-                .get(&url)
-                .header("X-Hub-Token", &env.session_token)
-                .send()
-                .await;
-
-            match res {
-                Ok(resp) if resp.status().is_success() => {
-                    match resp.json::<Vec<InternalAgentSummary>>().await {
-                        Ok(agents) => {
-                            let text = serde_json::to_string_pretty(&agents).unwrap_or_default();
-                            mcp_tool_ok(id, text)
-                        }
-                        Err(err) => mcp_tool_error(id, format!("Failed to decode agents list: {err}")),
-                    }
-                }
-                Ok(resp) => {
-                    let status = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
-                    mcp_tool_error(id, format!("Bridge rejected list_agents ({status}): {body}"))
-                }
-                Err(err) => mcp_tool_error(id, format!("Failed to reach bridge: {err}")),
-            }
+            execute_bridge_json::<Vec<InternalAgentSummary>>(
+                http.get(&url),
+                &env.session_token,
+                id,
+                "list_agents",
+            )
+            .await
         }
         "delegate_task" => {
-            if env.depth_limit_reached() {
-                return mcp_tool_error(id, "Recursion depth limit reached; delegation denied");
-            }
+            let mut req_body: InternalDelegateRequest = match serde_json::from_value(args) {
+                Ok(r) => r,
+                Err(err) => return jsonrpc_err(id, -32602, format!("Invalid arguments: {err}")),
+            };
+            req_body.client_request_id = Some(id.to_string());
+            consume_bridge_ndjson_stream(
+                env,
+                http,
+                writer,
+                id,
+                "/delegate",
+                &req_body,
+                progress_token,
+                "delegate_task",
+            )
+            .await
+        }
+        "start_sub_agent" => {
             let req_body: InternalDelegateRequest = match serde_json::from_value(args) {
                 Ok(r) => r,
                 Err(err) => return jsonrpc_err(id, -32602, format!("Invalid arguments: {err}")),
             };
-
-            let url = format!("{}/delegate", env.internal_url);
-            let res = http
-                .post(&url)
-                .header("X-Hub-Token", &env.session_token)
-                .json(&req_body)
-                .send()
-                .await;
-
-            let resp = match res {
+            let url = format!("{}/start", env.internal_url);
+            execute_bridge_json::<SubAgentSummary>(
+                http.post(&url).json(&req_body),
+                &env.session_token,
+                id,
+                "start_sub_agent",
+            )
+            .await
+        }
+        "wait_sub_agents" => {
+            let req_body: InternalWaitSubAgentsRequest = match serde_json::from_value(args) {
                 Ok(r) => r,
-                Err(err) => return mcp_tool_error(id, format!("Failed to contact bridge: {err}")),
+                Err(err) => return jsonrpc_err(id, -32602, format!("Invalid arguments: {err}")),
             };
-
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                return mcp_tool_error(id, format!("Delegation rejected ({status}): {body}"));
-            }
-
-            let mut stream = resp.bytes_stream();
-            let mut buffer = String::new();
-            let mut progress_count: u64 = 0;
-
-            while let Some(chunk_res) = stream.next().await {
-                let chunk = match chunk_res {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        return mcp_tool_error(id, format!("Stream interrupted during delegate_task: {err}"));
-                    }
-                };
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
-
-                while let Some(pos) = buffer.find('\n') {
-                    let line = buffer[..pos].trim().to_string();
-                    buffer.drain(..=pos);
-                    if line.is_empty() {
-                        continue;
-                    }
-
-                    let item: InternalDelegateStreamItem = match serde_json::from_str(&line) {
-                        Ok(item) => item,
-                        Err(err) => {
-                            tracing::warn!(error = %err, %line, "Invalid NDJSON line from bridge");
-                            continue;
-                        }
-                    };
-
-                    match item {
-                        InternalDelegateStreamItem::Heartbeat { message } => {
-                            progress_count += 1;
-                            if let Some(token) = &progress_token {
-                                let notif = json!({
-                                    "jsonrpc": "2.0",
-                                    "method": "notifications/progress",
-                                    "params": {
-                                        "progressToken": token,
-                                        "progress": progress_count,
-                                        "message": message,
-                                    }
-                                });
-                                let _ = write_jsonrpc_line(writer, &notif).await;
-                            }
-                        }
-                        InternalDelegateStreamItem::Result {
-                            sub_session_id,
-                            final_response,
-                            status,
-                        } => {
-                            let payload = json!({
-                                "sub_session_id": sub_session_id,
-                                "final_response": final_response,
-                                "status": status,
-                            });
-                            return mcp_tool_ok(
-                                id,
-                                serde_json::to_string(&payload).unwrap_or_default(),
-                            );
-                        }
-                        InternalDelegateStreamItem::Error { message } => {
-                            return mcp_tool_error(id, message);
-                        }
-                    }
-                }
-            }
-
-            mcp_tool_error(id, "Bridge closed delegation stream before returning a result")
+            consume_bridge_ndjson_stream(
+                env,
+                http,
+                writer,
+                id,
+                "/wait",
+                &req_body,
+                progress_token,
+                "wait_sub_agents",
+            )
+            .await
+        }
+        "get_sub_agent" => {
+            let sub_session_id = match parse_sub_session_id(args, &id) {
+                Ok(s) => s,
+                Err(err_resp) => return err_resp,
+            };
+            let url = format!("{}/sub_sessions/{sub_session_id}", env.internal_url);
+            execute_bridge_json::<SubAgentSummary>(
+                http.get(&url),
+                &env.session_token,
+                id,
+                "get_sub_agent",
+            )
+            .await
+        }
+        "list_sub_sessions" => {
+            let url = format!("{}/sub_sessions", env.internal_url);
+            execute_bridge_json::<Vec<SubAgentSummary>>(
+                http.get(&url),
+                &env.session_token,
+                id,
+                "list_sub_sessions",
+            )
+            .await
+        }
+        "cancel_sub_agent" => {
+            let sub_session_id = match parse_sub_session_id(args, &id) {
+                Ok(s) => s,
+                Err(err_resp) => return err_resp,
+            };
+            let url = format!("{}/sub_sessions/{sub_session_id}/cancel", env.internal_url);
+            execute_bridge_json::<SubAgentSummary>(
+                http.post(&url),
+                &env.session_token,
+                id,
+                "cancel_sub_agent",
+            )
+            .await
+        }
+        "close_sub_agent" => {
+            let sub_session_id = match parse_sub_session_id(args, &id) {
+                Ok(s) => s,
+                Err(err_resp) => return err_resp,
+            };
+            let url = format!("{}/sub_sessions/{sub_session_id}/close", env.internal_url);
+            execute_bridge_json::<SubAgentSummary>(
+                http.post(&url),
+                &env.session_token,
+                id,
+                "close_sub_agent",
+            )
+            .await
         }
         other => jsonrpc_err(id, -32601, format!("Unknown tool: {other}")),
     }
@@ -419,12 +787,36 @@ mod tests {
         let root_env = RelayEnv {
             depth: 0,
             max_depth: 1,
-            ..child_env
+            ..child_env.clone()
         };
         let list = build_tools_list_payload(&root_env);
         let tools = list["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 2);
-        assert_eq!(tools[0]["name"], "list_agents");
-        assert_eq!(tools[1]["name"], "delegate_task");
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "list_agents",
+                "delegate_task",
+                "start_sub_agent",
+                "wait_sub_agents",
+                "get_sub_agent",
+                "list_sub_sessions",
+                "cancel_sub_agent",
+                "close_sub_agent",
+            ]
+        );
+
+        let nested_env = RelayEnv {
+            depth: 1,
+            max_depth: 2,
+            ..child_env
+        };
+        assert_eq!(
+            build_tools_list_payload(&nested_env)["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            8
+        );
     }
 }

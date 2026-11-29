@@ -313,18 +313,43 @@ export const SessionConfigBar: React.FC<{
   session: SessionSnapshot;
   onError: (msg: string | null) => void;
 }> = ({ session, onError }) => {
-  const { setConfigOption } = useHub();
+  const { setConfigOption, setSessionMode } = useHub();
   const [updatingKey, setUpdatingKey] = useState<string | null>(null);
 
   const options = session.config_options ?? [];
   const modelOption = useMemo(() => findModelOption(options), [options]);
   const effortOption = useMemo(() => findEffortOption(options), [options]);
+  const nativeModeOption = useMemo<SelectConfigOption | null>(() => {
+    const modes = session.session_modes;
+    if (!modes || !modes.available_modes || modes.available_modes.length === 0) {
+      return null;
+    }
+    return {
+      id: "__session_mode__",
+      name: "Mode",
+      description: "ACP 会话模式 (session/set_mode)",
+      category: "mode",
+      type: "select",
+      currentValue: modes.current_mode_id,
+      options: modes.available_modes.map((m) => ({
+        value: m.id,
+        name: m.name,
+        description: m.description,
+      })),
+    };
+  }, [session.session_modes]);
   const extraOptions = useMemo(
-    () => options.filter((o) => o !== modelOption && o !== effortOption),
-    [options, modelOption, effortOption]
+    () =>
+      options.filter(
+        (o) =>
+          o !== modelOption &&
+          o !== effortOption &&
+          !(nativeModeOption && (o.category === "mode" || o.id === "mode"))
+      ),
+    [options, modelOption, effortOption, nativeModeOption]
   );
 
-  if (options.length === 0) {
+  if (options.length === 0 && !nativeModeOption) {
     if (session.status === "starting") {
       return (
         <div className="mb-2 flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
@@ -347,6 +372,19 @@ export const SessionConfigBar: React.FC<{
     setUpdatingKey(key);
     try {
       await setConfigOption(session.tab_id, configId, value);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUpdatingKey(null);
+    }
+  };
+
+  const handleSessionModeChange = async (modeId: string) => {
+    onError(null);
+    const key = `__session_mode__:${modeId}`;
+    setUpdatingKey(key);
+    try {
+      await setSessionMode(session.tab_id, modeId);
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -424,8 +462,19 @@ export const SessionConfigBar: React.FC<{
 
       {effortOption && renderEffortControl(effortOption)}
 
-      {extraOptions.length > 0 && (
+      {(nativeModeOption || extraOptions.length > 0) && (
         <div className="flex flex-wrap items-center gap-1.5 sm:ml-auto">
+          {nativeModeOption && (
+            <SelectPopover
+              option={nativeModeOption}
+              icon={<IconSliders size={11} className="text-amber-500" />}
+              disabled={!isIdle || updatingKey !== null}
+              disabledReason={disabledReason}
+              updating={updatingKey?.startsWith("__session_mode__:") ?? false}
+              align="right"
+              onSelect={(val) => void handleSessionModeChange(val)}
+            />
+          )}
           {extraOptions.map((opt) => {
             if (opt.type === "select") {
               return (

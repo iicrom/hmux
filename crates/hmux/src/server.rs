@@ -1,11 +1,16 @@
-use crate::config::{AgentDefinition, load_project_collaboration};
+use crate::config::{
+    AgentDefinition, DEFAULT_MAX_IDLE_SUB_SESSIONS, default_sub_agent_modes_for,
+    is_antigravity_agent, load_project_collaboration, project_hub_path, save_project_collaboration,
+};
 use crate::discovery::resolve_executable_in_path;
 use crate::manager::SessionManager;
 use crate::protocol::{
     AgentUpsertRequest, CreateSessionRequest, ElicitationDecisionRequest, FsBreadcrumb,
-    FsBrowseEntry, FsBrowseResponse, FsMkdirRequest, FsRootShortcut, InternalDelegateRequest,
-    InternalDelegateStreamItem, LoadHistoricalSessionRequest, PermissionDecisionRequest,
-    ProjectCheckResponse, SendPromptRequest, ServerInfoResponse, SetConfigOptionRequest, now_millis,
+    FsBrowseEntry, FsBrowseResponse, FsMkdirRequest, FsRootShortcut, InternalCancelDelegateRequest,
+    InternalDelegateRequest, InternalDelegateStreamItem, InternalWaitSubAgentsRequest,
+    LoadHistoricalSessionRequest, PermissionDecisionRequest, ProbeAgentModesRequest,
+    ProjectCheckResponse, SaveProjectCollaborationRequest, SendPromptRequest, ServerInfoResponse,
+    SetConfigOptionRequest, SetSessionModePayload, now_millis,
 };
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket};
@@ -16,6 +21,7 @@ use axum::routing::{delete, get, post, put};
 use axum::Router;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -65,6 +71,7 @@ pub fn build_router_with_control(
         .route("/api/server/shutdown", post(shutdown_server))
         .route("/api/agents", get(list_agents).post(create_agent))
         .route("/api/agents/{agent_id}", put(update_agent).delete(delete_agent))
+        .route("/api/agents/{agent_id}/probe-modes", post(probe_agent_modes))
         .route("/api/agents/{agent_id}/history", get(list_agent_history))
         .route(
             "/api/agents/{agent_id}/history/{session_id}",
@@ -73,18 +80,33 @@ pub fn build_router_with_control(
         .route("/api/fs/browse", get(browse_directory))
         .route("/api/fs/mkdir", post(create_directory))
         .route("/api/projects/check", get(check_project))
+        .route("/api/projects/collaboration", put(save_project_collab))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/load", post(load_historical_session))
         .route("/api/sessions/{tab_id}", delete(close_session))
         .route("/api/sessions/{tab_id}/events", get(get_session_events))
         .route("/api/sessions/{tab_id}/prompt", post(send_prompt))
         .route("/api/sessions/{tab_id}/config", post(set_session_config))
+        .route("/api/sessions/{tab_id}/mode", post(set_session_mode))
         .route("/api/sessions/{tab_id}/cancel", post(cancel_session))
         .route("/api/permissions/{request_id}", post(resolve_permission))
         .route("/api/elicitations/{request_id}", post(resolve_elicitation))
         .route("/ws", get(ws_handler))
         .route("/internal/mcp/agents", get(internal_mcp_agents))
         .route("/internal/mcp/delegate", post(internal_mcp_delegate))
+        .route("/internal/mcp/cancel_request", post(internal_mcp_cancel_request))
+        .route("/internal/mcp/start", post(internal_mcp_start))
+        .route("/internal/mcp/wait", post(internal_mcp_wait))
+        .route("/internal/mcp/sub_sessions", get(internal_mcp_list_sub_sessions))
+        .route("/internal/mcp/sub_sessions/{sub_session_id}", get(internal_mcp_get_sub_agent))
+        .route(
+            "/internal/mcp/sub_sessions/{sub_session_id}/cancel",
+            post(internal_mcp_cancel_sub_agent),
+        )
+        .route(
+            "/internal/mcp/sub_sessions/{sub_session_id}/close",
+            post(internal_mcp_close_sub_agent),
+        )
         .layer(CorsLayer::permissive())
         .with_state(state);
 
@@ -198,6 +220,9 @@ fn agent_to_json(a: &AgentDefinition) -> Value {
         "args": a.args,
         "env": a.env,
         "context_window": a.context_window,
+        "allow_as_sub_agent": a.allow_as_sub_agent,
+        "is_antigravity": is_antigravity_agent(&a.id, &a.command),
+        "sub_agent_modes": a.sub_agent_modes,
         "installed": resolved.is_some(),
         "resolved_path": resolved.map(|p| p.display().to_string()),
     })
@@ -218,6 +243,12 @@ async fn create_agent(
     State(state): State<AppState>,
     Json(req): Json<AgentUpsertRequest>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    let allow_as_sub_agent = req
+        .allow_as_sub_agent
+        .unwrap_or_else(|| !is_antigravity_agent(&req.id, &req.command));
+    let sub_agent_modes = req
+        .sub_agent_modes
+        .unwrap_or_else(|| default_sub_agent_modes_for(&req.id, &req.command));
     let def = AgentDefinition {
         id: req.id,
         name: req.name,
@@ -226,6 +257,8 @@ async fn create_agent(
         args: req.args,
         env: req.env,
         context_window: req.context_window,
+        allow_as_sub_agent,
+        sub_agent_modes,
     };
     match state.manager.add_agent(def).await {
         Ok(created) => Ok((StatusCode::CREATED, Json(agent_to_json(&created)))),
@@ -246,6 +279,15 @@ async fn update_agent(
     Path(agent_id): Path<String>,
     Json(req): Json<AgentUpsertRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let existing = state.manager.get_agent_definition(&agent_id).await;
+    let allow_as_sub_agent = req
+        .allow_as_sub_agent
+        .or_else(|| existing.as_ref().map(|e| e.allow_as_sub_agent))
+        .unwrap_or_else(|| !is_antigravity_agent(&agent_id, &req.command));
+    let sub_agent_modes = req
+        .sub_agent_modes
+        .or_else(|| existing.as_ref().map(|e| e.sub_agent_modes.clone()))
+        .unwrap_or_else(|| default_sub_agent_modes_for(&agent_id, &req.command));
     let def = AgentDefinition {
         id: agent_id.clone(),
         name: req.name,
@@ -254,6 +296,8 @@ async fn update_agent(
         args: req.args,
         env: req.env,
         context_window: req.context_window,
+        allow_as_sub_agent,
+        sub_agent_modes,
     };
     match state.manager.update_agent(&agent_id, def).await {
         Ok(updated) => Ok(Json(agent_to_json(&updated))),
@@ -263,6 +307,28 @@ async fn update_agent(
                 StatusCode::NOT_FOUND
             } else {
                 StatusCode::BAD_REQUEST
+            };
+            Err(json_error(status, msg))
+        }
+    }
+}
+
+async fn probe_agent_modes(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+    maybe_req: Option<Json<ProbeAgentModesRequest>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let cwd = maybe_req.and_then(|Json(r)| r.cwd);
+    match state.manager.probe_agent_modes(&agent_id, cwd).await {
+        Ok(resp) => Ok(Json(serde_json::to_value(resp).unwrap_or(Value::Null))),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("Unknown agent") {
+                StatusCode::NOT_FOUND
+            } else if msg.contains("Working directory") || msg.contains("not found in PATH") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
             };
             Err(json_error(status, msg))
         }
@@ -521,11 +587,14 @@ async fn check_project(Query(q): Query<CheckProjectQuery>) -> Json<ProjectCheckR
             cwd: q.cwd,
             exists,
             is_dir,
+            has_hub_file: false,
             collaboration_enabled: false,
             allowed_sub_agents: None,
             max_depth: 1,
             max_fan_out: 3,
+            max_idle_sub_sessions: DEFAULT_MAX_IDLE_SUB_SESSIONS,
             sub_agent_mode: "read-only".to_string(),
+            agent_session_modes: HashMap::new(),
             error: Some("Path must be absolute".to_string()),
         });
     }
@@ -535,38 +604,81 @@ async fn check_project(Query(q): Query<CheckProjectQuery>) -> Json<ProjectCheckR
             cwd: q.cwd,
             exists,
             is_dir,
+            has_hub_file: false,
             collaboration_enabled: false,
             allowed_sub_agents: None,
             max_depth: 1,
             max_fan_out: 3,
+            max_idle_sub_sessions: DEFAULT_MAX_IDLE_SUB_SESSIONS,
             sub_agent_mode: "read-only".to_string(),
+            agent_session_modes: HashMap::new(),
             error: Some("Directory does not exist".to_string()),
         });
     }
 
+    let has_hub_file = project_hub_path(&q.cwd).is_file();
     match load_project_collaboration(&q.cwd) {
         Ok(cfg) => Json(ProjectCheckResponse {
             cwd: q.cwd,
             exists,
             is_dir,
+            has_hub_file,
             collaboration_enabled: cfg.enabled,
             allowed_sub_agents: cfg.allowed_sub_agents,
             max_depth: cfg.max_depth,
             max_fan_out: cfg.max_fan_out,
+            max_idle_sub_sessions: cfg.max_idle_sub_sessions,
             sub_agent_mode: cfg.sub_agent_mode,
+            agent_session_modes: cfg.agent_session_modes,
             error: None,
         }),
         Err(err) => Json(ProjectCheckResponse {
             cwd: q.cwd,
             exists,
             is_dir,
+            has_hub_file,
             collaboration_enabled: false,
             allowed_sub_agents: None,
             max_depth: 1,
             max_fan_out: 3,
+            max_idle_sub_sessions: DEFAULT_MAX_IDLE_SUB_SESSIONS,
             sub_agent_mode: "read-only".to_string(),
+            agent_session_modes: HashMap::new(),
             error: Some(err.to_string()),
         }),
+    }
+}
+
+async fn save_project_collab(
+    Json(req): Json<SaveProjectCollaborationRequest>,
+) -> Result<Json<ProjectCheckResponse>, (StatusCode, Json<Value>)> {
+    match save_project_collaboration(&req.cwd, req.collaboration) {
+        Ok(saved) => Ok(Json(ProjectCheckResponse {
+            cwd: req.cwd,
+            exists: true,
+            is_dir: true,
+            has_hub_file: true,
+            collaboration_enabled: saved.enabled,
+            allowed_sub_agents: saved.allowed_sub_agents,
+            max_depth: saved.max_depth,
+            max_fan_out: saved.max_fan_out,
+            max_idle_sub_sessions: saved.max_idle_sub_sessions,
+            sub_agent_mode: saved.sub_agent_mode,
+            agent_session_modes: saved.agent_session_modes,
+            error: None,
+        })),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("must be an absolute path")
+                || msg.contains("does not exist")
+                || msg.contains("Invalid subAgentMode")
+            {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            Err(json_error(status, msg))
+        }
     }
 }
 
@@ -683,7 +795,7 @@ async fn create_session(
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     match state
         .manager
-        .create_root_session(&req.agent_id, req.cwd)
+        .create_root_session(&req.agent_id, req.cwd, req.collaboration_override)
         .await
     {
         Ok(snapshot) => Ok((
@@ -692,7 +804,11 @@ async fn create_session(
         )),
         Err(err) => {
             let msg = err.to_string();
-            let status = if msg.contains("Unknown agent") || msg.contains("must be an absolute path") || msg.contains("does not exist") {
+            let status = if msg.contains("Unknown agent")
+                || msg.contains("must be an absolute path")
+                || msg.contains("does not exist")
+                || msg.contains("Invalid subAgentMode")
+            {
                 StatusCode::BAD_REQUEST
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -751,6 +867,40 @@ async fn set_session_config(
             } else if msg.contains("is not active") {
                 StatusCode::CONFLICT
             } else if msg.contains("Failed to set config option") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            Err(json_error(status, msg))
+        }
+    }
+}
+
+async fn set_session_mode(
+    State(state): State<AppState>,
+    Path(tab_id): Path<String>,
+    Json(req): Json<SetSessionModePayload>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mode_id = req.mode_id.trim().to_string();
+    if mode_id.is_empty() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "mode_id cannot be empty",
+        ));
+    }
+    match state.manager.set_session_mode(&tab_id, mode_id).await {
+        Ok(snapshot) => Ok(Json(serde_json::to_value(snapshot).unwrap_or(Value::Null))),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else if msg.contains("is not active") {
+                StatusCode::CONFLICT
+            } else if msg.contains("does not support")
+                || msg.contains("cannot be empty")
+                || msg.contains("Failed to set session mode")
+                || msg.contains("Failed to set config option")
+            {
                 StatusCode::BAD_REQUEST
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -855,18 +1005,40 @@ fn extract_hub_token(headers: &HeaderMap) -> Result<&str, (StatusCode, Json<Valu
         .ok_or_else(|| json_error(StatusCode::UNAUTHORIZED, "Missing X-Hub-Token header"))
 }
 
+fn ndjson_stream_response(
+    rx: tokio::sync::mpsc::UnboundedReceiver<InternalDelegateStreamItem>,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    let stream = UnboundedReceiverStream::new(rx).map(|item: InternalDelegateStreamItem| {
+        let mut line = serde_json::to_string(&item).unwrap_or_else(|_| {
+            r#"{"type":"error","message":"serialization failed"}"#.to_string()
+        });
+        line.push('\n');
+        Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(line))
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "application/x-ndjson")
+        .header("Cache-Control", "no-cache")
+        .body(Body::from_stream(stream))
+        .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+fn map_internal_err<T>(res: Result<T, (u16, String)>) -> Result<T, (StatusCode, Json<Value>)> {
+    res.map_err(|(code, msg)| {
+        json_error(
+            StatusCode::from_u16(code).unwrap_or(StatusCode::FORBIDDEN),
+            msg,
+        )
+    })
+}
+
 async fn internal_mcp_agents(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let token = extract_hub_token(&headers)?;
-    match state.manager.internal_list_agents(token).await {
-        Ok(agents) => Ok(Json(serde_json::to_value(agents).unwrap_or_else(|_| json!([])))),
-        Err((code, msg)) => Err(json_error(
-            StatusCode::from_u16(code).unwrap_or(StatusCode::FORBIDDEN),
-            msg,
-        )),
-    }
+    let agents = map_internal_err(state.manager.internal_list_agents(token).await)?;
+    Ok(Json(serde_json::to_value(agents).unwrap_or_else(|_| json!([]))))
 }
 
 async fn internal_mcp_delegate(
@@ -875,30 +1047,95 @@ async fn internal_mcp_delegate(
     Json(req): Json<InternalDelegateRequest>,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
     let token = extract_hub_token(&headers)?;
-    match state
-        .manager
-        .internal_delegate_task(token, req.agent_id, req.prompt, req.sub_session_id)
-        .await
-    {
-        Ok(rx) => {
-            let stream = UnboundedReceiverStream::new(rx).map(|item: InternalDelegateStreamItem| {
-                let mut line = serde_json::to_string(&item).unwrap_or_else(|_| {
-                    r#"{"type":"error","message":"serialization failed"}"#.to_string()
-                });
-                line.push('\n');
-                Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(line))
-            });
-            let resp = Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/x-ndjson")
-                .header("Cache-Control", "no-cache")
-                .body(Body::from_stream(stream))
-                .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            Ok(resp)
-        }
-        Err((code, msg)) => Err(json_error(
-            StatusCode::from_u16(code).unwrap_or(StatusCode::FORBIDDEN),
-            msg,
-        )),
-    }
+    let rx = map_internal_err(state.manager.internal_delegate_task(token, req).await)?;
+    ndjson_stream_response(rx)
+}
+
+async fn internal_mcp_cancel_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<InternalCancelDelegateRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let token = extract_hub_token(&headers)?;
+    map_internal_err(
+        state
+            .manager
+            .internal_cancel_delegate_request(token, &req.client_request_id)
+            .await,
+    )?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn internal_mcp_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<InternalDelegateRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let token = extract_hub_token(&headers)?;
+    let summary = map_internal_err(state.manager.internal_start_sub_agent(token, req).await)?;
+    Ok(Json(serde_json::to_value(summary).unwrap_or(Value::Null)))
+}
+
+async fn internal_mcp_wait(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<InternalWaitSubAgentsRequest>,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    let token = extract_hub_token(&headers)?;
+    let rx = map_internal_err(state.manager.internal_wait_sub_agents(token, req).await)?;
+    ndjson_stream_response(rx)
+}
+
+async fn internal_mcp_list_sub_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let token = extract_hub_token(&headers)?;
+    let list = map_internal_err(state.manager.internal_list_sub_sessions(token).await)?;
+    Ok(Json(serde_json::to_value(list).unwrap_or_else(|_| json!([]))))
+}
+
+async fn internal_mcp_get_sub_agent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(sub_session_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let token = extract_hub_token(&headers)?;
+    let summary = map_internal_err(
+        state
+            .manager
+            .internal_get_sub_agent(token, &sub_session_id)
+            .await,
+    )?;
+    Ok(Json(serde_json::to_value(summary).unwrap_or(Value::Null)))
+}
+
+async fn internal_mcp_cancel_sub_agent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(sub_session_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let token = extract_hub_token(&headers)?;
+    let summary = map_internal_err(
+        state
+            .manager
+            .internal_cancel_sub_agent(token, &sub_session_id)
+            .await,
+    )?;
+    Ok(Json(serde_json::to_value(summary).unwrap_or(Value::Null)))
+}
+
+async fn internal_mcp_close_sub_agent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(sub_session_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let token = extract_hub_token(&headers)?;
+    let summary = map_internal_err(
+        state
+            .manager
+            .internal_close_sub_agent(token, &sub_session_id)
+            .await,
+    )?;
+    Ok(Json(serde_json::to_value(summary).unwrap_or(Value::Null)))
 }

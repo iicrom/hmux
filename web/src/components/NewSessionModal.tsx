@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useHub } from "../store/hubStore";
 import type {
   AgentSessionCapabilities,
+  CollaborationConfig,
   HistoricalSessionItem,
   NewModalTab,
   ProjectCheckResponse,
@@ -10,7 +11,6 @@ import type {
 import { formatContextSize } from "./AgentsConfigModal";
 import { DirectoryPickerModal } from "./DirectoryPickerModal";
 import {
-  IconCheck,
   IconColumns,
   IconCpu,
   IconFolder,
@@ -20,6 +20,7 @@ import {
   IconPlus,
   IconRefresh,
   IconSearch,
+  IconShieldAlert,
   IconSliders,
   IconTrash,
   IconX,
@@ -50,6 +51,7 @@ export const NewSessionModal: React.FC = () => {
     setNewModalOpen,
     setAgentsModalOpen,
     createSession,
+    saveProjectCollaboration,
     fetchAgentHistory,
     loadHistoricalSession,
     deleteHistoricalSession,
@@ -64,6 +66,19 @@ export const NewSessionModal: React.FC = () => {
   const [checking, setChecking] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Interactive project/session collaboration config state
+  const [collabEnabled, setCollabEnabled] = useState(false);
+  const [collabMaxDepth, setCollabMaxDepth] = useState(1);
+  const [collabMaxFanOut, setCollabMaxFanOut] = useState(3);
+  const [collabMaxIdle, setCollabMaxIdle] = useState(6);
+  const [collabMode, setCollabMode] = useState<"read-only" | "read-write">("read-only");
+  const [collabAllowedAgents, setCollabAllowedAgents] = useState<string[] | null>(null);
+  const [collabDirty, setCollabDirty] = useState(false);
+  const [collabSaving, setCollabSaving] = useState(false);
+  const [collabNotice, setCollabNotice] = useState<string | null>(null);
+  const [collabError, setCollabError] = useState<string | null>(null);
+  const [collabExpanded, setCollabExpanded] = useState(false);
 
   // History browser state
   const [historyScope, setHistoryScope] = useState<"all" | "cwd">("all");
@@ -115,11 +130,24 @@ export const NewSessionModal: React.FC = () => {
     }
   }, [state.newModalOpen, cwd, state.recentCwds]);
 
+  const syncCollabFromProjectCheck = useCallback((data: ProjectCheckResponse) => {
+    setCollabEnabled(Boolean(data.collaboration_enabled));
+    setCollabMaxDepth(Math.max(1, Math.min(3, data.max_depth || 1)));
+    setCollabMaxFanOut(Math.max(1, Math.min(16, data.max_fan_out || 3)));
+    setCollabMaxIdle(Math.max(1, Math.min(32, data.max_idle_sub_sessions || 6)));
+    setCollabMode(data.sub_agent_mode === "read-write" ? "read-write" : "read-only");
+    setCollabAllowedAgents(data.allowed_sub_agents ?? null);
+    setCollabDirty(false);
+    setCollabError(null);
+    setCollabNotice(null);
+  }, []);
+
   useEffect(() => {
-    if (!state.newModalOpen || modeTab !== "new") return;
+    if (!state.newModalOpen) return;
     const trimmed = cwd.trim();
     if (!trimmed) {
       setProjectCheck(null);
+      setCollabDirty(false);
       return;
     }
     const timer = setTimeout(async () => {
@@ -129,6 +157,7 @@ export const NewSessionModal: React.FC = () => {
         if (res.ok) {
           const data = (await res.json()) as ProjectCheckResponse;
           setProjectCheck(data);
+          syncCollabFromProjectCheck(data);
         }
       } catch {
         // ignore transient errors
@@ -137,7 +166,7 @@ export const NewSessionModal: React.FC = () => {
       }
     }, 200);
     return () => clearTimeout(timer);
-  }, [cwd, state.newModalOpen, modeTab]);
+  }, [cwd, state.newModalOpen, syncCollabFromProjectCheck]);
 
   const loadHistoryList = useCallback(
     async (targetAgentId: string, scope: "all" | "cwd", filterCwd: string) => {
@@ -199,6 +228,36 @@ export const NewSessionModal: React.FC = () => {
     }
   };
 
+  const buildCollaborationConfig = (): CollaborationConfig => ({
+    enabled: collabEnabled,
+    allowedSubAgents: collabAllowedAgents,
+    maxDepth: collabMaxDepth,
+    maxFanOut: collabMaxFanOut,
+    maxIdleSubSessions: collabMaxIdle,
+    subAgentMode: collabMode,
+    ...(projectCheck?.agent_session_modes &&
+    Object.keys(projectCheck.agent_session_modes).length > 0
+      ? { agentSessionModes: projectCheck.agent_session_modes }
+      : {}),
+  });
+
+  const handleSaveProjectCollab = async () => {
+    if (!cwd.trim()) return;
+    setCollabSaving(true);
+    setCollabError(null);
+    setCollabNotice(null);
+    try {
+      const saved = await saveProjectCollaboration(cwd.trim(), buildCollaborationConfig());
+      setProjectCheck(saved);
+      syncCollabFromProjectCheck(saved);
+      setCollabNotice("已写入项目 .agents/hub.json");
+    } catch (err) {
+      setCollabError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCollabSaving(false);
+    }
+  };
+
   const handleOpenHistoricalItem = async (item: HistoricalSessionItem) => {
     if (item.active_tab_id && state.sessions[item.active_tab_id]) {
       selectTab(item.active_tab_id, state.newModalTargetPane);
@@ -216,6 +275,7 @@ export const NewSessionModal: React.FC = () => {
           title: item.title,
           updated_at: item.updated_at,
           mode: restoreMode,
+          ...(collabDirty ? { collaboration_override: buildCollaborationConfig() } : {}),
         },
         state.newModalTargetPane
       );
@@ -251,6 +311,7 @@ export const NewSessionModal: React.FC = () => {
           session_id: sid,
           cwd: cwd.trim(),
           mode: restoreMode,
+          ...(collabDirty ? { collaboration_override: buildCollaborationConfig() } : {}),
         },
         state.newModalTargetPane
       );
@@ -307,7 +368,12 @@ export const NewSessionModal: React.FC = () => {
     }
     setSubmitting(true);
     try {
-      await createSession(agentId, cwd.trim(), state.newModalTargetPane);
+      await createSession(
+        agentId,
+        cwd.trim(),
+        state.newModalTargetPane,
+        collabDirty ? buildCollaborationConfig() : null
+      );
       setNewModalOpen(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -438,6 +504,14 @@ export const NewSessionModal: React.FC = () => {
                           {a.name}
                         </span>
                         <div className="flex items-center gap-1">
+                          {a.allow_as_sub_agent === false && (
+                            <span
+                              className="rounded bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-medium text-amber-600 dark:text-amber-300"
+                              title="默认禁止被其他 Agent 作为 Sub-Agent 委派，仍可作为主会话启动"
+                            >
+                              禁子代理
+                            </span>
+                          )}
                           <span
                             className={`rounded px-1.5 py-0.2 text-[10px] font-medium ${
                               installed
@@ -555,42 +629,246 @@ export const NewSessionModal: React.FC = () => {
                 )}
               </div>
 
-              {/* Live Collaboration Config Inspection Card */}
+              {/* Live Interactive Collaboration Configuration Card */}
               {(checking || projectCheck) && (
-                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-panel-alt)] p-3 text-xs">
+                <div className="space-y-2.5 rounded-xl border border-[var(--border-default)] bg-[var(--bg-panel-alt)] p-3 text-xs">
                   {checking ? (
                     <span className="text-[var(--text-muted)]">
                       正在检测目录与 `.agents/hub.json` 协作配置...
                     </span>
                   ) : projectCheck?.error ? (
-                    <span className="font-medium text-rose-500">⚠️ {projectCheck.error}</span>
-                  ) : projectCheck?.collaboration_enabled ? (
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-1.5 font-semibold text-indigo-600 dark:text-indigo-300">
-                        <IconNetwork size={14} />
-                        <span>已启用项目级多 Agent 协作（方案 A · 动态注入 Loopback MCP）</span>
-                      </div>
-                      <div className="text-[11px] text-[var(--text-secondary)]">
-                        允许委派白名单:{" "}
-                        <strong>
-                          {projectCheck.allowed_sub_agents === null
-                            ? "全部已注册 Agent (除自身)"
-                            : projectCheck.allowed_sub_agents.length === 0
-                              ? "空（禁止委派）"
-                              : projectCheck.allowed_sub_agents.join(", ")}
-                        </strong>
-                        {" · "}最大深度: <strong>{projectCheck.max_depth}</strong>
-                        {" · "}最大并发子代理: <strong>{projectCheck.max_fan_out}</strong>
-                        {" · "}子代理模式: <strong>{projectCheck.sub_agent_mode}</strong>
-                      </div>
-                    </div>
+                    <span className="font-medium text-rose-500">⚠ {projectCheck.error}</span>
                   ) : (
-                    <div className="flex items-center gap-1.5 text-[var(--text-secondary)]">
-                      <IconCheck size={14} className="text-emerald-500" />
-                      <span>
-                        目录有效 · 普通独立模式（未开启 `.agents/hub.json`，零 MCP 注入）
-                      </span>
-                    </div>
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <IconNetwork
+                            size={14}
+                            className={
+                              collabEnabled
+                                ? "text-indigo-500"
+                                : "text-[var(--text-muted)]"
+                            }
+                          />
+                          <span
+                            className={`font-semibold ${
+                              collabEnabled
+                                ? "text-indigo-600 dark:text-indigo-300"
+                                : "text-[var(--text-secondary)]"
+                            }`}
+                          >
+                            {collabEnabled
+                              ? "Sub-Agent 协作已启用 (动态注入 Loopback MCP)"
+                              : "普通独立模式 (未启用 MCP Sub-Agent 注入)"}
+                          </span>
+                          {collabDirty ? (
+                            <span className="rounded bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-medium text-amber-600 dark:text-amber-300">
+                              仅本次会话覆盖 (未写文件)
+                            </span>
+                          ) : projectCheck?.has_hub_file ? (
+                            <span className="rounded bg-emerald-500/15 px-1.5 py-0.2 font-mono text-[10px] text-emerald-600 dark:text-emerald-300">
+                              .agents/hub.json
+                            </span>
+                          ) : null}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setCollabExpanded((v) => !v)}
+                          className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        >
+                          {collabExpanded ? "收起协作参数" : "调整协作参数"}
+                        </button>
+                      </div>
+
+                      {collabExpanded && (
+                        <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <label className="inline-flex cursor-pointer items-center gap-2">
+                              <input
+                                type="checkbox"
+                                checked={collabEnabled}
+                                onChange={(e) => {
+                                  setCollabEnabled(e.target.checked);
+                                  setCollabDirty(true);
+                                }}
+                                className="h-3.5 w-3.5 rounded accent-indigo-600"
+                              />
+                              <span className="font-medium text-[var(--text-primary)]">
+                                为本次主会话注入 Sub-Agent MCP 工具
+                              </span>
+                            </label>
+
+                            <div className="flex items-center gap-1.5">
+                              {(["read-only", "read-write"] as const).map((m) => (
+                                <button
+                                  key={m}
+                                  type="button"
+                                  onClick={() => {
+                                    setCollabMode(m);
+                                    setCollabDirty(true);
+                                  }}
+                                  className={`rounded-md border px-2 py-0.5 font-mono text-[11px] ${
+                                    collabMode === m
+                                      ? "border-indigo-500 bg-indigo-600 text-white"
+                                      : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+                                  }`}
+                                >
+                                  {m}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-3 gap-2">
+                            <label className="block">
+                              <span className="mb-0.5 block text-[10px] text-[var(--text-muted)]">
+                                最大深度 maxDepth (1-3)
+                              </span>
+                              <input
+                                type="number"
+                                min={1}
+                                max={3}
+                                value={collabMaxDepth}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  if (Number.isFinite(v)) {
+                                    setCollabMaxDepth(Math.max(1, Math.min(3, Math.trunc(v))));
+                                    setCollabDirty(true);
+                                  }
+                                }}
+                                className="hmux-input w-full rounded-lg border px-2 py-1 font-mono text-xs"
+                              />
+                            </label>
+                            <label className="block">
+                              <span className="mb-0.5 block text-[10px] text-[var(--text-muted)]">
+                                活跃并发上限 maxFanOut
+                              </span>
+                              <input
+                                type="number"
+                                min={1}
+                                max={16}
+                                value={collabMaxFanOut}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  if (Number.isFinite(v)) {
+                                    setCollabMaxFanOut(Math.max(1, Math.min(16, Math.trunc(v))));
+                                    setCollabDirty(true);
+                                  }
+                                }}
+                                className="hmux-input w-full rounded-lg border px-2 py-1 font-mono text-xs"
+                              />
+                            </label>
+                            <label className="block">
+                              <span className="mb-0.5 block text-[10px] text-[var(--text-muted)]">
+                                空闲驻留上限 maxIdle
+                              </span>
+                              <input
+                                type="number"
+                                min={1}
+                                max={32}
+                                value={collabMaxIdle}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  if (Number.isFinite(v)) {
+                                    setCollabMaxIdle(Math.max(1, Math.min(32, Math.trunc(v))));
+                                    setCollabDirty(true);
+                                  }
+                                }}
+                                className="hmux-input w-full rounded-lg border px-2 py-1 font-mono text-xs"
+                              />
+                            </label>
+                          </div>
+
+                          <div>
+                            <div className="mb-1 flex items-center justify-between text-[10px] text-[var(--text-muted)]">
+                              <span>允许作为 Sub-Agent 的 Agent 白名单（未固定则允许全部合规 Agent）</span>
+                              {collabAllowedAgents !== null && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setCollabAllowedAgents(null);
+                                    setCollabDirty(true);
+                                  }}
+                                  className="text-indigo-500 hover:underline"
+                                >
+                                  重置为全部合规
+                                </button>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {state.agents
+                                .filter((a) => a.allow_as_sub_agent !== false)
+                                .map((a) => {
+                                  const selected =
+                                    collabAllowedAgents === null ||
+                                    collabAllowedAgents.includes(a.id);
+                                  return (
+                                    <button
+                                      key={a.id}
+                                      type="button"
+                                      onClick={() => {
+                                        const eligibleIds = state.agents
+                                          .filter((x) => x.allow_as_sub_agent !== false)
+                                          .map((x) => x.id);
+                                        const base =
+                                          collabAllowedAgents ?? eligibleIds;
+                                        const next = base.includes(a.id)
+                                          ? base.filter((id) => id !== a.id)
+                                          : [...base, a.id];
+                                        setCollabAllowedAgents(next);
+                                        setCollabDirty(true);
+                                      }}
+                                      className={`rounded-md border px-2 py-0.5 font-mono text-[11px] ${
+                                        selected
+                                          ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
+                                          : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-muted)] line-through"
+                                      }`}
+                                    >
+                                      {a.id}
+                                    </button>
+                                  );
+                                })}
+                            </div>
+                            {state.agents.some((a) => a.allow_as_sub_agent === false) && (
+                              <div className="mt-1 flex items-center gap-1 text-[10px] text-amber-600 dark:text-amber-300">
+                                <IconShieldAlert size={11} />
+                                <span>
+                                  已自动排除禁止作为子代理的 Agent (
+                                  {state.agents
+                                    .filter((a) => a.allow_as_sub_agent === false)
+                                    .map((a) => a.id)
+                                    .join(", ")}
+                                  )
+                                </span>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
+                            <span className="text-[10px] text-[var(--text-muted)]">
+                              提示：不保存则仅作为本次会话的临时协作参数，不污染 Git 仓库。
+                            </span>
+                            <button
+                              type="button"
+                              disabled={collabSaving || !projectCheck?.exists || !projectCheck?.is_dir}
+                              onClick={() => void handleSaveProjectCollab()}
+                              className="rounded-lg border border-indigo-500/50 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-semibold text-indigo-600 hover:bg-indigo-500/20 disabled:opacity-45 dark:text-indigo-300"
+                            >
+                              {collabSaving ? "保存中..." : "保存到 .agents/hub.json"}
+                            </button>
+                          </div>
+
+                          {collabError && (
+                            <div className="text-[11px] text-rose-500">⚠ {collabError}</div>
+                          )}
+                          {collabNotice && (
+                            <div className="text-[11px] text-emerald-600 dark:text-emerald-300">
+                              ✓ {collabNotice}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
               )}

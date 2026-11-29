@@ -9,7 +9,12 @@ import React, {
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { useHub } from "../store/hubStore";
-import type { PlanEntry, SessionSnapshot, TimelineItem } from "../types/protocol";
+import type {
+  PlanEntry,
+  SessionSnapshot,
+  SubAgentSummary,
+  TimelineItem,
+} from "../types/protocol";
 import {
   IconArrowUp,
   IconBrain,
@@ -21,6 +26,8 @@ import {
   IconNetwork,
   IconShieldAlert,
   IconSparkles,
+  IconStop,
+  IconX,
 } from "./Icons";
 import { StatusPill } from "./StatusBadge";
 import { ToolCard } from "./ToolCard";
@@ -544,12 +551,33 @@ const PlanCard = memo<{ entries: PlanEntry[]; markdown?: string }>(
 );
 PlanCard.displayName = "PlanCard";
 
+function formatElapsedMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "0s";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const min = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return `${min}m ${rem}s`;
+}
+
 const SubAgentEventCard: React.FC<{
   childTabId: string;
   agentName: string;
   subAgentMode: string | null;
-}> = ({ childTabId, agentName, subAgentMode }) => {
-  const { state, selectTab, openInSplit, setApprovalCenterOpen } = useHub();
+  summary?: SubAgentSummary;
+}> = ({ childTabId, agentName, subAgentMode, summary }) => {
+  const {
+    state,
+    selectTab,
+    openInSplit,
+    setApprovalCenterOpen,
+    cancelSession,
+    closeSession,
+  } = useHub();
+  const [promptExpanded, setPromptExpanded] = useState(false);
+  const [responseExpanded, setResponseExpanded] = useState(true);
+
   const childSession = state.sessions[childTabId];
   const pendingCount =
     (state.pendingPermissions[childTabId] ?? []).length +
@@ -559,6 +587,26 @@ const SubAgentEventCard: React.FC<{
     .reverse()
     .find((item) => item.kind === "assistant");
 
+  const processAlive = summary ? summary.process_alive : Boolean(childSession);
+  const effectiveStatus = childSession?.status ?? summary?.status;
+  const isBusy =
+    processAlive &&
+    (effectiveStatus === "running" ||
+      effectiveStatus === "starting" ||
+      effectiveStatus === "waiting_permission" ||
+      effectiveStatus === "waiting_elicitation");
+  const displayTitle = summary?.title || childSession?.title;
+  const logicalMode = summary?.sub_agent_mode || childSession?.sub_agent_mode || subAgentMode;
+  const appliedMode = summary?.applied_session_mode ?? childSession?.applied_session_mode;
+  const tokenUsage = summary?.token_usage ?? childSession?.token_usage;
+  const durationMs =
+    summary && summary.started_at > 0
+      ? Math.max(0, (summary.ended_at ?? summary.updated_at) - summary.started_at)
+      : null;
+  const finalResponse =
+    summary?.final_response?.trim() ||
+    (lastAssistant && lastAssistant.kind === "assistant" ? lastAssistant.text.trim() : "");
+
   return (
     <div className="rounded-xl border border-indigo-500/35 bg-indigo-500/[0.06] px-4 py-3 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -567,32 +615,63 @@ const SubAgentEventCard: React.FC<{
             <IconNetwork size={14} />
           </span>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <span className="font-semibold text-[var(--text-primary)]">
-                已拉起协作子代理 · {childSession?.agent_name ?? agentName}
+                {displayTitle
+                  ? `${displayTitle} · ${summary?.agent_name ?? childSession?.agent_name ?? agentName}`
+                  : `协作子代理 · ${summary?.agent_name ?? childSession?.agent_name ?? agentName}`}
               </span>
-              {childSession ? (
-                <StatusPill status={childSession.status} />
+              {effectiveStatus ? (
+                <StatusPill status={effectiveStatus} />
               ) : (
                 <span className="rounded bg-slate-500/20 px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
                   已结束
                 </span>
               )}
-              {(childSession?.sub_agent_mode ?? subAgentMode) && (
+              {!processAlive && (
+                <span className="rounded border border-slate-500/30 bg-slate-500/15 px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                  进程已释放 · 保留摘要
+                </span>
+              )}
+              {logicalMode && (
                 <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-300">
-                  {childSession?.sub_agent_mode ?? subAgentMode}
+                  {logicalMode}
+                </span>
+              )}
+              {appliedMode && (
+                <span
+                  className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-600 dark:text-emerald-300"
+                  title="实际通过 ACP session/set_mode 应用的模式"
+                >
+                  ACP:{appliedMode}
+                </span>
+              )}
+              {summary && summary.depth > 1 && (
+                <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                  D{summary.depth}
                 </span>
               )}
             </div>
-            <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-              会话 ID: <code className="font-mono">{childTabId.slice(0, 8)}</code> · 已产生{" "}
-              {childTimeline.length} 条消息/工具事件
+            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
+              <span>
+                ID: <code className="font-mono">{childTabId.slice(0, 8)}</code>
+              </span>
+              {summary && summary.turn_count > 1 && <span>· #{summary.turn_count} 轮</span>}
+              {durationMs !== null && durationMs > 0 && (
+                <span>· 耗时 {formatElapsedMs(durationMs)}</span>
+              )}
+              {tokenUsage && tokenUsage.total_tokens > 0 && (
+                <span className="font-mono">
+                  · {tokenUsage.total_tokens.toLocaleString()} tokens
+                </span>
+              )}
+              {processAlive && <span>· {childTimeline.length} 条事件</span>}
             </div>
           </div>
         </div>
 
-        {childSession && (
-          <div className="flex select-none items-center gap-1.5">
+        {processAlive && childSession ? (
+          <div className="flex select-none flex-wrap items-center gap-1.5">
             {pendingCount > 0 && (
               <button
                 type="button"
@@ -609,25 +688,96 @@ const SubAgentEventCard: React.FC<{
               className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-xs hover:bg-indigo-500"
             >
               <IconColumns size={12} />
-              <span>分屏并列查看</span>
+              <span>分屏查看</span>
             </button>
             <button
               type="button"
               onClick={() => selectTab(childTabId, "primary")}
-              className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
+              className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
             >
-              切换至子会话
+              跳转
+            </button>
+            {isBusy && (
+              <button
+                type="button"
+                onClick={() => void cancelSession(childTabId)}
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-600 hover:bg-amber-500/20 dark:text-amber-300"
+                title="中断当前子代理轮次"
+              >
+                <IconStop size={10} />
+                <span>停止</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void closeSession(childTabId)}
+              className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-500/20 dark:text-rose-300"
+              title="关闭子代理会话进程（保留卡片摘要）"
+            >
+              <IconX size={11} />
+              <span>关闭</span>
             </button>
           </div>
+        ) : (
+          <span
+            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10px] text-[var(--text-muted)]"
+            title="子代理进程已释放，历史摘要已保留"
+          >
+            只读归档摘要
+          </span>
         )}
       </div>
 
-      {lastAssistant && lastAssistant.kind === "assistant" && (
-        <div className="mt-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-2 text-[11px] text-[var(--text-secondary)] select-text">
-          <div className="mb-0.5 select-none text-[10px] font-medium text-[var(--text-muted)]">
-            最新回复摘要:
+      {summary?.prompt_preview && (
+        <div className="mt-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-2.5 py-1.5 text-[11px]">
+          <button
+            type="button"
+            onClick={() => setPromptExpanded((v) => !v)}
+            className="flex w-full items-center justify-between text-left text-[10px] font-medium text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+          >
+            <span>委派任务提示词</span>
+            <span>{promptExpanded ? "收起" : "展开"}</span>
+          </button>
+          <div
+            className={`mt-0.5 text-[var(--text-secondary)] whitespace-pre-wrap ${
+              promptExpanded ? "" : "line-clamp-1"
+            }`}
+          >
+            {summary.prompt_preview}
           </div>
-          <div className="line-clamp-2 whitespace-pre-wrap">{lastAssistant.text}</div>
+        </div>
+      )}
+
+      {summary?.latest_activity && (
+        <div className="mt-2 flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-indigo-500" />
+          <span className="truncate">{summary.latest_activity}</span>
+        </div>
+      )}
+
+      {summary?.error_message && (
+        <div className="mt-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-600 dark:text-rose-300">
+          ⚠ {summary.error_message}
+        </div>
+      )}
+
+      {finalResponse && (
+        <div className="mt-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-2 text-[11px] text-[var(--text-secondary)] select-text">
+          <button
+            type="button"
+            onClick={() => setResponseExpanded((v) => !v)}
+            className="mb-1 flex w-full items-center justify-between select-none text-[10px] font-medium text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+          >
+            <span>{effectiveStatus === "idle" ? "最终回复摘要" : "最新输出摘要"}</span>
+            <span>{responseExpanded ? "折叠" : "展开"}</span>
+          </button>
+          {responseExpanded ? (
+            <div className="prose prose-xs max-w-none break-words dark:prose-invert">
+              <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{finalResponse}</ReactMarkdown>
+            </div>
+          ) : (
+            <div className="line-clamp-2 whitespace-pre-wrap">{finalResponse}</div>
+          )}
         </div>
       )}
     </div>
@@ -850,6 +1000,7 @@ export const ChatStream: React.FC<{
                   childTabId={item.childTabId}
                   agentName={item.agentName}
                   subAgentMode={item.subAgentMode}
+                  summary={item.summary}
                 />
               );
           }

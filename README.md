@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.2.0-indigo" alt="Version 0.2.0" />
+  <img src="https://img.shields.io/badge/version-0.2.1-indigo" alt="Version 0.2.1" />
   <img src="https://img.shields.io/badge/rust-edition%202024-orange" alt="Rust Edition 2024" />
   <img src="https://img.shields.io/badge/ACP-v1%20native-emerald" alt="ACP v1 Native" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License Apache-2.0" />
@@ -40,12 +40,14 @@ It brings all your locally installed ACP-compatible coding agents—such as **Cl
   - **Dynamic Session Configuration**: Live switching of agent models and reasoning effort / thought levels via `session/set_config_option`.
   - **Interactive Permissions & Elicitations**: Native support for `session/request_permission` and `elicitation/create` (both structured **Form** schema validation and **URL** browser workflows with `elicitation/complete`), accessible inline per pane or via the cross-session **Global Approval & Elicitation Center**.
   - **Slash Commands & Telemetry**: Automatic discovery of ACP `available_commands` with `/` autocomplete, real-time token usage breakdown (input, output, thought, cached read/write), context window usage meters, and session cost badges.
-- **Controlled Project-Level Sub-Agent Collaboration (Scheme A)**
-  - **Zero Pollution by Default**: Projects without `.agents/hub.json` (or with `collaboration.enabled: false`) receive no MCP injection—agents run with zero extra tool overhead.
-  - **Loopback MCP Delegation**: Root sessions in collaboration-enabled projects receive two built-in MCP tools (`list_agents` and `delegate_task`) with NDJSON streaming heartbeats (`notifications/progress`) and multi-turn follow-up support via `sub_session_id`.
-  - **Dual-Layer Anti-Recursion & Guardrails**:
-    - *Layer 1 (`mcp-relay`)*: When `AGENT_HUB_DEPTH >= AGENT_HUB_MAX_DEPTH`, `tools/list` returns `{"tools": []}` so sub-agents experience zero context pollution.
-    - *Layer 2 (Bridge `/internal/mcp`)*: Authenticates every request via a per-session high-entropy `X-Hub-Token`, enforcing a hard v0.1 depth ceiling (`maxDepth <= 1`), `allowedSubAgents` whitelists, call-stack cycle prevention, `maxFanOut` concurrency limits, and `read-only` sub-agent constraints.
+  - **Controlled Project-Level Sub-Agent Collaboration (Scheme A)**
+  - **Zero Pollution by Default**: Projects without `.agents/hub.json` (or with `collaboration.enabled: false`) receive no MCP injection—agents run with zero extra tool overhead. Users can also enable temporary per-session collaboration (`collaboration_override` in UI/API or `--collab` in CLI) without creating or dirtying `.agents/hub.json` in Git, or explicitly persist settings via `PUT /api/projects/collaboration`.
+  - **Compliance Guard for Antigravity (`agy`)**: `agy` / Antigravity is configured with `allow_as_sub_agent: false` by default (preventing violation of user agreements). It can still be launched directly as a human root session (`depth == 0`), while `list_agents` and delegation at `depth > 0` block it unless explicitly enabled in `agents.json` or the Agents Config Modal.
+  - **Sync & Async Loopback MCP Delegation**: Collaboration-enabled sessions receive 8 MCP tools (`list_agents`, `delegate_task` with cancellation propagation, plus async/management primitives `start_sub_agent`, `wait_sub_agents`, `get_sub_agent`, `list_sub_sessions`, `cancel_sub_agent`, and `close_sub_agent`) with NDJSON progress heartbeats and multi-turn reuse via `sub_session_id`.
+  - **Native ACP Session Mode Priority + Permission Fallback**: Sub-agent launches can map logical modes (`read-only` / `read-write`) to native ACP `session/set_mode` presets (`sub_agent_modes` in `agents.json` or `agentSessionModes` in `.agents/hub.json`), falling back gracefully to standard ACP permission approval when unsupported. Users can also inspect/switch ACP modes live via `/mode` or UI controls.
+  - **Anti-Recursion, Call-Stack Guardrails & Idle Pool Reaping**:
+    - *Layer 1 (`mcp-relay`)*: When `AGENT_HUB_DEPTH >= AGENT_HUB_MAX_DEPTH`, `tools/list` returns `{"tools": []}` so leaf sub-agents experience zero tool overhead.
+    - *Layer 2 (Bridge `/internal/mcp`)*: Authenticates every request via a per-session high-entropy `X-Hub-Token`, enforcing configurable `maxDepth` (`1` default, ceiling `3`), `allowedSubAgents` whitelists, `call_stack` cycle prevention, `read-only` mode ceiling inheritance across hops, active-only `maxFanOut` concurrency limits, and `maxIdleSubSessions` LRU process eviction (retaining `SubAgentSummary` cards).
   - **Cascade Cancel & Process-Tree Reaping**: Cancelling or closing a parent session automatically cascades `session/cancel` or process-group termination (`SIGTERM` -> grace period -> `SIGKILL`) to all child sessions.
 - **Single-Window Multi-Pane Web Workbench**
   - **Hierarchical Session Tree**: Displays parent and nested sub-agent sessions with live status lamps (`Starting`, `Idle`, `Running`, `WaitingPermission`, `WaitingElicitation`, `Error`, `Closed`) and browser notifications.
@@ -82,13 +84,14 @@ It brings all your locally installed ACP-compatible coding agents—such as **Cl
                   |                                               |
                   v                                               v
 +-----------------------------------+           +-----------------------------------+
-|   Root ACP Agent Process (D0)     |           |    Sub-Agent ACP Process (D1)     |
-|   (e.g. Claude Code / Codex)      |           |    (e.g. Antigravity CLI `agy`)   |
-|                 |                 |           |                                   |
-|     spawns via `session/new`      |           |  `mcp_servers: []` (Zero MCP,     |
-|                 v                 |           |   depth-gated & read-only prompt) |
-|  +-----------------------------+  |           +-----------------------------------+
-|  | `hmux mcp-relay`            |  |                             ^
+|   Root ACP Agent Process (D0)     |           |    Sub-Agent ACP Process (D1..D3) |
+|   (e.g. Claude Code / `agy`)      |           |    (e.g. Codex CLI / Claude Code) |
+|                 |                 |           |    (`agy` blocked at depth > 0)   |
+|     spawns via `session/new`      |           |  Native `session/set_mode` or     |
+|                 v                 |           |  approval fallback; zero MCP if   |
+|  +-----------------------------+  |           |  `depth >= maxDepth`              |
+|  | `hmux mcp-relay`            |  |           +-----------------------------------+
+|  | (stdio MCP Server)          |  |                             ^
 |  | (stdio MCP Server)          |  |                             |
 |  +--------------+--------------+  |                             |
 +-----------------|-----------------+                             |
@@ -193,6 +196,8 @@ Global options (`hmux`, `hmux tui`, `hmux serve`, `hmux ls`, `hmux kill-server`)
 | --- | --- | --- |
 | `-a, --agent <ID>` | Immediately create a root session for `<ID>` on TUI launch | None |
 | `-C, --cwd <DIR>` | Initial working directory for TUI / `-a` quick launch | `$PWD` |
+| `--collab` | Enable Sub-Agent Loopback MCP collaboration temporarily for this TUI launch without writing `.agents/hub.json` | Disabled |
+| `--sub-agent-mode <MODE>` | Logical Sub-Agent mode ceiling (`read-only` \| `read-write`) when using `--collab` | `read-only` |
 | `--bind <ADDR>` | Override listen address (must be a loopback IP such as `127.0.0.1:4321` or `[::1]:4321`) | Value in `agents.json` (`127.0.0.1:4321`) |
 | `--config <PATH>` | Path to global agent registry JSON file | `~/.hmux/agents.json` |
 | `--web-dir <DIR>` | Directory containing built frontend assets (`index.html`) | Auto-detected (`$HMUX_WEB_DIR` or `./web/dist`) |
@@ -229,7 +234,12 @@ Loaded on startup (and editable live from the Web Console via the **Agents** con
       "command": "/usr/local/bin/claude-agent-acp",
       "args": [],
       "env": {},
-      "context_window": 200000
+      "context_window": 200000,
+      "allow_as_sub_agent": true,
+      "sub_agent_modes": {
+        "readOnly": "plan",
+        "readWrite": "acceptEdits"
+      }
     },
     {
       "id": "agy",
@@ -238,7 +248,8 @@ Loaded on startup (and editable live from the Web Console via the **Agents** con
       "command": "agy",
       "args": ["acp"],
       "env": {},
-      "context_window": 1000000
+      "context_window": 1000000,
+      "allow_as_sub_agent": false
     },
     {
       "id": "codex",
@@ -257,46 +268,53 @@ Loaded on startup (and editable live from the Web Console via the **Agents** con
 - **`command`**: Executable path or binary name resolved against `PATH`. Hmux automatically checks whether each binary is installed and reports its resolved path in the UI.
 - **`args` / `env`**: Command-line arguments and extra environment variables passed to the ACP subprocess. System proxy settings (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, or macOS `scutil --proxy`) are inherited automatically.
 - **`context_window`** *(optional)*: Fallback context window size (in tokens) used to render the context utilization gauge before the agent reports its own limit.
+- **`allow_as_sub_agent`** *(boolean)*: Whether this agent can appear in `list_agents` and accept `delegate_task` / `start_sub_agent` calls (`depth > 0`). Defaults to **`false` for Antigravity (`agy`)** to avoid violating user agreements, and **`true` for all other agents**. Root sessions (`depth == 0`) initiated directly by a user are always allowed regardless of this setting.
+- **`sub_agent_modes`** *(optional)*: Maps logical Sub-Agent modes (`readOnly`, `readWrite`) to native ACP Session Mode IDs (for example `claude`: `plan`/`acceptEdits`, `codex`: `read-only`/`auto`, `opencode`: `plan`/`build`).
 
 ### 2. Project-Level Collaboration Config (`<project_cwd>/.agents/hub.json`)
 
-Read on demand when creating a root session in `<project_cwd>`. **If this file is absent or `collaboration.enabled` is `false`, Hmux does not inject any MCP server into the session.**
+Read on demand when creating a root session in `<project_cwd>` (or persisted from Web/TUI via `PUT /api/projects/collaboration`). **If this file is absent (or `collaboration.enabled` is `false`) and no per-session `collaboration_override` / `--collab` is passed, Hmux injects zero MCP servers.**
 
 ```json
 {
   "collaboration": {
     "enabled": true,
-    "allowedSubAgents": ["agy", "codex"],
+    "allowedSubAgents": ["claude", "codex"],
     "maxDepth": 1,
     "maxFanOut": 3,
-    "subAgentMode": "read-only"
+    "maxIdleSubSessions": 6,
+    "subAgentMode": "read-only",
+    "agentSessionModes": {
+      "codex": { "readOnly": "read-only", "readWrite": "auto" }
+    }
   }
 }
 ```
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `enabled` | `boolean` | `false` | Enables dynamic Loopback MCP injection (`hmux mcp-relay`) for root sessions (`depth == 0`) in this project. |
-| `allowedSubAgents` | `string[] \| null` | `null` (all except self) | Whitelist of agent IDs that can be delegated to. An empty array `[]` blocks all delegation. Omitting the field allows any registered agent not currently in the call stack. |
-| `maxDepth` | `u8` | `1` | Maximum delegation depth. Clamped to `min(val, 1)` in v0.1 so sub-agents can never spawn further sub-agents. |
-| `maxFanOut` | `usize` | `3` | Maximum number of concurrent active child sessions under a single root session. |
-| `subAgentMode` | `string` | `"read-only"` | When set to `"read-only"`, Hmux prepends strict read-only guardrails to the sub-agent's initial prompt and marks any permission/elicitation requests from that sub-agent with a read-only warning badge. |
+| `enabled` | `boolean` | `false` | Enables dynamic Loopback MCP injection (`hmux mcp-relay`) for collaboration-enabled sessions in this project. |
+| `allowedSubAgents` | `string[] \| null` | `null` (all eligible except stack) | Whitelist of agent IDs that can be delegated to. Empty array `[]` blocks all delegation. Agents with `allow_as_sub_agent: false` (such as `agy` by default) are always excluded regardless of whitelist. |
+| `maxDepth` | `u8` | `1` | Maximum delegation depth (`1` default, configurable up to `MAX_DEPTH_CEILING = 3`). Sub-agents spawned at `depth == maxDepth` run with zero MCP tools; intermediate hops inherit `read-only` ceiling and call-stack cycle checks. |
+| `maxFanOut` | `usize` | `3` | Maximum number of **concurrently active** (`Starting`/`Running`/waiting approval) child sessions per parent session. Idle reusable child sessions do not count against active fan-out. |
+| `maxIdleSubSessions` | `usize` | `6` | Maximum number of idle child sub-agent processes kept warm per parent for follow-ups. Oldest idle child processes beyond this cap are evicted via LRU while preserving parent `SubAgentSummary` cards. |
+| `subAgentMode` | `string` | `"read-only"` | Default logical Sub-Agent permission mode ceiling (`"read-only"` \| `"read-write"`). Tries native ACP `session/set_mode` first (when configured) and falls back to strict `read-only` prompt instructions + human permission approval badges. |
+| `agentSessionModes` | `object` | `{}` | Optional project-level overrides mapping `<agent_id>` -> `{ readOnly, readWrite }` ACP Session Mode IDs (takes precedence over `agents.json` `sub_agent_modes`). |
 
 ---
 
 ## Built-in Loopback MCP Tools
 
-When collaboration is enabled for a root session, Hmux injects the `hmux` stdio MCP server exposing two tools to the primary agent:
+When collaboration is enabled for a session (`depth < maxDepth`), Hmux injects the `hmux` stdio MCP server exposing 8 tools:
 
-1. **`list_agents`**
-   - **Arguments**: `{}`
-   - **Returns**: JSON array of `{ id, name, description }` for all sub-agents permitted by `.agents/hub.json` (excluding the calling agent itself and any agent already in the call stack).
-2. **`delegate_task`**
-   - **Arguments**:
-     - `agent_id` *(string, required)*: Target sub-agent ID.
-     - `prompt` *(string, required)*: Task instructions for the sub-agent.
-     - `sub_session_id` *(string, optional)*: Existing child session ID (`tab_id`) from a prior delegation to send a multi-turn follow-up prompt.
-   - **Behavior**: Spawns (or reuses) the sub-agent tab in the Web Console, streams real-time ACP updates to the UI while forwarding heartbeats back to the parent via MCP `notifications/progress`, and returns `{ "sub_session_id": "...", "final_response": "...", "status": "completed" }` once the sub-agent completes its turn.
+1. **`list_agents`** — Returns `{ id, name, description, max_mode, configured_session_modes }` for all eligible sub-agents permitted by config, call stack, and `allow_as_sub_agent`.
+2. **`delegate_task`** — Synchronous blocking delegation (`agent_id`, `prompt`, optional `title`, `mode`, `sub_session_id`, `auto_close`). Streams ACP progress via MCP `notifications/progress`, supports follow-ups via `sub_session_id`, and propagates MCP `notifications/cancelled` / stdin EOF directly to child `session/cancel`.
+3. **`start_sub_agent`** — Starts (or reuses via `sub_session_id`) a child sub-agent asynchronously and immediately returns `{ sub_session_id, status, ... }` for parallel fan-out workflows.
+4. **`wait_sub_agents`** — Waits (`sub_session_ids`, `timeout_ms`) for any/all tracked sub-agents to settle or require approval, grouping results into `settled`, `waiting_approval`, and `running`.
+5. **`get_sub_agent`** — Inspects a single sub-agent's live or preserved `SubAgentSummary` (status, `process_alive`, `applied_session_mode`, `latest_activity`, `final_response`, tokens, timestamps).
+6. **`list_sub_sessions`** — Lists all `SubAgentSummary` records (active, idle reusable, and released/closed summaries) scoped to the calling parent session.
+7. **`cancel_sub_agent`** — Interrupts an active sub-agent turn cleanly via ACP `session/cancel`.
+8. **`close_sub_agent`** — Terminates an unneeded child process group while preserving its `SubAgentSummary` card in the UI.
 
 ---
 
@@ -350,19 +368,22 @@ All `<input>` and `<textarea>` elements in Hmux natively support Emacs Readline 
 | --- | --- |
 | `GET /api/agents` | List all registered agents in `agents.json` with `installed` status and `resolved_path`. |
 | `POST /api/agents` | Register a new agent definition and persist to `agents.json`. |
-| `PUT /api/agents/{agent_id}` | Update an existing agent definition in `agents.json`. |
+| `PUT /api/agents/{agent_id}` | Update an existing agent definition in `agents.json` (including `allow_as_sub_agent` and `sub_agent_modes`). |
+| `POST /api/agents/{agent_id}/probe-modes` | Briefly start a temporary ACP handshake to discover supported `session_modes` / `config_options` for an agent. |
 | `DELETE /api/agents/{agent_id}` | Remove an agent definition from `agents.json`. |
 | `GET /api/agents/{agent_id}/history?cwd=...&cursor=...` | List historical ACP sessions (`session/list`) and session capabilities for an agent. |
 | `DELETE /api/agents/{agent_id}/history/{session_id}` | Delete a historical session via ACP `session/delete`. |
 | `GET /api/fs/browse?path=...&show_hidden=false` | Browse local directories with breadcrumbs, root shortcuts, Git repo detection, and `.agents/hub.json` detection. |
 | `POST /api/fs/mkdir` | Create a new directory (`{ "parent_path": "/abs/path", "name": "folder" }`). |
 | `GET /api/projects/check?cwd=/abs/path` | Validate a project directory and inspect its parsed `.agents/hub.json` collaboration settings. |
+| `PUT /api/projects/collaboration` | Persist project collaboration settings (`{ "cwd": "/abs/path", "collaboration": { ... } }`) to `.agents/hub.json`. |
 | `GET /api/sessions` | Return snapshots (`SessionSnapshot`) of all active sessions. |
-| `POST /api/sessions` | Spawn a new root ACP session (`{ "agent_id": "claude", "cwd": "/abs/path" }`). |
-| `POST /api/sessions/load` | Restore a historical ACP session via `session/load` or `session/resume` (`{ "agent_id", "session_id", "cwd", "mode" }`). |
+| `POST /api/sessions` | Spawn a new root ACP session (`{ "agent_id": "claude", "cwd": "/abs/path", "collaboration_override"?: { ... } }`). |
+| `POST /api/sessions/load` | Restore a historical ACP session via `session/load` or `session/resume` (`{ "agent_id", "session_id", "cwd", "mode", "collaboration_override"?: { ... } }`). |
 | `GET /api/sessions/{tab_id}/events` | Fetch buffered historical WebSocket events (up to 2,000 events) for a session tab. |
 | `POST /api/sessions/{tab_id}/prompt` | Send a user prompt (`{ "text": "..." }`) to an idle session. |
 | `POST /api/sessions/{tab_id}/config` | Update an ACP session configuration option (`{ "config_id": "model", "value": "..." }`). |
+| `POST /api/sessions/{tab_id}/mode` | Switch an active session's native ACP Session Mode (`{ "mode_id": "..." }`) via `session/set_mode` (or `mode` config option fallback). |
 | `POST /api/sessions/{tab_id}/cancel` | Send `session/cancel` to a session and cascade cancellation to all active child sessions. |
 | `DELETE /api/sessions/{tab_id}` | Close a session and terminate its entire process tree (cascading to children). |
 | `POST /api/permissions/{request_id}` | Resolve a pending ACP tool permission request (`{ "outcome": "selected", "option_id": "..." }` or `{ "outcome": "cancelled" }`). |
@@ -374,7 +395,7 @@ Broadcasts real-time JSON envelopes to all connected browser clients:
 
 ```json
 {
-  "type": "session_update | session_created | session_status | permission_requested | permission_resolved | elicitation_requested | elicitation_resolved | elicitation_completed | agent_stderr | session_closed",
+  "type": "session_update | session_created | session_status | sub_agent_updated | permission_requested | permission_resolved | elicitation_requested | elicitation_resolved | elicitation_completed | agent_stderr | session_closed",
   "tab_id": "uuid",
   "parent_tab_id": "uuid | null",
   "timestamp": 1763890000000,

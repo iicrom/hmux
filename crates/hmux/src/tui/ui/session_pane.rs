@@ -48,6 +48,25 @@ fn current_select_label(session: &SessionSnapshot, target: SessionConfigOptionCa
     None
 }
 
+fn current_session_mode_label(session: &SessionSnapshot) -> Option<String> {
+    if let Some(modes) = &session.session_modes {
+        if let Some(m) = modes
+            .available_modes
+            .iter()
+            .find(|m| m.id == modes.current_mode_id)
+        {
+            return Some(m.name.clone());
+        }
+        if !modes.current_mode_id.is_empty() {
+            return Some(modes.current_mode_id.clone());
+        }
+    }
+    if let Some(lbl) = current_select_label(session, SessionConfigOptionCategory::Mode, "mode") {
+        return Some(lbl);
+    }
+    session.applied_session_mode.clone()
+}
+
 fn render_empty_pane(
     frame: &mut Frame,
     area: Rect,
@@ -618,9 +637,15 @@ fn render_pane_header(
             },
             Style::default().fg(state.theme.status_warn),
         ));
+        if let Some(m) = &session.applied_session_mode {
+            left_spans.push(Span::styled(
+                format!(" [ACP:{m}]"),
+                Style::default().fg(state.theme.accent_secondary),
+            ));
+        }
     } else if session.collaboration_enabled {
         left_spans.push(Span::styled(
-            " [协作MCP]",
+            format!(" [协作MCP D0..{}]", session.max_depth),
             Style::default().fg(state.theme.accent),
         ));
     }
@@ -718,6 +743,18 @@ fn render_pane_header(
                 .fg(state.theme.text_primary)
                 .bg(state.theme.bg_surface),
             Some(HitTarget::PaneSelectModel(pane)),
+        );
+    }
+    if let Some(mode_lbl) = current_session_mode_label(session) {
+        let clickable = session.session_modes.is_some()
+            || find_config_option(&session.config_options, SessionConfigOptionCategory::Mode, "mode")
+                .is_some();
+        push_chip(
+            format!(" 模式:{} ", truncate_to_width(&mode_lbl, 12)),
+            Style::default()
+                .fg(state.theme.status_warn)
+                .bg(state.theme.bg_surface),
+            clickable.then_some(HitTarget::PaneSelectMode(pane)),
         );
     }
     if let Some(effort) = current_select_label(session, SessionConfigOptionCategory::ThoughtLevel, "effort") {
@@ -1209,17 +1246,41 @@ fn render_chat_stream(
                 child_tab_id,
                 agent_name,
                 sub_agent_mode,
+                summary,
                 ..
             } => {
                 let child = state.sessions.get(child_tab_id);
-                let cname = child.map(|c| c.agent_name.as_str()).unwrap_or(agent_name);
-                let mode_tag = sub_agent_mode
-                    .as_deref()
+                let cname = summary
+                    .as_ref()
+                    .map(|s| s.agent_name.as_str())
+                    .or_else(|| child.map(|c| c.agent_name.as_str()))
+                    .unwrap_or(agent_name);
+                let mode_tag = summary
+                    .as_ref()
+                    .map(|s| s.sub_agent_mode.as_str())
+                    .filter(|m| !m.is_empty())
+                    .or(sub_agent_mode.as_deref())
                     .map(|m| format!(" [{m}]"))
                     .unwrap_or_default();
-                all_lines.push(Line::from(vec![
+                let acp_mode_tag = summary
+                    .as_ref()
+                    .and_then(|s| s.applied_session_mode.as_deref())
+                    .or_else(|| child.and_then(|c| c.applied_session_mode.as_deref()))
+                    .map(|m| format!(" [ACP:{m}]"))
+                    .unwrap_or_default();
+                let process_alive = summary
+                    .as_ref()
+                    .map(|s| s.process_alive)
+                    .unwrap_or(child.is_some());
+                let title_suffix = summary
+                    .as_ref()
+                    .map(|s| s.title.as_str())
+                    .filter(|t| !t.trim().is_empty())
+                    .map(|t| format!(" · {}", truncate_to_width(t, 36)))
+                    .unwrap_or_default();
+                let mut hdr_spans = vec![
                     Span::styled(
-                        format!("{focus_marker}↳ 协作子代理 · {cname}{mode_tag} "),
+                        format!("{focus_marker}↳ 协作子代理 · {cname}{mode_tag}{acp_mode_tag}{title_suffix} "),
                         Style::default()
                             .fg(state.theme.accent)
                             .add_modifier(Modifier::BOLD),
@@ -1230,8 +1291,61 @@ fn render_chat_stream(
                             .fg(state.theme.bg_app)
                             .bg(state.theme.accent),
                     ),
-                ]));
+                ];
+                if !process_alive {
+                    hdr_spans.push(Span::styled(
+                        " (进程已释放·保留摘要)",
+                        Style::default().fg(state.theme.text_muted),
+                    ));
+                }
+                all_lines.push(Line::from(hdr_spans));
                 line_hits.push(Some(HitTarget::PaneOpenChildSplit(child_tab_id.clone())));
+                if let Some(sum) = summary {
+                    let act = sum
+                        .latest_activity
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty());
+                    if let Some(act) = act {
+                        all_lines.push(Line::from(Span::styled(
+                            format!("    活动: {}", truncate_to_width(&sanitize_terminal_text(act), inner_w.saturating_sub(12))),
+                            Style::default().fg(state.theme.text_secondary),
+                        )));
+                        line_hits.push(Some(HitTarget::PaneJumpChild(child_tab_id.clone())));
+                    }
+                    let resp = sum.final_response.trim();
+                    if !resp.is_empty() {
+                        let first = resp.lines().next().unwrap_or(resp);
+                        all_lines.push(Line::from(Span::styled(
+                            format!("    摘要: {}", truncate_to_width(&sanitize_terminal_text(first), inner_w.saturating_sub(12))),
+                            Style::default().fg(state.theme.text_primary),
+                        )));
+                        line_hits.push(Some(HitTarget::PaneJumpChild(child_tab_id.clone())));
+                    }
+                    if process_alive {
+                        let is_busy = matches!(
+                            sum.status,
+                            TabStatus::Running | TabStatus::Starting | TabStatus::WaitingPermission | TabStatus::WaitingElicitation
+                        );
+                        let mut act_spans = vec![Span::raw("    ")];
+                        if is_busy {
+                            act_spans.push(Span::styled(
+                                "[■ 停止]",
+                                Style::default().fg(state.theme.status_warn).bg(state.theme.bg_surface),
+                            ));
+                            act_spans.push(Span::raw(" "));
+                        }
+                        act_spans.push(Span::styled(
+                            "[× 关闭]",
+                            Style::default().fg(state.theme.status_error).bg(state.theme.bg_surface),
+                        ));
+                        all_lines.push(Line::from(act_spans));
+                        line_hits.push(Some(if is_busy {
+                            HitTarget::PaneStopChild(child_tab_id.clone())
+                        } else {
+                            HitTarget::PaneCloseChild(child_tab_id.clone())
+                        }));
+                    }
+                }
 
                 if let Some(child_tl) = state.timelines.get(child_tab_id)
                     && let Some(TimelineItem::Assistant { text, .. }) = child_tl

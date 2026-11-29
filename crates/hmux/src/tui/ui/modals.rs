@@ -463,12 +463,14 @@ fn render_new_session_modal(
             let sel = idx == ns.agent_idx;
             let bg = if sel { state.theme.bg_active } else { state.theme.bg_surface };
             let inst_lbl = if a.installed { "就绪" } else { "未找到" };
+            let sub_lbl = if a.allow_as_sub_agent { "" } else { " [禁子代理]" };
             let line = format!(
-                " {} {} ({}) [{}] · {}",
+                " {} {} ({}) [{}{}] · {}",
                 if sel { "●" } else { "○" },
                 a.name,
                 a.id,
                 inst_lbl,
+                sub_lbl,
                 a.description
             );
             let r = Rect::new(body.x, y, body.width, 1);
@@ -564,6 +566,90 @@ fn render_new_session_modal(
                 ))),
                 Rect::new(body.x, y, body.width, 1),
             );
+            y += 1;
+            if chk.exists && chk.is_dir && y < body.bottom() {
+                let mut cx = body.x;
+                let toggle_lbl = if ns.collab_enabled {
+                    " [✓] 子代理协作:开启 "
+                } else {
+                    " [ ] 子代理协作:关闭 "
+                };
+                let mode_lbl = format!(" 模式:{} ", ns.collab_mode);
+                let depth_lbl = format!(" 深度:{} ", ns.collab_max_depth);
+                let fan_lbl = format!(" 并发:{} ", ns.collab_max_fan_out);
+                let save_lbl = if ns.collab_saving {
+                    " 保存中... "
+                } else if ns.collab_dirty {
+                    " 保存*.agents/hub.json "
+                } else {
+                    " 保存.agents/hub.json "
+                };
+                let chips = [
+                    (
+                        toggle_lbl.to_string(),
+                        if ns.collab_enabled {
+                            state.theme.accent
+                        } else {
+                            state.theme.text_secondary
+                        },
+                        state.theme.bg_surface,
+                        HitTarget::ModalNewCollabToggle,
+                    ),
+                    (
+                        mode_lbl,
+                        state.theme.status_warn,
+                        state.theme.bg_surface,
+                        HitTarget::ModalNewCollabMode,
+                    ),
+                    (
+                        depth_lbl,
+                        state.theme.text_primary,
+                        state.theme.bg_surface,
+                        HitTarget::ModalNewCollabDepth,
+                    ),
+                    (
+                        fan_lbl,
+                        state.theme.text_primary,
+                        state.theme.bg_surface,
+                        HitTarget::ModalNewCollabFanOut,
+                    ),
+                    (
+                        save_lbl.to_string(),
+                        state.theme.bg_app,
+                        if ns.collab_dirty {
+                            state.theme.accent
+                        } else {
+                            state.theme.text_muted
+                        },
+                        HitTarget::ModalNewCollabSave,
+                    ),
+                ];
+                for (lbl, fg, bg, target) in chips {
+                    let w = UnicodeWidthStr::width(lbl.as_str()) as u16;
+                    if cx + w > body.right() {
+                        break;
+                    }
+                    let r = Rect::new(cx, y, w, 1);
+                    frame.render_widget(
+                        Paragraph::new(Line::from(Span::styled(lbl, Style::default().fg(fg).bg(bg)))),
+                        r,
+                    );
+                    hits.push_hit(r, target);
+                    cx += w + 1;
+                }
+                y += 1;
+                if let Some(notice) = &ns.collab_notice
+                    && y < body.bottom()
+                {
+                    frame.render_widget(
+                        Paragraph::new(Line::from(Span::styled(
+                            truncate_to_width(notice, body.width as usize),
+                            Style::default().fg(state.theme.accent_secondary),
+                        ))),
+                        Rect::new(body.x, y, body.width, 1),
+                    );
+                }
+            }
         }
 
         // Footer
@@ -1376,9 +1462,10 @@ fn render_agents_config(
         let bg = if active { state.theme.bg_active } else { state.theme.bg_panel };
         let r = Rect::new(cols[0].x, y, cols[0].width.saturating_sub(1), 1);
         let mark = if a.installed { "●" } else { "○" };
+        let sub_tag = if a.allow_as_sub_agent { "" } else { " [禁子代理]" };
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                truncate_to_width(&format!(" {mark} {}", a.name), r.width as usize),
+                truncate_to_width(&format!(" {mark} {}{sub_tag}", a.name), r.width as usize),
                 Style::default().fg(state.theme.text_primary).bg(bg),
             )))
             .style(Style::default().bg(bg)),
@@ -1390,18 +1477,20 @@ fn render_agents_config(
     // Right Form
     let form_r = cols[1];
     let mut cursor: Option<(u16, u16)> = None;
-    let fields: [(&str, AgentModalFocus, &crate::tui::readline::TextBuffer); 6] = [
+    let fields: [(&str, AgentModalFocus, &crate::tui::readline::TextBuffer); 8] = [
         ("Agent ID", AgentModalFocus::Id, &ag.id),
         ("显示名称", AgentModalFocus::Name, &ag.name),
         ("描述", AgentModalFocus::Description, &ag.description),
         ("Command", AgentModalFocus::Command, &ag.command),
         ("Args", AgentModalFocus::Args, &ag.args),
         ("Context", AgentModalFocus::ContextWindow, &ag.context_window),
+        ("只读Mode", AgentModalFocus::ReadOnlyMode, &ag.read_only_mode),
+        ("读写Mode", AgentModalFocus::ReadWriteMode, &ag.read_write_mode),
     ];
 
-    for (i, (label, fkind, buf)) in fields.iter().enumerate() {
-        let y = form_r.y + (i as u16) * 2;
-        if y + 1 >= form_r.bottom().saturating_sub(4) {
+    let mut cur_y = form_r.y;
+    for (label, fkind, buf) in fields.iter() {
+        if cur_y >= form_r.bottom().saturating_sub(4) {
             break;
         }
         let active = ag.focus == *fkind;
@@ -1412,7 +1501,7 @@ fn render_agents_config(
                 format!("{label}:"),
                 Style::default().fg(state.theme.text_secondary),
             ))),
-            Rect::new(form_r.x, y, lw, 1),
+            Rect::new(form_r.x, cur_y, lw, 1),
         );
         let vw = form_r.width.saturating_sub(lw + 1);
         let (vis, cur_c) = buf.single_line_view(vw.saturating_sub(2) as usize);
@@ -1422,16 +1511,58 @@ fn render_agents_config(
                 Style::default().fg(state.theme.text_primary).bg(bg),
             )))
             .style(Style::default().bg(bg)),
-            Rect::new(form_r.x + lw, y, vw, 1),
+            Rect::new(form_r.x + lw, cur_y, vw, 1),
         );
         if active {
-            cursor = Some((form_r.x + lw + 1 + cur_c as u16, y));
+            cursor = Some((form_r.x + lw + 1 + cur_c as u16, cur_y));
         }
+        cur_y += 1;
+    }
+
+    if cur_y < form_r.bottom().saturating_sub(3) {
+        let active = ag.focus == AgentModalFocus::AllowAsSubAgent;
+        let bg = if active { state.theme.bg_active } else { state.theme.bg_surface };
+        let mark = if ag.allow_as_sub_agent { "✓" } else { " " };
+        let sub_r = Rect::new(form_r.x, cur_y, form_r.width, 1);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("子代理权限: ", Style::default().fg(state.theme.text_secondary)),
+                Span::styled(
+                    format!(" [{mark}] 允许被其他 Agent 作为 Sub-Agent 调用 "),
+                    Style::default()
+                        .fg(if ag.allow_as_sub_agent {
+                            state.theme.accent
+                        } else {
+                            state.theme.status_warn
+                        })
+                        .bg(bg),
+                ),
+            ])),
+            sub_r,
+        );
+        hits.push_hit(sub_r, HitTarget::ModalAgentConfigAllowSubToggle);
+        cur_y += 1;
+    }
+
+    if ag.is_current_antigravity() && cur_y < form_r.bottom().saturating_sub(2) {
+        let warn = if ag.allow_as_sub_agent {
+            "⚠ 注意: 您已手动启用 Antigravity 作为子代理，请确认符合相关平台用户协议。"
+        } else {
+            "⚠ 合规提示: Antigravity (agy) 默认禁止作为 Sub-Agent，仅推荐作为主会话使用。"
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_to_width(warn, form_r.width as usize),
+                Style::default().fg(state.theme.status_warn),
+            ))),
+            Rect::new(form_r.x, cur_y, form_r.width, 1),
+        );
+        cur_y += 1;
     }
 
     // Env field
-    let env_y = form_r.y + 12;
-    if env_y + 3 < form_r.bottom() {
+    let env_y = cur_y + 1;
+    if env_y + 2 < form_r.bottom() {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 "环境变量 Env (每行 KEY=VALUE):",

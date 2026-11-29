@@ -1,6 +1,7 @@
 use crate::acp::process::{AgentProcessSpec, spawn_agent_process, terminate_process_tree};
 use crate::protocol::{
-    AgentSessionCapabilities, SessionOrigin, SessionRestoreMode, TabStatus, TokenUsageBreakdown,
+    AgentSessionCapabilities, SessionModeInfo, SessionModesSnapshot, SessionOrigin,
+    SessionRestoreMode, TabStatus, TokenUsageBreakdown,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -12,7 +13,8 @@ use agent_client_protocol::v1::schema::{
     ListSessionsResponse, LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest,
     PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     ResumeSessionRequest, SessionConfigId, SessionConfigOption, SessionConfigOptionValue,
-    SessionId, SetSessionConfigOptionRequest, StopReason, TextContent,
+    SessionId, SessionModeId, SessionModeState, SetSessionConfigOptionRequest,
+    SetSessionModeRequest, StopReason, TextContent,
 };
 use agent_client_protocol::{Agent, ByteStreams, Client, UntypedMessage};
 use anyhow::{Result, bail};
@@ -46,6 +48,7 @@ pub enum SessionStartMode {
 pub struct SessionInitInfo {
     pub acp_session_id: String,
     pub config_options: Vec<SessionConfigOption>,
+    pub session_modes: Option<SessionModesSnapshot>,
     pub origin: SessionOrigin,
     pub capabilities: AgentSessionCapabilities,
 }
@@ -60,6 +63,10 @@ pub enum AgentCommand {
         config_id: String,
         value: SessionConfigOptionValue,
         reply: oneshot::Sender<Result<Vec<SessionConfigOption>, String>>,
+    },
+    SetSessionMode {
+        mode_id: String,
+        reply: oneshot::Sender<Result<(), String>>,
     },
     ListSessions {
         cwd: Option<PathBuf>,
@@ -80,6 +87,7 @@ pub trait SessionCallbacks: Send + Sync + 'static {
         tab_id: &str,
         acp_session_id: String,
         config_options: Vec<SessionConfigOption>,
+        session_modes: Option<SessionModesSnapshot>,
         origin: SessionOrigin,
         capabilities: AgentSessionCapabilities,
     );
@@ -148,6 +156,21 @@ pub fn extract_session_capabilities(caps: &AgentCapabilities) -> AgentSessionCap
         resume_session: caps.session_capabilities.resume.is_some(),
         delete_session: caps.session_capabilities.delete.is_some(),
     }
+}
+
+fn convert_session_modes(modes: Option<SessionModeState>) -> Option<SessionModesSnapshot> {
+    modes.map(|m| SessionModesSnapshot {
+        current_mode_id: m.current_mode_id.to_string(),
+        available_modes: m
+            .available_modes
+            .into_iter()
+            .map(|am| SessionModeInfo {
+                id: am.id.to_string(),
+                name: am.name,
+                description: am.description,
+            })
+            .collect(),
+    })
 }
 
 fn default_client_capabilities() -> ClientCapabilities {
@@ -352,13 +375,14 @@ pub async fn start_acp_session(
                 let capabilities = extract_session_capabilities(&init_resp.agent_capabilities);
 
                 // Step 2: session/new vs session/load vs session/resume
-                let (acp_session_id, config_options, origin) = match start_mode {
+                let (acp_session_id, config_options, session_modes, origin) = match start_mode {
                     SessionStartMode::New => {
                         let new_req = NewSessionRequest::new(cwd.clone()).mcp_servers(mcp_servers);
                         match cx.send_request(new_req).block_task().await {
                             Ok(resp) => (
                                 resp.session_id,
                                 resp.config_options.unwrap_or_default(),
+                                convert_session_modes(resp.modes),
                                 SessionOrigin::New,
                             ),
                             Err(err) => {
@@ -415,6 +439,7 @@ pub async fn start_acp_session(
                                 Ok(resp) => (
                                     sid,
                                     resp.config_options.unwrap_or_default(),
+                                    convert_session_modes(resp.modes),
                                     SessionOrigin::Loaded,
                                 ),
                                 Err(err) => {
@@ -432,6 +457,7 @@ pub async fn start_acp_session(
                                 Ok(resp) => (
                                     sid,
                                     resp.config_options.unwrap_or_default(),
+                                    convert_session_modes(resp.modes),
                                     SessionOrigin::Resumed,
                                 ),
                                 Err(err) => {
@@ -450,6 +476,7 @@ pub async fn start_acp_session(
                     &tab_conn,
                     acp_session_id.to_string(),
                     config_options.clone(),
+                    session_modes.clone(),
                     origin,
                     capabilities.clone(),
                 );
@@ -457,6 +484,7 @@ pub async fn start_acp_session(
                     let _ = tx.send(Ok(SessionInitInfo {
                         acp_session_id: acp_session_id.to_string(),
                         config_options,
+                        session_modes,
                         origin,
                         capabilities: capabilities.clone(),
                     }));
@@ -540,6 +568,32 @@ pub async fn start_acp_session(
                                         tracing::warn!(
                                             tab_id = %tab_conn,
                                             "Failed to dispatch set_config_option: {err}"
+                                        );
+                                    }
+                                }
+                                Some(AgentCommand::SetSessionMode { mode_id, reply }) => {
+                                    let req = SetSessionModeRequest::new(
+                                        acp_session_id.clone(),
+                                        SessionModeId::new(mode_id),
+                                    );
+                                    let sent = cx.send_request(req);
+                                    let spawn_res = cx.spawn(async move {
+                                        match sent.block_task().await {
+                                            Ok(_) => {
+                                                let _ = reply.send(Ok(()));
+                                            }
+                                            Err(err) => {
+                                                let _ = reply.send(Err(format!(
+                                                    "Failed to set session mode: {err}"
+                                                )));
+                                            }
+                                        }
+                                        Ok(())
+                                    });
+                                    if let Err(err) = spawn_res {
+                                        tracing::warn!(
+                                            tab_id = %tab_conn,
+                                            "Failed to dispatch set_session_mode: {err}"
                                         );
                                     }
                                 }
@@ -785,11 +839,80 @@ pub async fn delete_acp_agent_session(
     }
 }
 
+/// Spawn a short-lived ACP agent subprocess, run `initialize` + `session/new` (without prompts
+/// or MCP servers) to discover supported ACP session modes and config options, then reap cleanly.
+pub async fn probe_acp_agent_modes(
+    process_spec: AgentProcessSpec,
+    cwd: PathBuf,
+) -> Result<(Option<SessionModesSnapshot>, Vec<SessionConfigOption>)> {
+    let spawned = spawn_agent_process(&process_spec, |_line| {})?;
+    let pid = spawned.pid;
+    let child = spawned.child.clone();
+    let transport = ByteStreams::new(spawned.stdin.compat_write(), spawned.stdout.compat());
+    let (res_tx, res_rx) =
+        oneshot::channel::<Result<(Option<SessionModesSnapshot>, Vec<SessionConfigOption>), String>>();
+
+    let conn_fut = async move {
+        let mut tx_opt = Some(res_tx);
+        let _ = Client
+            .v1()
+            .name("hmux")
+            .on_receive_notification(
+                async move |_msg: UntypedMessage, _cx| Ok(()),
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
+                let init_req = InitializeRequest::new(ProtocolVersion::V1)
+                    .client_capabilities(default_client_capabilities());
+                if let Err(err) = cx.send_request(init_req).block_task().await {
+                    if let Some(tx) = tx_opt.take() {
+                        let _ = tx.send(Err(format!("ACP initialize failed: {err}")));
+                    }
+                    return Err(err);
+                }
+
+                let new_req = NewSessionRequest::new(cwd).mcp_servers(Vec::new());
+                match cx.send_request(new_req).block_task().await {
+                    Ok(resp) => {
+                        let modes = convert_session_modes(resp.modes);
+                        let cfg_opts = resp.config_options.unwrap_or_default();
+                        if let Some(tx) = tx_opt.take() {
+                            let _ = tx.send(Ok((modes, cfg_opts)));
+                        }
+                        Ok(())
+                    }
+                    Err(err) => {
+                        if let Some(tx) = tx_opt.take() {
+                            let _ = tx.send(Err(format!("ACP session/new failed: {err}")));
+                        }
+                        Err(err)
+                    }
+                }
+            })
+            .await;
+    };
+
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        conn_fut.await;
+        res_rx.await
+    })
+    .await;
+
+    terminate_process_tree(pid, Some(child)).await;
+
+    match outcome {
+        Ok(Ok(Ok(pair))) => Ok(pair),
+        Ok(Ok(Err(err_msg))) => bail!("{err_msg}"),
+        Ok(Err(_)) => bail!("Agent exited before returning ACP session modes"),
+        Err(_) => bail!("Timed out waiting for ACP session modes probe"),
+    }
+}
+
 /// Build `mcp_servers` for ACP `session/new` / `session/load` / `session/resume` according to Scheme A:
-/// Only inject `hmux mcp-relay` when `depth == 0` AND `collaboration_enabled == true`.
-/// Sub-agents (`depth > 0`) and ordinary projects receive an empty list.
+/// Only inject `hmux mcp-relay` when `collaboration_enabled == true` AND `depth < max_depth`.
+/// Sessions at depth ceiling (`depth >= max_depth`) and ordinary projects receive an empty list.
 pub fn build_mcp_servers(params: &SessionLaunchParams) -> Result<Vec<McpServer>> {
-    if params.depth > 0 || !params.collaboration_enabled {
+    if !params.collaboration_enabled || params.depth >= params.max_depth {
         return Ok(Vec::new());
     }
 

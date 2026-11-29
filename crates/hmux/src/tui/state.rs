@@ -1,8 +1,8 @@
-use crate::config::tui_state_path;
+use crate::config::{CollaborationConfig, is_antigravity_agent, tui_state_path};
 use crate::protocol::{
     AgentSessionCapabilities, FsBrowseResponse, HistoricalSessionItem, ProjectCheckResponse,
-    SessionCost, SessionOrigin, SessionRestoreMode, SessionSnapshot, TabStatus,
-    TokenUsageBreakdown, WsEnvelope, WsEventType, now_millis,
+    SessionCost, SessionModesSnapshot, SessionOrigin, SessionRestoreMode, SessionSnapshot,
+    SubAgentSummary, TabStatus, TokenUsageBreakdown, WsEnvelope, WsEventType, now_millis,
 };
 use crate::tui::client::AgentInfo;
 use crate::tui::readline::TextBuffer;
@@ -243,6 +243,7 @@ pub enum TimelineItem {
         agent_id: String,
         agent_name: String,
         sub_agent_mode: Option<String>,
+        summary: Option<SubAgentSummary>,
         timestamp: u64,
     },
 }
@@ -765,6 +766,14 @@ pub struct NewSessionModalState {
     pub agent_idx: usize,
     pub cwd: TextBuffer,
     pub project_check: Option<ProjectCheckResponse>,
+    pub collab_dirty: bool,
+    pub collab_enabled: bool,
+    pub collab_mode: String,
+    pub collab_max_depth: u8,
+    pub collab_max_fan_out: usize,
+    pub collab_allowed: Option<Vec<String>>,
+    pub collab_saving: bool,
+    pub collab_notice: Option<String>,
     pub submitting: bool,
     pub error: Option<String>,
     pub focus: NewModalFocus,
@@ -801,6 +810,14 @@ impl NewSessionModalState {
             agent_idx,
             cwd: TextBuffer::with_text(default_cwd, false),
             project_check: None,
+            collab_dirty: false,
+            collab_enabled: false,
+            collab_mode: "read-only".to_string(),
+            collab_max_depth: 1,
+            collab_max_fan_out: 3,
+            collab_allowed: None,
+            collab_saving: false,
+            collab_notice: None,
             submitting: false,
             error: None,
             focus: if tab == NewModalTab::History {
@@ -821,6 +838,36 @@ impl NewSessionModalState {
             manual_mode: false,
             manual_session_id: TextBuffer::new(false),
         }
+    }
+
+    pub fn sync_collab_from_project_check(&mut self, chk: &ProjectCheckResponse) {
+        if self.collab_dirty {
+            return;
+        }
+        self.collab_enabled = chk.collaboration_enabled;
+        self.collab_mode = if chk.sub_agent_mode.is_empty() {
+            "read-only".to_string()
+        } else {
+            chk.sub_agent_mode.clone()
+        };
+        self.collab_max_depth = chk.max_depth.clamp(1, 3);
+        self.collab_max_fan_out = chk.max_fan_out.clamp(1, 16);
+        self.collab_allowed = chk.allowed_sub_agents.clone();
+    }
+
+    pub fn build_collaboration_config(&self) -> CollaborationConfig {
+        CollaborationConfig {
+            enabled: self.collab_enabled,
+            allowed_sub_agents: self.collab_allowed.clone(),
+            max_depth: self.collab_max_depth,
+            max_fan_out: self.collab_max_fan_out,
+            sub_agent_mode: self.collab_mode.clone(),
+            ..Default::default()
+        }
+    }
+
+    pub fn collaboration_override_if_dirty(&self) -> Option<CollaborationConfig> {
+        self.collab_dirty.then(|| self.build_collaboration_config())
     }
 }
 
@@ -894,6 +941,9 @@ pub enum AgentModalFocus {
     Command,
     Args,
     ContextWindow,
+    AllowAsSubAgent,
+    ReadOnlyMode,
+    ReadWriteMode,
     EnvText,
 }
 
@@ -908,6 +958,10 @@ pub struct AgentsConfigModalState {
     pub command: TextBuffer,
     pub args: TextBuffer,
     pub context_window: TextBuffer,
+    pub allow_as_sub_agent: bool,
+    pub allow_sub_touched: bool,
+    pub read_only_mode: TextBuffer,
+    pub read_write_mode: TextBuffer,
     pub env_lines: TextBuffer,
     pub focus: AgentModalFocus,
     pub confirm_delete: bool,
@@ -928,6 +982,10 @@ impl AgentsConfigModalState {
             command: TextBuffer::new(false),
             args: TextBuffer::new(false),
             context_window: TextBuffer::with_text("200000", false),
+            allow_as_sub_agent: true,
+            allow_sub_touched: false,
+            read_only_mode: TextBuffer::new(false),
+            read_write_mode: TextBuffer::new(false),
             env_lines: TextBuffer::new(true),
             focus: AgentModalFocus::List,
             confirm_delete: false,
@@ -942,6 +1000,10 @@ impl AgentsConfigModalState {
             st.load_agent(idx, &agents[idx]);
         }
         st
+    }
+
+    pub fn is_current_antigravity(&self) -> bool {
+        is_antigravity_agent(self.id.as_str(), self.command.as_str())
     }
 
     pub fn load_agent(&mut self, idx: usize, agent: &AgentInfo) {
@@ -972,6 +1034,12 @@ impl AgentsConfigModalState {
                 .map(|w| w.to_string())
                 .unwrap_or_default(),
         );
+        self.allow_as_sub_agent = agent.allow_as_sub_agent;
+        self.allow_sub_touched = true;
+        self.read_only_mode
+            .set_text(agent.sub_agent_modes.read_only.as_deref().unwrap_or(""));
+        self.read_write_mode
+            .set_text(agent.sub_agent_modes.read_write.as_deref().unwrap_or(""));
         let mut env_pairs: Vec<String> = agent
             .env
             .iter()
@@ -993,6 +1061,10 @@ impl AgentsConfigModalState {
         self.command.clear();
         self.args.clear();
         self.context_window.set_text("200000");
+        self.allow_as_sub_agent = true;
+        self.allow_sub_touched = false;
+        self.read_only_mode.clear();
+        self.read_write_mode.clear();
         self.env_lines.clear();
         self.confirm_delete = false;
         self.error = None;
@@ -1394,18 +1466,22 @@ impl TuiState {
         child: &SessionSnapshot,
         timestamp: u64,
     ) {
-        let exists = self
+        let list = self
             .timelines
-            .get(parent_tab_id)
-            .is_some_and(|list| {
-                list.iter().any(|item| {
-                    matches!(item, TimelineItem::SubAgent { child_tab_id, .. } if child_tab_id == &child.tab_id)
-                })
-            });
-        if exists {
+            .entry(parent_tab_id.to_string())
+            .or_default();
+        if let Some(TimelineItem::SubAgent {
+            agent_name,
+            sub_agent_mode,
+            ..
+        }) = list.iter_mut().find(|item| {
+            matches!(item, TimelineItem::SubAgent { child_tab_id, .. } if child_tab_id == &child.tab_id)
+        }) {
+            *agent_name = child.agent_name.clone();
+            *sub_agent_mode = child.sub_agent_mode.clone();
             return;
         }
-        let id = self.next_id("subagent");
+        let id = format!("subagent-{}", self.next_seq());
         let list = self
             .timelines
             .entry(parent_tab_id.to_string())
@@ -1416,8 +1492,45 @@ impl TuiState {
             agent_id: child.agent_id.clone(),
             agent_name: child.agent_name.clone(),
             sub_agent_mode: child.sub_agent_mode.clone(),
+            summary: None,
             timestamp,
         });
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.seq_counter += 1;
+        self.seq_counter
+    }
+
+    fn upsert_subagent_summary(&mut self, summary: SubAgentSummary, timestamp: u64) {
+        let parent_id = summary.parent_tab_id.clone();
+        let child_id = summary.sub_session_id.clone();
+        let new_id = self.next_id("subagent");
+        let list = self.timelines.entry(parent_id).or_default();
+        if let Some(TimelineItem::SubAgent {
+            agent_id,
+            agent_name,
+            sub_agent_mode,
+            summary: slot,
+            ..
+        }) = list.iter_mut().find(|item| {
+            matches!(item, TimelineItem::SubAgent { child_tab_id, .. } if child_tab_id == &child_id)
+        }) {
+            *agent_id = summary.agent_id.clone();
+            *agent_name = summary.agent_name.clone();
+            *sub_agent_mode = Some(summary.sub_agent_mode.clone());
+            *slot = Some(summary);
+        } else {
+            list.push(TimelineItem::SubAgent {
+                id: new_id,
+                child_tab_id: child_id,
+                agent_id: summary.agent_id.clone(),
+                agent_name: summary.agent_name.clone(),
+                sub_agent_mode: Some(summary.sub_agent_mode.clone()),
+                summary: Some(summary),
+                timestamp,
+            });
+        }
     }
 
     pub fn apply_ws_envelope(&mut self, envelope: WsEnvelope, is_replay: bool) {
@@ -1526,6 +1639,17 @@ impl TuiState {
                     {
                         existing.session_capabilities = c;
                     }
+                    if let Some(sm) = payload.get("session_modes")
+                        && let Ok(parsed) = serde_json::from_value::<SessionModesSnapshot>(sm.clone())
+                    {
+                        existing.session_modes = Some(parsed);
+                    }
+                    if let Some(am) = payload.get("applied_session_mode").and_then(|v| v.as_str()) {
+                        existing.applied_session_mode = Some(am.to_string());
+                    }
+                    if let Some(md) = payload.get("max_depth").and_then(|v| v.as_u64()) {
+                        existing.max_depth = md as u8;
+                    }
                     if let Some(used) = payload.get("context_used").and_then(|v| v.as_u64()) {
                         existing.context_used = Some(used);
                     }
@@ -1568,6 +1692,21 @@ impl TuiState {
                     &raw_env,
                 );
             }
+            WsEventType::SubAgentUpdated => {
+                if let Ok(summary) = serde_json::from_value::<SubAgentSummary>(payload.clone()) {
+                    let parent_id = summary.parent_tab_id.clone();
+                    let child_title = summary.title.clone();
+                    let status_s = format!("{:?}", summary.status);
+                    self.upsert_subagent_summary(summary, ts);
+                    self.append_log(
+                        &parent_id,
+                        LogCategory::Acp,
+                        ts,
+                        format!("sub_agent_updated: {child_title} -> {status_s}"),
+                        &payload,
+                    );
+                }
+            }
             WsEventType::SessionUpdate => {
                 if let Some(update) = payload.get("update") {
                     let kind = update
@@ -1575,6 +1714,18 @@ impl TuiState {
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     match kind {
+                        "current_mode_update" => {
+                            if let Some(mode_id) = update.get("currentModeId").and_then(|v| v.as_str())
+                                && let Some(existing) = self.sessions.get_mut(&tab_id)
+                            {
+                                if let Some(modes) = existing.session_modes.as_mut() {
+                                    modes.current_mode_id = mode_id.to_string();
+                                }
+                                if existing.depth > 0 {
+                                    existing.applied_session_mode = Some(mode_id.to_string());
+                                }
+                            }
+                        }
                         "usage_update" => {
                             if let Some(existing) = self.sessions.get_mut(&tab_id) {
                                 if let Some(used) = update.get("used").and_then(|v| v.as_u64()) {

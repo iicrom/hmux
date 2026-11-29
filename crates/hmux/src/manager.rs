@@ -1,24 +1,29 @@
 use crate::acp::client::{
     AgentCommand, SessionCallbacks, SessionInitInfo, SessionLaunchParams, SessionStartMode,
-    TurnEvent, TurnObserver, delete_acp_agent_session, query_acp_agent_sessions,
-    start_acp_session,
+    TurnEvent, TurnObserver, delete_acp_agent_session, probe_acp_agent_modes,
+    query_acp_agent_sessions, start_acp_session,
 };
 use crate::acp::process::{AgentProcessSpec, terminate_process_tree};
 use crate::config::{
-    AgentDefinition, CollaborationConfig, HubConfig, load_project_collaboration, save_global_config,
+    AgentDefinition, CollaborationConfig, HubConfig, is_antigravity_agent,
+    is_mode_within_ceiling, load_project_collaboration, normalize_sub_agent_mode,
+    save_global_config,
 };
 use crate::discovery::discover_system_proxy_env;
 use crate::protocol::{
     AgentSessionCapabilities, ElicitationDecisionRequest, HistoricalSessionItem,
-    InternalAgentSummary, InternalDelegateStreamItem, ListHistoricalSessionsResponse,
-    LoadHistoricalSessionRequest, PermissionDecisionRequest, SessionCost, SessionOrigin,
-    SessionSnapshot, TabStatus, TokenUsageBreakdown, WsEnvelope, WsEventType,
+    InternalAgentSummary, InternalDelegateRequest, InternalDelegateStreamItem,
+    InternalWaitSubAgentsRequest, ListHistoricalSessionsResponse, LoadHistoricalSessionRequest,
+    PermissionDecisionRequest, ProbeAgentModesResponse, SessionCost, SessionModesSnapshot,
+    SessionOrigin, SessionSnapshot, SubAgentSummary, TabStatus, TokenUsageBreakdown, WsEnvelope,
+    WsEventType, now_millis,
 };
 use agent_client_protocol::v1::schema::{
     AvailableCommand, CompleteElicitationNotification, CreateElicitationRequest,
     CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction, PermissionOptionId,
     RequestPermissionOutcome, RequestPermissionRequest, SelectedPermissionOutcome,
-    SessionConfigOption, SessionConfigOptionValue,
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+    SessionConfigSelectOptions,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -68,6 +73,8 @@ struct SessionNode {
     session_token: String,
     collaboration: CollaborationConfig,
     sub_agent_mode: Option<String>,
+    applied_session_mode: Option<String>,
+    session_modes: Option<SessionModesSnapshot>,
     status: TabStatus,
     pre_wait_status: Option<TabStatus>,
     error_message: Option<String>,
@@ -78,6 +85,7 @@ struct SessionNode {
     token_usage: Option<TokenUsageBreakdown>,
     config_options: Vec<SessionConfigOption>,
     available_commands: Vec<AvailableCommand>,
+    last_active_ms: u64,
     child: Option<Arc<Mutex<Child>>>,
     cmd_tx: Option<mpsc::Sender<AgentCommand>>,
     close_notify: Option<Arc<Notify>>,
@@ -98,9 +106,12 @@ impl SessionNode {
             origin: self.origin,
             session_capabilities: self.session_capabilities.clone(),
             depth: self.depth,
+            max_depth: self.collaboration.max_depth,
             call_stack: self.call_stack.clone(),
             collaboration_enabled: self.collaboration.enabled,
             sub_agent_mode: self.sub_agent_mode.clone(),
+            applied_session_mode: self.applied_session_mode.clone(),
+            session_modes: self.session_modes.clone(),
             status: self.status,
             error_message: self.error_message.clone(),
             pid: self.pid,
@@ -114,6 +125,73 @@ impl SessionNode {
     }
 }
 
+#[derive(Debug, Clone)]
+struct SubAgentRecord {
+    sub_session_id: String,
+    parent_tab_id: String,
+    agent_id: String,
+    agent_name: String,
+    title: String,
+    prompt_preview: String,
+    sub_agent_mode: String,
+    applied_session_mode: Option<String>,
+    depth: u8,
+    status: TabStatus,
+    process_alive: bool,
+    turn_count: u32,
+    latest_activity: Option<String>,
+    final_response: String,
+    stop_reason: Option<String>,
+    error_message: Option<String>,
+    token_usage: Option<TokenUsageBreakdown>,
+    started_at: u64,
+    updated_at: u64,
+    ended_at: Option<u64>,
+    settled_unreported: bool,
+}
+
+impl SubAgentRecord {
+    fn to_summary(&self) -> SubAgentSummary {
+        SubAgentSummary {
+            sub_session_id: self.sub_session_id.clone(),
+            parent_tab_id: self.parent_tab_id.clone(),
+            agent_id: self.agent_id.clone(),
+            agent_name: self.agent_name.clone(),
+            title: self.title.clone(),
+            prompt_preview: self.prompt_preview.clone(),
+            sub_agent_mode: self.sub_agent_mode.clone(),
+            applied_session_mode: self.applied_session_mode.clone(),
+            depth: self.depth,
+            status: self.status,
+            process_alive: self.process_alive,
+            can_follow_up: self.process_alive && self.status == TabStatus::Idle,
+            turn_count: self.turn_count,
+            latest_activity: self.latest_activity.clone(),
+            final_response: self.final_response.clone(),
+            stop_reason: self.stop_reason.clone(),
+            error_message: self.error_message.clone(),
+            token_usage: self.token_usage.clone(),
+            started_at: self.started_at,
+            updated_at: self.updated_at,
+            ended_at: self.ended_at,
+        }
+    }
+}
+
+fn summarize_prompt_title(prompt: &str, explicit_title: Option<&str>) -> (String, String) {
+    let preview: String = prompt.trim().chars().take(180).collect();
+    if let Some(t) = explicit_title.map(str::trim).filter(|s| !s.is_empty()) {
+        return (t.chars().take(80).collect(), preview);
+    }
+    let first_line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("Sub-agent task");
+    let title: String = first_line.chars().take(64).collect();
+    (title, preview)
+}
+
 pub struct SessionManager {
     config: RwLock<HubConfig>,
     config_path: RwLock<Option<PathBuf>>,
@@ -121,6 +199,9 @@ pub struct SessionManager {
     relay_executable: RwLock<Option<PathBuf>>,
     sessions: RwLock<HashMap<String, SessionNode>>,
     token_index: RwLock<HashMap<String, String>>,
+    sub_agent_records: RwLock<HashMap<String, SubAgentRecord>>,
+    in_flight_delegates: Mutex<HashMap<(String, String), String>>,
+    sub_agent_watch_tx: tokio::sync::watch::Sender<u64>,
     pending_permissions: Mutex<HashMap<String, PendingPermission>>,
     pending_elicitations: Mutex<HashMap<String, PendingElicitation>>,
     event_history: RwLock<HashMap<String, VecDeque<WsEnvelope>>>,
@@ -133,6 +214,7 @@ enum ManagerCallbackMsg {
         tab_id: String,
         acp_session_id: String,
         config_options: Vec<SessionConfigOption>,
+        session_modes: Option<SessionModesSnapshot>,
         origin: SessionOrigin,
         capabilities: AgentSessionCapabilities,
     },
@@ -178,6 +260,7 @@ impl SessionManager {
     pub fn new(config: HubConfig, internal_mcp_url: String) -> Arc<Self> {
         let (ws_tx, _) = broadcast::channel(1024);
         let (callback_tx, mut callback_rx) = mpsc::unbounded_channel::<ManagerCallbackMsg>();
+        let (sub_agent_watch_tx, _) = tokio::sync::watch::channel(0u64);
         let manager = Arc::new(Self {
             config: RwLock::new(config),
             config_path: RwLock::new(None),
@@ -185,6 +268,9 @@ impl SessionManager {
             relay_executable: RwLock::new(None),
             sessions: RwLock::new(HashMap::new()),
             token_index: RwLock::new(HashMap::new()),
+            sub_agent_records: RwLock::new(HashMap::new()),
+            in_flight_delegates: Mutex::new(HashMap::new()),
+            sub_agent_watch_tx,
             pending_permissions: Mutex::new(HashMap::new()),
             pending_elicitations: Mutex::new(HashMap::new()),
             event_history: RwLock::new(HashMap::new()),
@@ -205,12 +291,43 @@ impl SessionManager {
         manager
     }
 
+    fn bump_sub_agent_watch(&self) {
+        self.sub_agent_watch_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    async fn emit_sub_agent_updated(&self, sub_session_id: &str) {
+        let summary_opt = {
+            let mut records = self.sub_agent_records.write().await;
+            let Some(rec) = records.get_mut(sub_session_id) else {
+                return;
+            };
+            if let Some(node) = self.sessions.read().await.get(sub_session_id) {
+                rec.applied_session_mode = node.applied_session_mode.clone();
+                if let Some(u) = &node.token_usage {
+                    rec.token_usage = Some(u.clone());
+                }
+            }
+            Some(rec.to_summary())
+        };
+        if let Some(summary) = summary_opt {
+            self.emit_event(WsEnvelope::new(
+                WsEventType::SubAgentUpdated,
+                summary.parent_tab_id.clone(),
+                None,
+                serde_json::to_value(&summary).unwrap_or(Value::Null),
+            ))
+            .await;
+        }
+        self.bump_sub_agent_watch();
+    }
+
     async fn handle_callback_msg(&self, msg: ManagerCallbackMsg) {
         match msg {
             ManagerCallbackMsg::Initialized {
                 tab_id,
                 acp_session_id,
                 config_options,
+                session_modes,
                 origin,
                 capabilities,
             } => {
@@ -218,8 +335,10 @@ impl SessionManager {
                 if let Some(node) = sessions.get_mut(&tab_id) {
                     node.acp_session_id = Some(acp_session_id);
                     node.config_options = config_options;
+                    node.session_modes = session_modes;
                     node.origin = origin;
                     node.session_capabilities = capabilities;
+                    node.last_active_ms = now_millis();
                     if node.status == TabStatus::Starting {
                         node.status = TabStatus::Idle;
                     }
@@ -239,6 +358,9 @@ impl SessionManager {
                     updated_at,
                     origin,
                     session_capabilities,
+                    session_modes,
+                    applied_session_mode,
+                    max_depth,
                     context_used,
                     context_window,
                     token_usage,
@@ -248,6 +370,7 @@ impl SessionManager {
                     let mut sessions = self.sessions.write().await;
                     if let Some(node) = sessions.get_mut(&tab_id) {
                         node.status = status;
+                        node.last_active_ms = now_millis();
                         if !matches!(
                             status,
                             TabStatus::WaitingPermission | TabStatus::WaitingElicitation
@@ -269,6 +392,9 @@ impl SessionManager {
                             node.updated_at.clone(),
                             node.origin,
                             node.session_capabilities.clone(),
+                            node.session_modes.clone(),
+                            node.applied_session_mode.clone(),
+                            node.collaboration.max_depth,
                             node.context_used,
                             node.context_window,
                             node.token_usage.clone(),
@@ -281,7 +407,7 @@ impl SessionManager {
                 };
                 self.emit_event(WsEnvelope::new(
                     WsEventType::SessionStatus,
-                    tab_id,
+                    tab_id.clone(),
                     parent_tab_id,
                     json!({
                         "status": status,
@@ -290,6 +416,9 @@ impl SessionManager {
                         "updated_at": updated_at,
                         "origin": origin,
                         "session_capabilities": session_capabilities,
+                        "session_modes": session_modes,
+                        "applied_session_mode": applied_session_mode,
+                        "max_depth": max_depth,
                         "error_message": error,
                         "stop_reason": stop_reason,
                         "context_used": context_used,
@@ -300,11 +429,40 @@ impl SessionManager {
                     }),
                 ))
                 .await;
+
+                // Keep sub-agent records in sync for non-completion status transitions (e.g. Running/Error).
+                let should_emit = {
+                    let mut records = self.sub_agent_records.write().await;
+                    if let Some(rec) = records.get_mut(&tab_id) {
+                        let mut changed = false;
+                        if let Some(u) = &token_usage {
+                            rec.token_usage = Some(u.clone());
+                            changed = true;
+                        }
+                        if status == TabStatus::Running && rec.status != TabStatus::Running {
+                            rec.status = TabStatus::Running;
+                            rec.updated_at = now_millis();
+                            changed = true;
+                        } else if status == TabStatus::Error && rec.status != TabStatus::Error {
+                            rec.status = TabStatus::Error;
+                            rec.error_message = error;
+                            rec.updated_at = now_millis();
+                            changed = true;
+                        }
+                        changed
+                    } else {
+                        false
+                    }
+                };
+                if should_emit {
+                    self.emit_sub_agent_updated(&tab_id).await;
+                }
             }
             ManagerCallbackMsg::SessionUpdate { tab_id, raw_json } => {
                 let parent_tab_id = {
                     let mut sessions = self.sessions.write().await;
                     if let Some(node) = sessions.get_mut(&tab_id) {
+                        node.last_active_ms = now_millis();
                         if let Some(update) = raw_json.get("update") {
                             let update_kind =
                                 update.get("sessionUpdate").and_then(|v| v.as_str());
@@ -330,6 +488,15 @@ impl SessionManager {
                                 )
                             {
                                 node.config_options = opts;
+                            } else if update_kind == Some("current_mode_update")
+                                && let Some(mode_id) = update.get("currentModeId").and_then(|v| v.as_str())
+                            {
+                                if let Some(modes) = node.session_modes.as_mut() {
+                                    modes.current_mode_id = mode_id.to_string();
+                                }
+                                if node.depth > 0 {
+                                    node.applied_session_mode = Some(mode_id.to_string());
+                                }
                             } else if update_kind == Some("available_commands_update")
                                 && let Some(cmds_val) = update.get("availableCommands")
                                 && let Ok(cmds) = serde_json::from_value::<Vec<AvailableCommand>>(
@@ -414,6 +581,7 @@ impl SessionManager {
                             node.pre_wait_status = Some(node.status);
                         }
                         node.status = TabStatus::WaitingPermission;
+                        node.last_active_ms = now_millis();
                         (
                             node.parent_tab_id.clone(),
                             node.sub_agent_mode.as_deref() == Some("read-only"),
@@ -422,6 +590,13 @@ impl SessionManager {
                         (None, false)
                     }
                 };
+
+                let tool_title = req_json
+                    .pointer("/toolCall/title")
+                    .or_else(|| req_json.pointer("/tool_call/title"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Tool operation")
+                    .to_string();
 
                 let mut payload = match req_json {
                     Value::Object(map) => map,
@@ -443,11 +618,26 @@ impl SessionManager {
 
                 self.emit_event(WsEnvelope::new(
                     WsEventType::SessionStatus,
-                    tab_id,
+                    tab_id.clone(),
                     parent_tab_id,
                     json!({ "status": TabStatus::WaitingPermission }),
                 ))
                 .await;
+
+                let is_sub = {
+                    let mut records = self.sub_agent_records.write().await;
+                    if let Some(rec) = records.get_mut(&tab_id) {
+                        rec.status = TabStatus::WaitingPermission;
+                        rec.latest_activity = Some(format!("waiting permission: {tool_title}"));
+                        rec.updated_at = now_millis();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if is_sub {
+                    self.emit_sub_agent_updated(&tab_id).await;
+                }
             }
             ManagerCallbackMsg::ElicitationRequest {
                 tab_id,
@@ -478,6 +668,7 @@ impl SessionManager {
                         if node.status != TabStatus::WaitingPermission {
                             node.status = TabStatus::WaitingElicitation;
                         }
+                        node.last_active_ms = now_millis();
                         (
                             node.parent_tab_id.clone(),
                             node.sub_agent_mode.as_deref() == Some("read-only"),
@@ -487,6 +678,12 @@ impl SessionManager {
                         (None, false, TabStatus::WaitingElicitation)
                     }
                 };
+
+                let elicit_msg = req_json
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Input required")
+                    .to_string();
 
                 let mut payload = match req_json {
                     Value::Object(map) => map,
@@ -508,11 +705,26 @@ impl SessionManager {
 
                 self.emit_event(WsEnvelope::new(
                     WsEventType::SessionStatus,
-                    tab_id,
+                    tab_id.clone(),
                     parent_tab_id,
                     json!({ "status": effective_status }),
                 ))
                 .await;
+
+                let is_sub = {
+                    let mut records = self.sub_agent_records.write().await;
+                    if let Some(rec) = records.get_mut(&tab_id) {
+                        rec.status = effective_status;
+                        rec.latest_activity = Some(format!("waiting elicitation: {elicit_msg}"));
+                        rec.updated_at = now_millis();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if is_sub {
+                    self.emit_sub_agent_updated(&tab_id).await;
+                }
             }
             ManagerCallbackMsg::ElicitationComplete {
                 tab_id,
@@ -570,7 +782,7 @@ impl SessionManager {
                 if let Some((status, parent_tab_id)) = parent_tab_id {
                     self.emit_event(WsEnvelope::new(
                         WsEventType::SessionStatus,
-                        tab_id,
+                        tab_id.clone(),
                         parent_tab_id,
                         json!({
                             "status": status,
@@ -578,6 +790,26 @@ impl SessionManager {
                         }),
                     ))
                     .await;
+
+                    let is_sub = {
+                        let mut records = self.sub_agent_records.write().await;
+                        if let Some(rec) = records.get_mut(&tab_id) {
+                            rec.process_alive = false;
+                            rec.status = status;
+                            if reason.is_some() {
+                                rec.error_message = reason;
+                                rec.settled_unreported = true;
+                            }
+                            rec.updated_at = now_millis();
+                            rec.ended_at.get_or_insert_with(now_millis);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if is_sub {
+                        self.emit_sub_agent_updated(&tab_id).await;
+                    }
                 }
             }
         }
@@ -602,6 +834,58 @@ impl SessionManager {
 
     pub async fn list_agents(&self) -> Vec<AgentDefinition> {
         self.config.read().await.agents.clone()
+    }
+
+    pub async fn get_agent_definition(&self, agent_id: &str) -> Option<AgentDefinition> {
+        self.config.read().await.find_agent(agent_id).cloned()
+    }
+
+    /// Probe an ACP agent's advertised `session_modes` and `config_options` without sending prompts.
+    pub async fn probe_agent_modes(
+        &self,
+        agent_id: &str,
+        cwd: Option<PathBuf>,
+    ) -> Result<ProbeAgentModesResponse> {
+        let agent = {
+            let cfg = self.config.read().await;
+            cfg.find_agent(agent_id)
+                .cloned()
+                .with_context(|| format!("Unknown agent '{agent_id}'"))?
+        };
+
+        // Reuse already initialized live session info if available.
+        {
+            let sessions = self.sessions.read().await;
+            if let Some(node) = sessions.values().find(|n| {
+                n.agent_id == agent.id
+                    && n.acp_session_id.is_some()
+                    && !matches!(n.status, TabStatus::Closed | TabStatus::Error)
+            }) {
+                return Ok(ProbeAgentModesResponse {
+                    agent_id: agent.id,
+                    session_modes: node.session_modes.clone(),
+                    config_options: node.config_options.clone(),
+                });
+            }
+        }
+
+        if let Some(ref p) = cwd
+            && (!p.is_absolute() || !p.is_dir())
+        {
+            bail!(
+                "Working directory '{}' must be an existing absolute directory",
+                p.display()
+            );
+        }
+
+        let spec = self.build_standalone_agent_process_spec(&agent, cwd.as_deref());
+        let probe_cwd = spec.cwd.clone();
+        let (session_modes, config_options) = probe_acp_agent_modes(spec, probe_cwd).await?;
+        Ok(ProbeAgentModesResponse {
+            agent_id: agent.id,
+            session_modes,
+            config_options,
+        })
     }
 
     pub async fn add_agent(&self, req: AgentDefinition) -> Result<AgentDefinition> {
@@ -917,7 +1201,13 @@ impl SessionManager {
             }
         }
 
-        let collaboration = load_project_collaboration(&req.cwd)?;
+        let collaboration = match req.collaboration_override {
+            Some(mut cfg) => {
+                cfg.sanitize_and_clamp()?;
+                cfg
+            }
+            None => load_project_collaboration(&req.cwd)?,
+        };
         let initial_title = req
             .title
             .as_deref()
@@ -948,6 +1238,7 @@ impl SessionManager {
         self: &Arc<Self>,
         agent_id: &str,
         cwd: PathBuf,
+        collaboration_override: Option<CollaborationConfig>,
     ) -> Result<SessionSnapshot> {
         if !cwd.is_absolute() {
             bail!(
@@ -961,7 +1252,13 @@ impl SessionManager {
                 cwd.display()
             );
         }
-        let collaboration = load_project_collaboration(&cwd)?;
+        let collaboration = match collaboration_override {
+            Some(mut cfg) => {
+                cfg.sanitize_and_clamp()?;
+                cfg
+            }
+            None => load_project_collaboration(&cwd)?,
+        };
         self.create_session_internal(
             agent_id,
             cwd,
@@ -1084,6 +1381,8 @@ impl SessionManager {
             session_token: session_token.clone(),
             collaboration,
             sub_agent_mode,
+            applied_session_mode: None,
+            session_modes: None,
             status: TabStatus::Starting,
             pre_wait_status: None,
             error_message: None,
@@ -1094,6 +1393,7 @@ impl SessionManager {
             token_usage: None,
             config_options: Vec::new(),
             available_commands: Vec::new(),
+            last_active_ms: now_millis(),
             child: Some(handle.child),
             cmd_tx: Some(handle.cmd_tx),
             close_notify: Some(handle.close_notify),
@@ -1140,6 +1440,7 @@ impl SessionManager {
             Ok(Ok(Ok(SessionInitInfo {
                 acp_session_id,
                 config_options,
+                session_modes,
                 origin,
                 capabilities,
             }))) => {
@@ -1150,8 +1451,10 @@ impl SessionManager {
                         .context("Session disappeared during startup")?;
                     node.acp_session_id = Some(acp_session_id);
                     node.config_options = config_options;
+                    node.session_modes = session_modes;
                     node.origin = origin;
                     node.session_capabilities = capabilities;
+                    node.last_active_ms = now_millis();
                     if node.status == TabStatus::Starting {
                         node.status = TabStatus::Idle;
                     }
@@ -1180,6 +1483,7 @@ impl SessionManager {
                         Ok(Ok(SessionInitInfo {
                             acp_session_id,
                             config_options,
+                            session_modes,
                             origin,
                             capabilities,
                         })) => {
@@ -1187,8 +1491,10 @@ impl SessionManager {
                             if let Some(node) = sessions.get_mut(&tab_bg) {
                                 node.acp_session_id = Some(acp_session_id);
                                 node.config_options = config_options;
+                                node.session_modes = session_modes;
                                 node.origin = origin;
                                 node.session_capabilities = capabilities;
+                                node.last_active_ms = now_millis();
                                 if node.status == TabStatus::Starting {
                                     node.status = TabStatus::Idle;
                                 }
@@ -1346,6 +1652,23 @@ impl SessionManager {
             let mut sessions = self.sessions.write().await;
             if let Some(node) = sessions.get_mut(tab_id) {
                 node.config_options = updated.clone();
+                node.last_active_ms = now_millis();
+                if node.depth > 0
+                    && let Some(mode_val) = updated.iter().find_map(|opt| {
+                        if opt.category == Some(SessionConfigOptionCategory::Mode)
+                            || opt.id.to_string() == "mode"
+                        {
+                            match &opt.kind {
+                                SessionConfigKind::Select(sel) => Some(sel.current_value.to_string()),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                {
+                    node.applied_session_mode = Some(mode_val);
+                }
                 node.parent_tab_id.clone()
             } else {
                 None
@@ -1366,6 +1689,164 @@ impl SessionManager {
         .await;
 
         Ok(updated)
+    }
+
+    /// Update the native ACP session mode (`session/set_mode`) or fallback `mode` config option.
+    pub async fn set_session_mode(
+        &self,
+        tab_id: &str,
+        mode_id: String,
+    ) -> Result<SessionSnapshot> {
+        let trimmed = mode_id.trim();
+        if trimmed.is_empty() {
+            bail!("mode_id cannot be empty");
+        }
+
+        let (cmd_tx, session_modes, config_options) = {
+            let sessions = self.sessions.read().await;
+            let node = sessions
+                .get(tab_id)
+                .with_context(|| format!("Session '{tab_id}' not found"))?;
+            if node.status == TabStatus::Closed || node.status == TabStatus::Error {
+                bail!("Session '{tab_id}' is not active ({:?})", node.status);
+            }
+            (
+                node.cmd_tx
+                    .clone()
+                    .context("Session command channel not ready")?,
+                node.session_modes.clone(),
+                node.config_options.clone(),
+            )
+        };
+
+        if let Some(modes) = session_modes
+            && let Some(found) = modes
+                .available_modes
+                .iter()
+                .find(|m| m.id == trimmed)
+                .or_else(|| {
+                    modes
+                        .available_modes
+                        .iter()
+                        .find(|m| m.id.eq_ignore_ascii_case(trimmed))
+                })
+        {
+            let resolved_id = found.id.clone();
+            let (reply_tx, reply_rx) = oneshot::channel();
+            cmd_tx
+                .send(AgentCommand::SetSessionMode {
+                    mode_id: resolved_id.clone(),
+                    reply: reply_tx,
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("Session '{tab_id}' command loop closed"))?;
+
+            tokio::time::timeout(Duration::from_secs(15), reply_rx)
+                .await
+                .map_err(|_| anyhow::anyhow!("Timed out waiting for ACP session/set_mode"))?
+                .map_err(|_| anyhow::anyhow!("Session '{tab_id}' closed before setting mode"))?
+                .map_err(|err_msg| anyhow::anyhow!("{err_msg}"))?;
+
+            let (parent_tab_id, snapshot) = {
+                let mut sessions = self.sessions.write().await;
+                let node = sessions
+                    .get_mut(tab_id)
+                    .with_context(|| format!("Session '{tab_id}' disappeared"))?;
+                node.last_active_ms = now_millis();
+                if let Some(m) = node.session_modes.as_mut() {
+                    m.current_mode_id = resolved_id.clone();
+                }
+                if node.depth > 0 {
+                    node.applied_session_mode = Some(resolved_id.clone());
+                }
+                (node.parent_tab_id.clone(), node.snapshot())
+            };
+
+            self.emit_event(WsEnvelope::new(
+                WsEventType::SessionUpdate,
+                tab_id,
+                parent_tab_id,
+                json!({
+                    "update": {
+                        "sessionUpdate": "current_mode_update",
+                        "currentModeId": resolved_id,
+                    }
+                }),
+            ))
+            .await;
+
+            return Ok(snapshot);
+        }
+
+        // Fallback: check `config_options` for `category == Mode` or `id == "mode"`.
+        if let Some(opt) = config_options
+            .iter()
+            .find(|o| o.category == Some(SessionConfigOptionCategory::Mode))
+            .or_else(|| config_options.iter().find(|o| o.id.to_string() == "mode"))
+            && let SessionConfigKind::Select(sel) = &opt.kind
+        {
+            let mut choices: Vec<String> = Vec::new();
+            match &sel.options {
+                SessionConfigSelectOptions::Ungrouped(items) => {
+                    choices.extend(items.iter().map(|i| i.value.to_string()));
+                }
+                SessionConfigSelectOptions::Grouped(groups) => {
+                    for g in groups {
+                        choices.extend(g.options.iter().map(|i| i.value.to_string()));
+                    }
+                }
+                _ => {}
+            }
+            if let Some(matched) = choices
+                .iter()
+                .find(|v| v.as_str() == trimmed)
+                .or_else(|| choices.iter().find(|v| v.eq_ignore_ascii_case(trimmed)))
+                .cloned()
+            {
+                let _ = self
+                    .set_config_option(
+                        tab_id,
+                        opt.id.to_string(),
+                        SessionConfigOptionValue::value_id(matched),
+                    )
+                    .await?;
+                let sessions = self.sessions.read().await;
+                let node = sessions
+                    .get(tab_id)
+                    .with_context(|| format!("Session '{tab_id}' disappeared"))?;
+                return Ok(node.snapshot());
+            }
+        }
+
+        bail!("Agent does not support or advertise session mode '{trimmed}'")
+    }
+
+    async fn try_apply_sub_agent_mode(&self, tab_id: &str, target_mode_id: &str) -> Option<String> {
+        match self
+            .set_session_mode(tab_id, target_mode_id.to_string())
+            .await
+        {
+            Ok(snap) => {
+                let applied = snap
+                    .applied_session_mode
+                    .or_else(|| snap.session_modes.map(|m| m.current_mode_id))
+                    .unwrap_or_else(|| target_mode_id.to_string());
+                let mut sessions = self.sessions.write().await;
+                if let Some(node) = sessions.get_mut(tab_id) {
+                    node.applied_session_mode = Some(applied.clone());
+                }
+                Some(applied)
+            }
+            Err(err) => {
+                tracing::debug!(
+                    tab_id = %tab_id,
+                    target_mode = %target_mode_id,
+                    error = %err,
+                    "Sub-agent did not apply configured session mode; falling back to standard permission flow"
+                );
+                None
+            }
+        }
     }
 
     /// Resolve a pending `session/request_permission` request.
@@ -1442,11 +1923,30 @@ impl SessionManager {
         if let Some(next_status) = updated_status {
             self.emit_event(WsEnvelope::new(
                 WsEventType::SessionStatus,
-                pending.tab_id,
+                pending.tab_id.clone(),
                 parent_tab_id,
                 json!({ "status": next_status }),
             ))
             .await;
+
+            let is_sub = {
+                let mut records = self.sub_agent_records.write().await;
+                if let Some(rec) = records.get_mut(&pending.tab_id) {
+                    rec.status = next_status;
+                    rec.latest_activity = Some(match next_status {
+                        TabStatus::WaitingPermission => "waiting permission".to_string(),
+                        TabStatus::WaitingElicitation => "waiting elicitation".to_string(),
+                        _ => "permission resolved".to_string(),
+                    });
+                    rec.updated_at = now_millis();
+                    true
+                } else {
+                    false
+                }
+            };
+            if is_sub {
+                self.emit_sub_agent_updated(&pending.tab_id).await;
+            }
         }
 
         Ok(())
@@ -1527,11 +2027,30 @@ impl SessionManager {
         if let Some(next_status) = updated_status {
             self.emit_event(WsEnvelope::new(
                 WsEventType::SessionStatus,
-                pending.tab_id,
+                pending.tab_id.clone(),
                 parent_tab_id,
                 json!({ "status": next_status }),
             ))
             .await;
+
+            let is_sub = {
+                let mut records = self.sub_agent_records.write().await;
+                if let Some(rec) = records.get_mut(&pending.tab_id) {
+                    rec.status = next_status;
+                    rec.latest_activity = Some(match next_status {
+                        TabStatus::WaitingPermission => "waiting permission".to_string(),
+                        TabStatus::WaitingElicitation => "waiting elicitation".to_string(),
+                        _ => "elicitation resolved".to_string(),
+                    });
+                    rec.updated_at = now_millis();
+                    true
+                } else {
+                    false
+                }
+            };
+            if is_sub {
+                self.emit_sub_agent_updated(&pending.tab_id).await;
+            }
         }
 
         Ok(())
@@ -1657,12 +2176,21 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Cascade close `tab_id` and all descendant sessions, killing process groups.
-    pub async fn close_session(&self, tab_id: &str) -> Result<()> {
-        let mut subtree = self
-            .collect_subtree_ids(tab_id)
-            .await
-            .with_context(|| format!("Session '{tab_id}' not found"))?;
+    async fn close_subtree_internal(
+        &self,
+        tab_id: &str,
+        preserve_records: bool,
+        reason: &str,
+    ) -> Result<()> {
+        let mut subtree = match self.collect_subtree_ids(tab_id).await {
+            Some(ids) => ids,
+            None => {
+                if preserve_records && self.sub_agent_records.read().await.contains_key(tab_id) {
+                    return Ok(());
+                }
+                bail!("Session '{tab_id}' not found");
+            }
+        };
 
         // Close children first, then target node.
         subtree.reverse();
@@ -1704,11 +2232,71 @@ impl SessionManager {
                 WsEventType::SessionClosed,
                 node.tab_id,
                 node.parent_tab_id,
-                json!({ "reason": "closed_by_user" }),
+                json!({ "reason": reason }),
             ));
         }
 
+        if preserve_records {
+            let mut updated_ids = Vec::new();
+            {
+                let mut records = self.sub_agent_records.write().await;
+                let now = now_millis();
+                for id in &subtree {
+                    if let Some(rec) = records.get_mut(id) {
+                        rec.process_alive = false;
+                        rec.updated_at = now;
+                        rec.ended_at.get_or_insert(now);
+                        if matches!(
+                            rec.status,
+                            TabStatus::Starting
+                                | TabStatus::Running
+                                | TabStatus::WaitingPermission
+                                | TabStatus::WaitingElicitation
+                        ) {
+                            rec.status = TabStatus::Closed;
+                            rec.latest_activity = Some(reason.to_string());
+                            rec.settled_unreported = true;
+                        }
+                        updated_ids.push(id.clone());
+                    }
+                }
+            }
+            for id in updated_ids {
+                self.emit_sub_agent_updated(&id).await;
+            }
+        } else {
+            {
+                let mut records = self.sub_agent_records.write().await;
+                for id in &subtree {
+                    records.remove(id);
+                }
+            }
+            self.bump_sub_agent_watch();
+        }
+
         Ok(())
+    }
+
+    async fn close_sub_session_preserving_record(
+        &self,
+        child_tab_id: &str,
+        reason: &str,
+    ) -> Result<()> {
+        self.close_subtree_internal(child_tab_id, true, reason)
+            .await
+    }
+
+    /// Cascade close `tab_id` and all descendant sessions, killing process groups.
+    pub async fn close_session(&self, tab_id: &str) -> Result<()> {
+        let is_child = self
+            .sessions
+            .read()
+            .await
+            .get(tab_id)
+            .and_then(|n| n.parent_tab_id.as_ref())
+            .is_some();
+        self.close_subtree_internal(tab_id, is_child, "closed_by_user")
+            .await
     }
 
     /// Terminate all live sessions on server shutdown (`Ctrl+C` / `SIGTERM`).
@@ -1733,20 +2321,67 @@ impl SessionManager {
 
     // ---- Internal Loopback MCP Gatekeeping & Delegation ----
 
-    /// Layer-2 authoritative lookup by `X-Hub-Token`: list allowed sub-agents for the caller session.
-    pub async fn internal_list_agents(
-        &self,
-        token: &str,
-    ) -> Result<Vec<InternalAgentSummary>, (u16, String)> {
-        let tab_id = self
-            .token_index
+    async fn authenticate_internal_token(&self, token: &str) -> Result<String, (u16, String)> {
+        self.token_index
             .read()
             .await
             .get(token)
             .cloned()
-            .ok_or((401, "Invalid or expired session token".to_string()))?;
+            .ok_or((401, "Invalid or expired session token".to_string()))
+    }
 
-        let (agent_id, depth, call_stack, collaboration) = {
+    /// Keep at most `max_allowed_idle` live idle/errored sub-agent processes under
+    /// `parent_tab_id`, evicting the oldest LRU children while preserving their summaries.
+    async fn enforce_idle_sub_session_cap(
+        &self,
+        parent_tab_id: &str,
+        max_allowed_idle: usize,
+        protect_newest_id: Option<&str>,
+    ) {
+        let mut candidates: Vec<(String, u64, bool)> = {
+            let sessions = self.sessions.read().await;
+            let Some(parent) = sessions.get(parent_tab_id) else {
+                return;
+            };
+            let records = self.sub_agent_records.read().await;
+            parent
+                .child_tab_ids
+                .iter()
+                .filter_map(|cid| {
+                    let node = sessions.get(cid)?;
+                    let is_idle = matches!(node.status, TabStatus::Idle | TabStatus::Error)
+                        || records
+                            .get(cid)
+                            .is_some_and(|r| matches!(r.status, TabStatus::Idle | TabStatus::Error));
+                    if !is_idle {
+                        return None;
+                    }
+                    let is_newest = protect_newest_id == Some(cid.as_str());
+                    Some((cid.clone(), node.last_active_ms, is_newest))
+                })
+                .collect()
+        };
+
+        let excess = candidates.len().saturating_sub(max_allowed_idle);
+        if excess == 0 {
+            return;
+        }
+        candidates.sort_by_key(|(_, ts, is_newest)| (*is_newest, *ts));
+        for (evict_id, _, _) in candidates.into_iter().take(excess) {
+            let _ = self
+                .close_sub_session_preserving_record(&evict_id, "lru_evicted")
+                .await;
+        }
+    }
+
+    /// Authenticate and return eligible sub-agents for `list_agents`.
+    pub async fn internal_list_agents(
+        &self,
+        token: &str,
+    ) -> Result<Vec<InternalAgentSummary>, (u16, String)> {
+        let tab_id = self.authenticate_internal_token(token).await?;
+
+        let (agent_id, depth, call_stack, collaboration, caller_sub_mode) = {
             let sessions = self.sessions.read().await;
             let node = sessions
                 .get(&tab_id)
@@ -1756,12 +2391,19 @@ impl SessionManager {
                 node.depth,
                 node.call_stack.clone(),
                 node.collaboration.clone(),
+                node.sub_agent_mode.clone(),
             )
         };
 
         if !collaboration.enabled || depth >= collaboration.max_depth {
             return Ok(Vec::new());
         }
+
+        let effective_max_mode = if caller_sub_mode.as_deref() == Some("read-only") {
+            "read-only".to_string()
+        } else {
+            collaboration.sub_agent_mode.clone()
+        };
 
         let cfg = self.config.read().await;
         let allowed = collaboration.allowed_agents_for(&agent_id, &cfg.agents, &call_stack);
@@ -1771,26 +2413,26 @@ impl SessionManager {
                 id: a.id.clone(),
                 name: a.name.clone(),
                 description: a.description.clone(),
+                max_mode: effective_max_mode.clone(),
+                configured_session_modes: crate::config::SubAgentModeMapping {
+                    read_only: collaboration.resolve_target_session_mode(a, "read-only"),
+                    read_write: collaboration.resolve_target_session_mode(a, "read-write"),
+                },
             })
             .collect())
     }
 
-    /// Layer-2 authoritative validation and delegation execution, returning a streaming channel
-    /// of heartbeat and final result items.
-    pub async fn internal_delegate_task(
+    async fn spawn_or_reuse_and_start_turn(
         self: &Arc<Self>,
         token: &str,
-        target_agent_id: String,
-        prompt: String,
-        sub_session_id: Option<String>,
-    ) -> Result<mpsc::UnboundedReceiver<InternalDelegateStreamItem>, (u16, String)> {
-        let parent_tab_id = self
-            .token_index
-            .read()
-            .await
-            .get(token)
-            .cloned()
-            .ok_or((401, "Invalid or expired session token".to_string()))?;
+        req: InternalDelegateRequest,
+        stream_tx: Option<mpsc::UnboundedSender<InternalDelegateStreamItem>>,
+    ) -> Result<SubAgentSummary, (u16, String)> {
+        let parent_tab_id = self.authenticate_internal_token(token).await?;
+
+        if req.prompt.trim().is_empty() {
+            return Err((400, "prompt cannot be empty".to_string()));
+        }
 
         let (
             parent_agent_id,
@@ -1798,29 +2440,36 @@ impl SessionManager {
             parent_depth,
             parent_call_stack,
             collaboration,
-            active_children_count,
+            caller_sub_mode,
+            active_running_count,
         ) = {
             let sessions = self.sessions.read().await;
             let parent = sessions
                 .get(&parent_tab_id)
                 .ok_or((401, "Caller session no longer exists".to_string()))?;
-            let active_children = parent
-                .child_tab_ids
-                .iter()
-                .filter(|cid| {
-                    sessions
-                        .get(*cid)
-                        .map(|c| c.status != TabStatus::Closed)
-                        .unwrap_or(false)
-                })
-                .count();
+
+            let mut running_count = 0usize;
+            for cid in &parent.child_tab_ids {
+                if let Some(c) = sessions.get(cid)
+                    && matches!(
+                        c.status,
+                        TabStatus::Starting
+                            | TabStatus::Running
+                            | TabStatus::WaitingPermission
+                            | TabStatus::WaitingElicitation
+                    )
+                {
+                    running_count += 1;
+                }
+            }
             (
                 parent.agent_id.clone(),
                 parent.cwd.clone(),
                 parent.depth,
                 parent.call_stack.clone(),
                 parent.collaboration.clone(),
-                active_children,
+                parent.sub_agent_mode.clone(),
+                running_count,
             )
         };
 
@@ -1840,97 +2489,235 @@ impl SessionManager {
             ));
         }
 
-        {
+        let target_agent = {
             let cfg = self.config.read().await;
+            let target = cfg
+                .find_agent(&req.agent_id)
+                .cloned()
+                .ok_or((404, format!("Unknown agent '{}'", req.agent_id)))?;
+            if !target.allow_as_sub_agent {
+                let extra = if is_antigravity_agent(&target.id, &target.command) {
+                    " (Antigravity is disabled as a sub-agent by default to comply with user agreements)"
+                } else {
+                    ""
+                };
+                return Err((
+                    403,
+                    format!(
+                        "Agent '{}' is disabled for sub-agent delegation (allow_as_sub_agent=false){extra}",
+                        req.agent_id
+                    ),
+                ));
+            }
             if !collaboration.is_sub_agent_allowed(
                 &parent_agent_id,
-                &target_agent_id,
+                &req.agent_id,
                 &cfg.agents,
                 &parent_call_stack,
             ) {
                 return Err((
                     403,
                     format!(
-                        "Sub-agent '{target_agent_id}' is not allowed (not in allowedSubAgents or already in call_stack)"
+                        "Sub-agent '{}' is not allowed (not in allowedSubAgents or already in call_stack)",
+                        req.agent_id
                     ),
                 ));
             }
-        }
+            target
+        };
 
-        let is_new_child = sub_session_id.is_none();
-        if is_new_child && active_children_count >= collaboration.max_fan_out {
+        let effective_ceiling = if caller_sub_mode.as_deref() == Some("read-only") {
+            "read-only".to_string()
+        } else {
+            collaboration.sub_agent_mode.clone()
+        };
+
+        if active_running_count >= collaboration.max_fan_out {
             return Err((
                 429,
                 format!(
-                    "maxFanOut limit reached ({} active sub-agents >= maxFanOut={})",
-                    active_children_count, collaboration.max_fan_out
+                    "maxFanOut limit reached ({} concurrently active sub-agents >= maxFanOut={})",
+                    active_running_count, collaboration.max_fan_out
                 ),
             ));
         }
 
-        let child_tab_id = if let Some(existing_id) = sub_session_id {
-            let sessions = self.sessions.read().await;
-            let child = sessions
-                .get(&existing_id)
-                .ok_or((404, format!("sub_session_id '{existing_id}' not found")))?;
-            if child.parent_tab_id.as_deref() != Some(&parent_tab_id) {
-                return Err((
-                    403,
-                    "sub_session_id does not belong to caller session".to_string(),
-                ));
-            }
-            if child.agent_id != target_agent_id {
-                return Err((
-                    400,
-                    format!(
-                        "sub_session_id '{existing_id}' belongs to agent '{}', not '{target_agent_id}'",
-                        child.agent_id
-                    ),
-                ));
-            }
-            if child.status != TabStatus::Idle {
-                return Err((
-                    409,
-                    format!(
-                        "sub_session_id '{existing_id}' is busy ({:?})",
-                        child.status
-                    ),
-                ));
-            }
-            existing_id
-        } else {
-            let mut child_collab = collaboration.clone();
-            child_collab.enabled = false;
-            let child_snap = self
-                .create_session_internal(
-                    &target_agent_id,
-                    parent_cwd,
-                    SessionStartMode::New,
-                    None,
-                    None,
-                    Some(parent_tab_id.clone()),
-                    parent_depth + 1,
-                    parent_call_stack,
-                    child_collab,
-                    Some(collaboration.sub_agent_mode.clone()),
+        let is_new_child = req.sub_session_id.is_none();
+        let (title, prompt_preview) =
+            summarize_prompt_title(&req.prompt, req.title.as_deref());
+
+        let (child_tab_id, logical_mode, narrowed_existing, existing_applied_mode) =
+            if let Some(existing_id) = req.sub_session_id.clone() {
+                let requested_mode_norm = match req.mode.as_deref() {
+                    Some(raw) => {
+                        let norm = normalize_sub_agent_mode(raw)
+                            .map_err(|e| (400, e.to_string()))?;
+                        if !is_mode_within_ceiling(&norm, &effective_ceiling) {
+                            return Err((
+                                403,
+                                format!(
+                                    "Requested mode '{norm}' exceeds session subAgentMode ceiling '{effective_ceiling}'"
+                                ),
+                            ));
+                        }
+                        Some(norm)
+                    }
+                    None => None,
+                };
+
+                let mut sessions = self.sessions.write().await;
+                let Some(child) = sessions.get_mut(&existing_id) else {
+                    drop(sessions);
+                    let records = self.sub_agent_records.read().await;
+                    if let Some(rec) = records.get(&existing_id) {
+                        if rec.parent_tab_id != parent_tab_id {
+                            return Err((
+                                403,
+                                "sub_session_id does not belong to caller session".to_string(),
+                            ));
+                        }
+                        return Err((
+                            410,
+                            format!(
+                                "sub_session_id '{existing_id}' process has been closed or evicted; omit sub_session_id to start a new sub-agent"
+                            ),
+                        ));
+                    }
+                    return Err((404, format!("sub_session_id '{existing_id}' not found")));
+                };
+
+                if child.parent_tab_id.as_deref() != Some(&parent_tab_id) {
+                    return Err((
+                        403,
+                        "sub_session_id does not belong to caller session".to_string(),
+                    ));
+                }
+                if child.agent_id != req.agent_id {
+                    return Err((
+                        400,
+                        format!(
+                            "sub_session_id '{existing_id}' belongs to agent '{}', not '{}'",
+                            child.agent_id, req.agent_id
+                        ),
+                    ));
+                }
+                if child.status != TabStatus::Idle {
+                    return Err((
+                        409,
+                        format!(
+                            "sub_session_id '{existing_id}' is busy ({:?})",
+                            child.status
+                        ),
+                    ));
+                }
+
+                let prev_mode = child
+                    .sub_agent_mode
+                    .clone()
+                    .unwrap_or_else(|| "read-only".to_string());
+                let next_mode = match requested_mode_norm {
+                    Some(m) => {
+                        if !is_mode_within_ceiling(&m, &prev_mode) {
+                            return Err((
+                                403,
+                                format!(
+                                    "Cannot escalate existing '{prev_mode}' sub-session to '{m}'"
+                                ),
+                            ));
+                        }
+                        m
+                    }
+                    None => prev_mode.clone(),
+                };
+                let narrowed = prev_mode != "read-only" && next_mode == "read-only";
+                if narrowed {
+                    child.sub_agent_mode = Some("read-only".to_string());
+                }
+                child.last_active_ms = now_millis();
+                (
+                    existing_id,
+                    next_mode,
+                    narrowed,
+                    child.applied_session_mode.clone(),
                 )
-                .await
-                .map_err(|e| {
-                    (
-                        500,
-                        format!("Failed to spawn sub-agent '{target_agent_id}': {e}"),
+            } else {
+                let logical_mode = match req.mode.as_deref() {
+                    Some(raw) => {
+                        let norm = normalize_sub_agent_mode(raw)
+                            .map_err(|e| (400, e.to_string()))?;
+                        if !is_mode_within_ceiling(&norm, &effective_ceiling) {
+                            return Err((
+                                403,
+                                format!(
+                                    "Requested mode '{norm}' exceeds session subAgentMode ceiling '{effective_ceiling}'"
+                                ),
+                            ));
+                        }
+                        norm
+                    }
+                    None => effective_ceiling.clone(),
+                };
+
+                // Enforce maxIdleSubSessions via LRU eviction before spawning a new child.
+                self.enforce_idle_sub_session_cap(
+                    &parent_tab_id,
+                    collaboration.max_idle_sub_sessions.saturating_sub(1),
+                    None,
+                )
+                .await;
+
+                let mut child_collab = collaboration.clone();
+                child_collab.sub_agent_mode = logical_mode.clone();
+                if parent_depth + 1 >= collaboration.max_depth {
+                    child_collab.enabled = false;
+                }
+
+                let child_snap = self
+                    .create_session_internal(
+                        &req.agent_id,
+                        parent_cwd,
+                        SessionStartMode::New,
+                        Some(title.clone()),
+                        None,
+                        Some(parent_tab_id.clone()),
+                        parent_depth + 1,
+                        parent_call_stack,
+                        child_collab,
+                        Some(logical_mode.clone()),
                     )
-                })?;
-            child_snap.tab_id
+                    .await
+                    .map_err(|e| {
+                        (
+                            500,
+                            format!("Failed to spawn sub-agent '{}': {e}", req.agent_id),
+                        )
+                    })?;
+                (child_snap.tab_id, logical_mode, false, None)
+            };
+
+        let target_session_mode =
+            collaboration.resolve_target_session_mode(&target_agent, &logical_mode);
+        let applied_session_mode = if let Some(target_mode_id) = target_session_mode {
+            if existing_applied_mode.as_deref() == Some(target_mode_id.as_str()) {
+                existing_applied_mode
+            } else {
+                self.try_apply_sub_agent_mode(&child_tab_id, &target_mode_id)
+                    .await
+                    .or(existing_applied_mode)
+            }
+        } else {
+            existing_applied_mode
         };
 
-        let effective_prompt = if is_new_child && collaboration.sub_agent_mode == "read-only" {
-            format!(
-                "[Read-Only Sub-Agent Mode] You are operating as a read-only sub-agent. Inspect, analyze, and report only. Do NOT modify files, write patches, or execute state-mutating commands.\n\n{prompt}"
-            )
-        } else {
-            prompt
-        };
+        let effective_prompt =
+            if (is_new_child || narrowed_existing) && logical_mode == "read-only" {
+                format!(
+                    "[Read-Only Sub-Agent Mode] You are operating as a read-only sub-agent. Inspect, analyze, and report only. Do NOT modify files, write patches, or execute state-mutating commands.\n\n{}",
+                    req.prompt
+                )
+            } else {
+                req.prompt.clone()
+            };
 
         let cmd_tx = {
             let sessions = self.sessions.read().await;
@@ -1940,7 +2727,67 @@ impl SessionManager {
                 .ok_or((500, "Sub-agent command channel unavailable".to_string()))?
         };
 
-        let (stream_tx, stream_rx) = mpsc::unbounded_channel::<InternalDelegateStreamItem>();
+        let now = now_millis();
+        let initial_summary = {
+            let mut records = self.sub_agent_records.write().await;
+            let rec = records
+                .entry(child_tab_id.clone())
+                .or_insert_with(|| SubAgentRecord {
+                    sub_session_id: child_tab_id.clone(),
+                    parent_tab_id: parent_tab_id.clone(),
+                    agent_id: target_agent.id.clone(),
+                    agent_name: target_agent.name.clone(),
+                    title: title.clone(),
+                    prompt_preview: prompt_preview.clone(),
+                    sub_agent_mode: logical_mode.clone(),
+                    applied_session_mode: applied_session_mode.clone(),
+                    depth: parent_depth + 1,
+                    status: TabStatus::Running,
+                    process_alive: true,
+                    turn_count: 0,
+                    latest_activity: None,
+                    final_response: String::new(),
+                    stop_reason: None,
+                    error_message: None,
+                    token_usage: None,
+                    started_at: now,
+                    updated_at: now,
+                    ended_at: None,
+                    settled_unreported: false,
+                });
+            if req.title.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                rec.title = title;
+            }
+            rec.prompt_preview = prompt_preview;
+            rec.sub_agent_mode = logical_mode;
+            rec.applied_session_mode = applied_session_mode;
+            rec.status = TabStatus::Running;
+            rec.process_alive = true;
+            rec.turn_count += 1;
+            rec.latest_activity = Some("starting turn".to_string());
+            rec.final_response.clear();
+            rec.stop_reason = None;
+            rec.error_message = None;
+            rec.updated_at = now;
+            rec.ended_at = None;
+            rec.settled_unreported = false;
+            rec.to_summary()
+        };
+        self.emit_sub_agent_updated(&child_tab_id).await;
+
+        let delegate_key = req
+            .client_request_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|rid| (parent_tab_id.clone(), rid.to_string()));
+        if let Some(key) = &delegate_key {
+            self.in_flight_delegates
+                .lock()
+                .await
+                .insert(key.clone(), child_tab_id.clone());
+        }
+
         let (turn_tx, mut turn_rx) = mpsc::unbounded_channel::<TurnEvent>();
         let (reply_tx, mut reply_rx) = oneshot::channel();
 
@@ -1953,13 +2800,35 @@ impl SessionManager {
             .await
             .is_err()
         {
+            if let Some(key) = &delegate_key {
+                self.in_flight_delegates.lock().await.remove(key);
+            }
+            {
+                let mut records = self.sub_agent_records.write().await;
+                if let Some(rec) = records.get_mut(&child_tab_id) {
+                    rec.status = TabStatus::Error;
+                    rec.error_message = Some("Failed to send prompt to sub-agent".to_string());
+                    rec.updated_at = now_millis();
+                    rec.ended_at = Some(now_millis());
+                    rec.settled_unreported = true;
+                }
+            }
+            self.emit_sub_agent_updated(&child_tab_id).await;
             return Err((500, "Failed to send prompt to sub-agent".to_string()));
         }
+
+        let mgr = Arc::clone(self);
+        let child_for_task = child_tab_id.clone();
+        let parent_for_task = parent_tab_id.clone();
+        let max_idle_cap = collaboration.max_idle_sub_sessions;
+        let auto_close = req.auto_close;
+        let mut opt_stream_tx = stream_tx;
 
         tokio::spawn(async move {
             let mut final_response = String::new();
             let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(5));
             keepalive.tick().await;
+            let mut last_activity_emit_ms = 0u64;
 
             loop {
                 tokio::select! {
@@ -1969,51 +2838,438 @@ impl SessionManager {
                                 final_response.push_str(&chunk);
                             }
                             Some(TurnEvent::Heartbeat(msg)) => {
-                                let _ = stream_tx.send(InternalDelegateStreamItem::Heartbeat { message: msg });
+                                if let Some(tx) = &opt_stream_tx {
+                                    let _ = tx.send(InternalDelegateStreamItem::Heartbeat { message: msg.clone() });
+                                }
+                                let now = now_millis();
+                                let important = msg.starts_with("tool:") || msg.starts_with("waiting");
+                                let changed = {
+                                    let mut records = mgr.sub_agent_records.write().await;
+                                    if let Some(rec) = records.get_mut(&child_for_task) {
+                                        rec.latest_activity = Some(msg);
+                                        rec.updated_at = now;
+                                        important || now.saturating_sub(last_activity_emit_ms) >= 300
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if changed {
+                                    last_activity_emit_ms = now;
+                                    mgr.emit_sub_agent_updated(&child_for_task).await;
+                                }
                             }
                             None => {}
                         }
                     }
+                    _ = async {
+                        if let Some(tx) = &opt_stream_tx {
+                            tx.closed().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }, if opt_stream_tx.is_some() => {
+                        opt_stream_tx = None;
+                        let _ = mgr.cancel_session(&child_for_task).await;
+                    }
                     res = &mut reply_rx => {
-                        // Drain any remaining buffered text chunks before emitting Result.
                         while let Ok(evt) = turn_rx.try_recv() {
                             if let TurnEvent::TextChunk(chunk) = evt {
                                 final_response.push_str(&chunk);
                             }
                         }
-                        match res {
+                        if let Some(key) = &delegate_key {
+                            mgr.in_flight_delegates.lock().await.remove(key);
+                        }
+
+                        let finish_ms = now_millis();
+                        let (applied_mode_now, usage_now) = {
+                            let mut sessions = mgr.sessions.write().await;
+                            if let Some(node) = sessions.get_mut(&child_for_task) {
+                                node.last_active_ms = finish_ms;
+                                (node.applied_session_mode.clone(), node.token_usage.clone())
+                            } else {
+                                (None, None)
+                            }
+                        };
+
+                        let stream_outcome = match res {
                             Ok(Ok(stop_reason)) => {
                                 let status_str = match stop_reason {
                                     agent_client_protocol::v1::schema::StopReason::Cancelled => "cancelled",
                                     _ => "completed",
                                 };
-                                let _ = stream_tx.send(InternalDelegateStreamItem::Result {
-                                    sub_session_id: child_tab_id,
-                                    final_response,
-                                    status: status_str.to_string(),
-                                });
+                                {
+                                    let mut records = mgr.sub_agent_records.write().await;
+                                    if let Some(rec) = records.get_mut(&child_for_task) {
+                                        rec.status = TabStatus::Idle;
+                                        rec.final_response = final_response.clone();
+                                        rec.stop_reason = Some(status_str.to_string());
+                                        rec.error_message = None;
+                                        rec.applied_session_mode = applied_mode_now.clone().or(rec.applied_session_mode.clone());
+                                        if let Some(u) = &usage_now {
+                                            rec.token_usage = Some(u.clone());
+                                        }
+                                        rec.latest_activity = Some(status_str.to_string());
+                                        rec.updated_at = finish_ms;
+                                        rec.ended_at = Some(finish_ms);
+                                        rec.settled_unreported = true;
+                                    }
+                                }
+                                Ok((status_str.to_string(), applied_mode_now, usage_now))
                             }
                             Ok(Err(err_msg)) => {
-                                let _ = stream_tx.send(InternalDelegateStreamItem::Error { message: err_msg });
+                                {
+                                    let mut records = mgr.sub_agent_records.write().await;
+                                    if let Some(rec) = records.get_mut(&child_for_task) {
+                                        rec.status = TabStatus::Error;
+                                        rec.final_response = final_response.clone();
+                                        rec.error_message = Some(err_msg.clone());
+                                        rec.latest_activity = Some("error".to_string());
+                                        rec.updated_at = finish_ms;
+                                        rec.ended_at = Some(finish_ms);
+                                        rec.settled_unreported = true;
+                                    }
+                                }
+                                Err(err_msg)
                             }
                             Err(_) => {
-                                let _ = stream_tx.send(InternalDelegateStreamItem::Error {
-                                    message: "Sub-agent terminated before completing turn".to_string(),
-                                });
+                                let msg = "Sub-agent terminated before completing turn".to_string();
+                                {
+                                    let mut records = mgr.sub_agent_records.write().await;
+                                    if let Some(rec) = records.get_mut(&child_for_task) {
+                                        rec.status = TabStatus::Error;
+                                        rec.process_alive = false;
+                                        rec.final_response = final_response.clone();
+                                        rec.error_message = Some(msg.clone());
+                                        rec.latest_activity = Some("terminated".to_string());
+                                        rec.updated_at = finish_ms;
+                                        rec.ended_at = Some(finish_ms);
+                                        rec.settled_unreported = true;
+                                    }
+                                }
+                                Err(msg)
+                            }
+                        };
+
+                        if auto_close {
+                            let _ = mgr
+                                .close_sub_session_preserving_record(&child_for_task, "auto_closed")
+                                .await;
+                        } else {
+                            mgr.emit_sub_agent_updated(&child_for_task).await;
+                            mgr.enforce_idle_sub_session_cap(
+                                &parent_for_task,
+                                max_idle_cap,
+                                Some(&child_for_task),
+                            )
+                            .await;
+                        }
+
+                        if let Some(tx) = &opt_stream_tx {
+                            match stream_outcome {
+                                Ok((status_str, applied_mode, token_usage)) => {
+                                    let _ = tx.send(InternalDelegateStreamItem::Result {
+                                        sub_session_id: child_for_task,
+                                        final_response,
+                                        status: status_str,
+                                        applied_session_mode: applied_mode,
+                                        token_usage,
+                                    });
+                                }
+                                Err(message) => {
+                                    let _ = tx.send(InternalDelegateStreamItem::Error { message });
+                                }
                             }
                         }
                         break;
                     }
                     _ = keepalive.tick() => {
+                        if let Some(tx) = &opt_stream_tx {
+                            let _ = tx.send(InternalDelegateStreamItem::Heartbeat {
+                                message: "sub-agent working".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(initial_summary)
+    }
+
+    /// Synchronous delegation returning NDJSON heartbeats and final result.
+    pub async fn internal_delegate_task(
+        self: &Arc<Self>,
+        token: &str,
+        req: InternalDelegateRequest,
+    ) -> Result<mpsc::UnboundedReceiver<InternalDelegateStreamItem>, (u16, String)> {
+        let (stream_tx, stream_rx) = mpsc::unbounded_channel::<InternalDelegateStreamItem>();
+        self.spawn_or_reuse_and_start_turn(token, req, Some(stream_tx))
+            .await?;
+        Ok(stream_rx)
+    }
+
+    /// Cancel an in-flight synchronous `delegate_task` by `client_request_id`.
+    pub async fn internal_cancel_delegate_request(
+        &self,
+        token: &str,
+        client_request_id: &str,
+    ) -> Result<(), (u16, String)> {
+        let parent_tab_id = self.authenticate_internal_token(token).await?;
+        let trimmed = client_request_id.trim().to_string();
+        if trimmed.is_empty() {
+            return Err((400, "client_request_id cannot be empty".to_string()));
+        }
+        let child_tab_id = {
+            let map = self.in_flight_delegates.lock().await;
+            map.get(&(parent_tab_id, trimmed)).cloned()
+        };
+        if let Some(cid) = child_tab_id {
+            let _ = self.cancel_session(&cid).await;
+        }
+        Ok(())
+    }
+
+    /// Non-blocking start of a sub-agent task or follow-up turn.
+    pub async fn internal_start_sub_agent(
+        self: &Arc<Self>,
+        token: &str,
+        req: InternalDelegateRequest,
+    ) -> Result<SubAgentSummary, (u16, String)> {
+        self.spawn_or_reuse_and_start_turn(token, req, None).await
+    }
+
+    async fn collect_wait_snapshot(
+        &self,
+        parent_tab_id: &str,
+        filter_ids: &[String],
+        consume_settled: bool,
+    ) -> Result<(Vec<SubAgentSummary>, Vec<SubAgentSummary>, Vec<SubAgentSummary>), (u16, String)> {
+        let mut records = self.sub_agent_records.write().await;
+
+        if !filter_ids.is_empty() {
+            for id in filter_ids {
+                match records.get(id) {
+                    Some(rec) if rec.parent_tab_id == parent_tab_id => {}
+                    Some(_) => {
+                        return Err((
+                            403,
+                            format!("sub_session_id '{id}' does not belong to caller session"),
+                        ));
+                    }
+                    None => {
+                        return Err((404, format!("sub_session_id '{id}' not found")));
+                    }
+                }
+            }
+        }
+
+        let mut matching_keys: Vec<String> = records
+            .values()
+            .filter(|rec| {
+                rec.parent_tab_id == parent_tab_id
+                    && (filter_ids.is_empty() || filter_ids.iter().any(|id| id == &rec.sub_session_id))
+            })
+            .map(|rec| rec.sub_session_id.clone())
+            .collect();
+        matching_keys.sort_by_key(|k| records.get(k).map(|r| r.started_at).unwrap_or(0));
+
+        let mut settled = Vec::new();
+        let mut waiting_approval = Vec::new();
+        let mut running = Vec::new();
+
+        for key in matching_keys {
+            if let Some(rec) = records.get_mut(&key) {
+                if rec.settled_unreported {
+                    settled.push(rec.to_summary());
+                    if consume_settled {
+                        rec.settled_unreported = false;
+                    }
+                } else if matches!(
+                    rec.status,
+                    TabStatus::WaitingPermission | TabStatus::WaitingElicitation
+                ) {
+                    waiting_approval.push(rec.to_summary());
+                } else if matches!(rec.status, TabStatus::Starting | TabStatus::Running) {
+                    running.push(rec.to_summary());
+                }
+            }
+        }
+
+        Ok((settled, waiting_approval, running))
+    }
+
+    /// Wait until at least one targeted sub-agent settles or awaits user approval, or timeout expires.
+    pub async fn internal_wait_sub_agents(
+        self: &Arc<Self>,
+        token: &str,
+        req: InternalWaitSubAgentsRequest,
+    ) -> Result<mpsc::UnboundedReceiver<InternalDelegateStreamItem>, (u16, String)> {
+        let parent_tab_id = self.authenticate_internal_token(token).await?;
+        let timeout_ms = req.timeout_ms.unwrap_or(30_000).clamp(1_000, 300_000);
+        let filter_ids: Vec<String> = req
+            .sub_session_ids
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        // Validate ownership / existence eagerly before spawning stream.
+        let (settled, waiting_approval, running) = self
+            .collect_wait_snapshot(&parent_tab_id, &filter_ids, true)
+            .await?;
+
+        let (stream_tx, stream_rx) = mpsc::unbounded_channel::<InternalDelegateStreamItem>();
+        if !settled.is_empty() || !waiting_approval.is_empty() || running.is_empty() {
+            let _ = stream_tx.send(InternalDelegateStreamItem::WaitCompleted {
+                timed_out: false,
+                settled,
+                waiting_approval,
+                running,
+            });
+            return Ok(stream_rx);
+        }
+
+        let mgr = Arc::clone(self);
+        let mut watch_rx = self.sub_agent_watch_tx.subscribe();
+        tokio::spawn(async move {
+            let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
+            tokio::pin!(deadline);
+            let mut keepalive = tokio::time::interval(Duration::from_secs(5));
+            keepalive.tick().await;
+
+            loop {
+                tokio::select! {
+                    res = watch_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        if let Ok((settled, waiting_approval, running)) =
+                            mgr.collect_wait_snapshot(&parent_tab_id, &filter_ids, true).await
+                            && (!settled.is_empty() || !waiting_approval.is_empty() || running.is_empty())
+                        {
+                            let _ = stream_tx.send(InternalDelegateStreamItem::WaitCompleted {
+                                timed_out: false,
+                                settled,
+                                waiting_approval,
+                                running,
+                            });
+                            break;
+                        }
+                    }
+                    _ = keepalive.tick() => {
+                        let (_, _, running) = mgr
+                            .collect_wait_snapshot(&parent_tab_id, &filter_ids, false)
+                            .await
+                            .unwrap_or_default();
                         let _ = stream_tx.send(InternalDelegateStreamItem::Heartbeat {
-                            message: "sub-agent working".to_string(),
+                            message: format!("waiting on {} sub-agent(s)", running.len()),
                         });
+                    }
+                    _ = &mut deadline => {
+                        match mgr.collect_wait_snapshot(&parent_tab_id, &filter_ids, true).await {
+                            Ok((settled, waiting_approval, running)) => {
+                                let timed_out = settled.is_empty() && waiting_approval.is_empty() && !running.is_empty();
+                                let _ = stream_tx.send(InternalDelegateStreamItem::WaitCompleted {
+                                    timed_out,
+                                    settled,
+                                    waiting_approval,
+                                    running,
+                                });
+                            }
+                            Err((_, msg)) => {
+                                let _ = stream_tx.send(InternalDelegateStreamItem::Error { message: msg });
+                            }
+                        }
+                        break;
                     }
                 }
             }
         });
 
         Ok(stream_rx)
+    }
+
+    pub async fn internal_get_sub_agent(
+        &self,
+        token: &str,
+        sub_session_id: &str,
+    ) -> Result<SubAgentSummary, (u16, String)> {
+        let parent_tab_id = self.authenticate_internal_token(token).await?;
+        let records = self.sub_agent_records.read().await;
+        let rec = records
+            .get(sub_session_id)
+            .ok_or((404, format!("sub_session_id '{sub_session_id}' not found")))?;
+        if rec.parent_tab_id != parent_tab_id {
+            return Err((
+                403,
+                "sub_session_id does not belong to caller session".to_string(),
+            ));
+        }
+        Ok(rec.to_summary())
+    }
+
+    pub async fn internal_list_sub_sessions(
+        &self,
+        token: &str,
+    ) -> Result<Vec<SubAgentSummary>, (u16, String)> {
+        let parent_tab_id = self.authenticate_internal_token(token).await?;
+        let records = self.sub_agent_records.read().await;
+        let mut items: Vec<SubAgentSummary> = records
+            .values()
+            .filter(|rec| rec.parent_tab_id == parent_tab_id)
+            .map(SubAgentRecord::to_summary)
+            .collect();
+        items.sort_by_key(|item| item.started_at);
+        Ok(items)
+    }
+
+    pub async fn internal_cancel_sub_agent(
+        &self,
+        token: &str,
+        sub_session_id: &str,
+    ) -> Result<SubAgentSummary, (u16, String)> {
+        let parent_tab_id = self.authenticate_internal_token(token).await?;
+        {
+            let records = self.sub_agent_records.read().await;
+            let rec = records
+                .get(sub_session_id)
+                .ok_or((404, format!("sub_session_id '{sub_session_id}' not found")))?;
+            if rec.parent_tab_id != parent_tab_id {
+                return Err((
+                    403,
+                    "sub_session_id does not belong to caller session".to_string(),
+                ));
+            }
+        }
+        if self.sessions.read().await.contains_key(sub_session_id) {
+            let _ = self.cancel_session(sub_session_id).await;
+        }
+        self.internal_get_sub_agent(token, sub_session_id).await
+    }
+
+    pub async fn internal_close_sub_agent(
+        &self,
+        token: &str,
+        sub_session_id: &str,
+    ) -> Result<SubAgentSummary, (u16, String)> {
+        let parent_tab_id = self.authenticate_internal_token(token).await?;
+        {
+            let records = self.sub_agent_records.read().await;
+            let rec = records
+                .get(sub_session_id)
+                .ok_or((404, format!("sub_session_id '{sub_session_id}' not found")))?;
+            if rec.parent_tab_id != parent_tab_id {
+                return Err((
+                    403,
+                    "sub_session_id does not belong to caller session".to_string(),
+                ));
+            }
+        }
+        let _ = self
+            .close_sub_session_preserving_record(sub_session_id, "closed_by_parent")
+            .await;
+        self.internal_get_sub_agent(token, sub_session_id).await
     }
 }
 
@@ -2027,6 +3283,7 @@ impl SessionCallbacks for ManagerCallbacks {
         tab_id: &str,
         acp_session_id: String,
         config_options: Vec<SessionConfigOption>,
+        session_modes: Option<SessionModesSnapshot>,
         origin: SessionOrigin,
         capabilities: AgentSessionCapabilities,
     ) {
@@ -2037,6 +3294,7 @@ impl SessionCallbacks for ManagerCallbacks {
                 tab_id: tab_id.to_string(),
                 acp_session_id,
                 config_options,
+                session_modes,
                 origin,
                 capabilities,
             });

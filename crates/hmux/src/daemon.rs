@@ -367,11 +367,15 @@ pub async fn print_server_status_and_sessions(
                 "├─"
             };
             let cshort = &child.tab_id[..child.tab_id.len().min(8)];
-            let mode = child
-                .sub_agent_mode
-                .as_deref()
-                .map(|m| format!(" ({m})"))
-                .unwrap_or_default();
+            let mode = match (
+                child.sub_agent_mode.as_deref(),
+                child.applied_session_mode.as_deref(),
+            ) {
+                (Some(logical), Some(acp_m)) => format!(" ({logical} · acp:{acp_m})"),
+                (Some(logical), None) => format!(" ({logical})"),
+                (None, Some(acp_m)) => format!(" (acp:{acp_m})"),
+                (None, None) => String::new(),
+            };
             println!(
                 "      {} [{}] {} [{}]{}",
                 connector,

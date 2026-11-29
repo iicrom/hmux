@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.2.0-indigo" alt="Version 0.2.0" />
+  <img src="https://img.shields.io/badge/version-0.2.1-indigo" alt="Version 0.2.1" />
   <img src="https://img.shields.io/badge/rust-edition%202024-orange" alt="Rust Edition 2024" />
   <img src="https://img.shields.io/badge/ACP-v1%20native-emerald" alt="ACP v1 Native" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License Apache-2.0" />
@@ -43,11 +43,13 @@
   - **交互式权限审批与结构化信息采集（Permission & Elicitation）**：原生支持 `session/request_permission` 以及 `elicitation/create`（支持带 JSON Schema 校验的 **Form 表单模式**与带 `elicitation/complete` 追踪的 **URL 外部浏览器交互模式**），既可在单会话底部就地处理，也可在跨会话**全局审批与交互中心**一键集中批复。
   - **斜杠命令与 Token 遥测**：自动同步 ACP `available_commands` 并提供 `/` 自动补全菜单；实时展示输入/输出/思考/缓存 Token 明细、Context Window 容量进度条以及会话费用统计。
 - **受控的项目级子 Agent 协作（方案 A）**
-  - **默认零污染**：未配置 `<cwd>/.agents/hub.json` 或 `collaboration.enabled: false` 的普通项目不注入任何 MCP 服务，零额外上下文开销。
-  - **内置 Loopback MCP 委派工具**：开启协作的主会话自动获得 `list_agents` 与 `delegate_task` 两个核心工具，支持 NDJSON 流式心跳保活（自动转为 MCP `notifications/progress`）以及通过 `sub_session_id` 进行多轮追问复用。
-  - **双层防递归与安全门控**：
-    - *第一层（`mcp-relay` 进程侧）*：当 `AGENT_HUB_DEPTH >= AGENT_HUB_MAX_DEPTH` 时，`tools/list` 直接返回 `{"tools": []}`，子 Agent 零上下文污染。
-    - *第二层（Bridge `/internal/mcp` 服务端侧）*：不信任客户端自报深度，严格通过每会话独立高熵 `X-Hub-Token` 查表校验：强制 v0.1 深度上限 `maxDepth <= 1`、校验 `allowedSubAgents` 白名单、拦截 `call_stack` 调用环路、限制 `maxFanOut` 最大并发子会话数，并在 `read-only` 模式下自动为子 Agent 注入只读约束指令与审批警告徽标。
+  - **默认零污染与按次覆盖**：未配置 `<cwd>/.agents/hub.json` 或 `collaboration.enabled: false` 的普通项目不注入任何 MCP 服务。用户亦可在 UI 或 CLI（`--collab` / `collaboration_override`）中仅针对当前会话临时启用协作，不写入或污染项目 Git 目录；需要团队持久化时可通过 UI 或 `PUT /api/projects/collaboration` 写入 `.agents/hub.json`。
+  - **Antigravity (`agy`) 默认合规禁用**：为避免违反相关平台用户协议，Antigravity (`agy`) 默认配置为 `allow_as_sub_agent: false`。用户仍可将其作为主会话（`depth == 0`）直接启动交互，但在 `depth > 0` 的 `list_agents` 与委派调用中将被默认过滤并拦截（仅当在 Agent 配置中显式开启后方可用于子代理）。
+  - **同步 + 异步 Loopback MCP 委派工具（共 8 项）**：开启协作的会话自动获得 `list_agents`、同步 `delegate_task`（支持 `title`、`mode`、`auto_close`、NDJSON 心跳进度及 `notifications/cancelled` 取消传播），以及异步并行编排工具 `start_sub_agent`、`wait_sub_agents`、`get_sub_agent`、`list_sub_sessions`、`cancel_sub_agent`、`close_sub_agent`。
+  - **原生 ACP Session Mode 优先 + 人工审批回退**：支持识别并在主/子会话中通过 `/mode` 或 UI 实时切换 ACP `session/set_mode`；子代理可通过 `sub_agent_modes` 或项目级 `agentSessionModes` 自动映射 `read-only` / `read-write` 到目标 Agent 原生 Mode（如 `plan`/`read-only` 或 `acceptEdits`/`auto`），不支持时自动回退至标准人工审批流。
+  - **多层防递归、并发池与 LRU 驻留回收**：
+    - *第一层（`mcp-relay` 进程侧）*：当 `AGENT_HUB_DEPTH >= AGENT_HUB_MAX_DEPTH` 时，`tools/list` 返回 `{"tools": []}`，末端叶节点零工具上下文开销。
+    - *第二层（Bridge `/internal/mcp` 服务端侧）*：严格通过每会话独立高熵 `X-Hub-Token` 查表鉴权：支持可配置递归上限 `maxDepth`（默认 `1`，最高上限 `MAX_DEPTH_CEILING = 3`）、`allowedSubAgents` 白名单、`call_stack` 环路防重与只读权限向下继承；`maxFanOut` 仅约束**活跃运行中**子代理并发，空闲子会话保留至 `maxIdleSubSessions`（默认 `6`）供多轮复用并在超限时按 LRU 释放进程，同时在父会话时间线卡片上完整保留 `SubAgentSummary` 摘要。
   - **级联取消与防孤儿清理**：停止或关闭父会话时自动递归遍历所有子会话，级联触发 `session/cancel` 或进程组清理（`SIGTERM` -> 宽限期 -> `SIGKILL`）。
 - **单窗口多面板现代化 Web 工作台**
   - **树形会话栏与多态状态灯**：直观呈现主会话与嵌套子会话层级，实时同步状态灯（`Starting`、`Idle`、`Running`、`WaitingPermission`、`WaitingElicitation`、`Error`、`Closed`）与浏览器桌面通知。
@@ -84,11 +86,11 @@
                   |                                               |
                   v                                               v
 +-----------------------------------+           +-----------------------------------+
-|   主会话 ACP Agent 进程 (Depth 0) |           |   子代理 ACP Agent 进程 (Depth 1) |
-|   (如 Claude Code / Codex CLI)    |           |   (如 Antigravity CLI `agy`)      |
-|                 |                 |           |                                   |
-|   由 `session/new` 动态按需拉起   |           |  `mcp_servers: []` (零 MCP 注入,  |
-|                 v                 |           |   深度触顶截断 & 只读约束提示词)  |
+|   主会话 ACP Agent 进程 (Depth 0) |           |   子代理 ACP 进程 (Depth 1..3)    |
+|   (如 Claude Code / `agy`)        |           |   (如 Codex CLI / Claude Code)    |
+|                 |                 |           |   (`agy` 默认禁止作为 Sub-Agent)  |
+|   由 `session/new` 动态按需拉起   |           |  优先 `session/set_mode` 或回退   |
+|                 v                 |           |  审批；`depth >= maxDepth` 零 MCP |
 |  +-----------------------------+  |           +-----------------------------------+
 |  | `hmux mcp-relay`            |  |                             ^
 |  | (stdio JSON-RPC MCP 服务)   |  |                             |
@@ -196,6 +198,8 @@ Commands:
 | --- | --- | --- |
 | `-a, --agent <ID>` | 启动 TUI 时立即在当前目录拉起指定 Agent 会话 | 无 |
 | `-C, --cwd <DIR>` | 指定 TUI 或 `-a` 快捷启动的默认工作目录 | `$PWD` |
+| `--collab` | 本次启动 TUI 临时开启 Sub-Agent 协作 MCP 注入（不写入 `.agents/hub.json`） | 关闭 |
+| `--sub-agent-mode <MODE>` | 与 `--collab` 搭配使用，指定逻辑 Sub-Agent 模式上限（`read-only` \| `read-write`） | `read-only` |
 | `--bind <ADDR>` | 覆盖监听地址（必须为本地回环 IP，如 `127.0.0.1:4321` 或 `[::1]:4321`） | `agents.json` 中的 `bind`（`127.0.0.1:4321`） |
 | `--config <PATH>` | 指定全局 Agent 注册表 JSON 文件路径 | `~/.hmux/agents.json` |
 | `--web-dir <DIR>` | 指定前端静态构建产物目录（需包含 `index.html`） | 自动探测（`$HMUX_WEB_DIR` 或 `./web/dist`） |
@@ -232,16 +236,22 @@ npm run dev
       "command": "/usr/local/bin/claude-agent-acp",
       "args": [],
       "env": {},
-      "context_window": 200000
+      "context_window": 200000,
+      "allow_as_sub_agent": true,
+      "sub_agent_modes": {
+        "readOnly": "plan",
+        "readWrite": "acceptEdits"
+      }
     },
     {
       "id": "agy",
       "name": "Antigravity CLI",
-      "description": "擅长超大上下文代码库分析、文档阅读与方案评审",
+      "description": "擅长超大上下文代码库分析、文档阅读与方案评审（默认禁止作为 Sub-Agent 调用）",
       "command": "agy",
       "args": ["acp"],
       "env": {},
-      "context_window": 1000000
+      "context_window": 1000000,
+      "allow_as_sub_agent": false
     },
     {
       "id": "codex",
@@ -260,6 +270,8 @@ npm run dev
 - **`command`**：可执行文件绝对路径或 `PATH` 中的命令名。Hmux 会自动通过 `PATH` 检测二进制是否已安装，并在前端展示解析后的实际路径。
 - **`args` / `env`**：启动子进程时的命令行参数与附加环境变量。Hmux 会自动继承当前终端或 macOS 系统代理设置（`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 或 `scutil --proxy`）。
 - **`context_window`** *(可选)*：预设的上下文窗口大小（Token 数），用于展示会话上下文容量百分比进度条。
+- **`allow_as_sub_agent`** *(boolean)*：是否允许该 Agent 出现在 `list_agents` 中并作为子代理接受委派（`depth > 0`）。**Antigravity (`agy`) 默认为 `false`** 以防止违反用户协议；其他 Agent 默认为 `true`。用户手动开启的主会话（`depth == 0`）不受此字段影响。
+- **`sub_agent_modes`** *(可选)*：配置逻辑模式（`readOnly` / `readWrite`）到目标 Agent 原生 ACP Session Mode ID 的映射（例如 `claude`: `plan`/`acceptEdits`，`codex`: `read-only`/`auto`）。
 
 ### 2. 项目级协作配置（`<project_cwd>/.agents/hub.json`）
 
@@ -269,37 +281,42 @@ npm run dev
 {
   "collaboration": {
     "enabled": true,
-    "allowedSubAgents": ["agy", "codex"],
+    "allowedSubAgents": ["claude", "codex"],
     "maxDepth": 1,
     "maxFanOut": 3,
-    "subAgentMode": "read-only"
+    "maxIdleSubSessions": 6,
+    "subAgentMode": "read-only",
+    "agentSessionModes": {
+      "codex": { "readOnly": "read-only", "readWrite": "auto" }
+    }
   }
 }
 ```
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `enabled` | `boolean` | `false` | 是否为该项目的主会话（`depth == 0`）动态注入内置 `hmux mcp-relay` 服务。 |
-| `allowedSubAgents` | `string[] \| null` | `null`（允许除自身外全部） | 允许委派的子 Agent ID 白名单。设为空数组 `[]` 时禁止任何委派；省略该字段时默认允许除自身及当前调用栈外的所有已注册 Agent。 |
-| `maxDepth` | `u8` | `1` | 最大委派深度。v0.1 服务端强制按 `min(val, 1)` 钳制上限为 `1`，彻底杜绝子 Agent 再次套娃委派。 |
-| `maxFanOut` | `usize` | `3` | 同一根会话下允许同时运行的最大活跃子 Agent 数量。 |
-| `subAgentMode` | `string` | `"read-only"` | 设为 `"read-only"` 时，Hmux 会在委派子 Agent 的首轮 Prompt 前自动附加严格的只读边界指令，并在该子 Agent 发起权限审批或 Elicitation 时高亮提示「只读子代理」。 |
+| `enabled` | `boolean` | `false` | 是否为该项目的主会话静态或临时启用 `hmux mcp-relay` Sub-Agent 协作注入。 |
+| `allowedSubAgents` | `string[] \| null` | `null`（允许除自身外合规 Agent） | 允许委派的子 Agent ID 白名单；设为 `[]` 时禁止委派；`allow_as_sub_agent: false`（如默认 `agy`）始终被自动拦截。 |
+| `maxDepth` | `u8` | `1` | 最大委派深度（默认 `1`，服务端上限支持 `1..=3`）。当子代理处于中间层（`depth < maxDepth`）时仅允许在白名单/防环约束下继续委派，并向下继承 `read-only` 限制。 |
+| `maxFanOut` | `usize` | `3` | 同一父会话下同时**活跃运行中**（`Starting`/`Running`/审批挂起）的子 Agent 最大并发数。空闲可复用子代理不占用活跃配额。 |
+| `maxIdleSubSessions` | `usize` | `6` | 每个父会话保留可复用空闲子代理进程的最大数量，超出后按 LRU 自动回收进程组，并在父会话面板保留 `SubAgentSummary` 归档摘要。 |
+| `subAgentMode` | `string` | `"read-only"` | 默认子代理逻辑权限上限（`"read-only"` \| `"read-write"`）。启动子代理时优先映射为原生 `session/set_mode`；若 Agent 未声明支持则自动注入只读边界提示词并触发人工审批流。 |
+| `agentSessionModes` | `object` | `{}` | 可选项目级覆盖映射（`<agent_id>` -> `{ readOnly, readWrite }`），优先级高于全局 `agents.json` 中的 `sub_agent_modes`。 |
 
 ---
 
 ## 内置 Loopback MCP 协作工具
 
-当项目开启协作时，主会话（`depth == 0`）会通过 `session/new` 自动挂载名为 `hmux` 的 stdio MCP 服务，暴露以下 2 个极简工具：
+当会话开启协作且 `depth < maxDepth` 时，Hmux 会自动挂载名为 `hmux` 的 stdio MCP 服务，暴露以下 8 项工具：
 
-1. **`list_agents`**
-   - **输入参数**：`{}`
-   - **返回结果**：当前项目白名单允许委派的子 Agent 列表（`[{ "id", "name", "description" }]`，已自动过滤主 Agent 自身及调用栈中的 Agent）。
-2. **`delegate_task`**
-   - **输入参数**：
-     - `agent_id` *(string, 必填)*：目标子 Agent 的 ID。
-     - `prompt` *(string, 必填)*：委派给子 Agent 的具体任务指令。
-     - `sub_session_id` *(string, 可选)*：前一次委派返回的 `sub_session_id`（即子会话 `tab_id`），传入后可在同一子会话中多轮追问。
-   - **执行机制**：在 Web 控制台中实时创建（或复用）嵌套子会话标签页，子 Agent 执行期间的每次 `session/update` 既实时推送到前端界面，又通过 NDJSON 心跳流转发为 MCP `notifications/progress` 刷新父 Agent 防超时计时器；本轮结束后返回 `{ "sub_session_id": "...", "final_response": "...", "status": "completed" }`。
+1. **`list_agents`**：返回允许委派且已过滤调用栈及 `allow_as_sub_agent: false` 的可用 Agent 列表（含 `max_mode` 与 `configured_session_modes`）。
+2. **`delegate_task`**：同步阻塞委派（支持 `agent_id`、`prompt`、可选 `title`/`mode`/`sub_session_id`/`auto_close`）。支持 NDJSON 实时心跳保活、通过 `sub_session_id` 多轮复用，并在父端发送 MCP `notifications/cancelled` 或关闭通道时实时传播 `session/cancel` 至子会话。
+3. **`start_sub_agent`**：异步启动（或复用）子 Agent 任务并立即返回 `sub_session_id`，适合多子代理并行分析或流水线编排。
+4. **`wait_sub_agents`**：等待指定 `sub_session_ids`（或当前全部子代理）结算或挂起审批，返回分类后的 `settled`、`waiting_approval`、`running` 摘要。
+5. **`get_sub_agent`**：按 `sub_session_id` 查询单个子代理（含已释放进程的保留记录）的完整 `SubAgentSummary`。
+6. **`list_sub_sessions`**：列出当前父会话下的全部子代理概要列表（运行中、空闲可复用及已关闭/LRU 回收摘要）。
+7. **`cancel_sub_agent`**：立即中断指定活跃子代理当前轮次（`session/cancel`）。
+8. **`close_sub_agent`**：主动销毁不再需要的子代理进程组，同时在父会话面板保留该子代理的任务摘要卡片。
 
 ---
 
@@ -353,19 +370,22 @@ npm run dev
 | --- | --- |
 | `GET /api/agents` | 获取 `agents.json` 中已注册的 Agent 列表（含 `installed` 状态与 `resolved_path`）。 |
 | `POST /api/agents` | 新增 Agent 配置并持久化至 `agents.json`。 |
-| `PUT /api/agents/{agent_id}` | 更新指定 Agent 配置并保存至 `agents.json`。 |
+| `PUT /api/agents/{agent_id}` | 更新指定 Agent 配置并保存至 `agents.json`（含 `allow_as_sub_agent` 与 `sub_agent_modes`）。 |
+| `POST /api/agents/{agent_id}/probe-modes` | 启动临时短生命周期 ACP 握手，探测指定 Agent 支持的 `session_modes` 与 `config_options`。 |
 | `DELETE /api/agents/{agent_id}` | 从 `agents.json` 删除指定 Agent。 |
 | `GET /api/agents/{agent_id}/history?cwd=...&cursor=...` | 通过 ACP `session/list` 查询指定 Agent 的历史会话列表与会话能力。 |
 | `DELETE /api/agents/{agent_id}/history/{session_id}` | 通过 ACP `session/delete` 删除指定的历史会话记录。 |
 | `GET /api/fs/browse?path=...&show_hidden=false` | 浏览本机目录，返回面包屑、快捷根目录、Git 仓库标识与 `.agents/hub.json` 标识。 |
 | `POST /api/fs/mkdir` | 在指定绝对路径下新建文件夹（`{ "parent_path": "/abs/path", "name": "folder" }`）。 |
 | `GET /api/projects/check?cwd=/abs/path` | 校验工作目录是否存在并解析其 `.agents/hub.json` 协作配置。 |
+| `PUT /api/projects/collaboration` | 将交互式编辑后的协作配置（`{ "cwd", "collaboration" }`）持久化保存到 `.agents/hub.json`。 |
 | `GET /api/sessions` | 获取当前所有存活会话的快照列表（`SessionSnapshot[]`）。 |
-| `POST /api/sessions` | 创建主会话（Body：`{ "agent_id": "claude", "cwd": "/abs/path" }`）。 |
-| `POST /api/sessions/load` | 加载或恢复 ACP 历史会话（Body：`{ "agent_id", "session_id", "cwd", "mode": "auto \| load \| resume" }`）。 |
+| `POST /api/sessions` | 创建主会话（Body：`{ "agent_id": "claude", "cwd": "/abs/path", "collaboration_override"?: { ... } }`）。 |
+| `POST /api/sessions/load` | 加载或恢复 ACP 历史会话（Body：`{ "agent_id", "session_id", "cwd", "mode", "collaboration_override"?: { ... } }`）。 |
 | `GET /api/sessions/{tab_id}/events` | 获取指定会话内存缓冲的历史事件流（最多保留最近 2,000 条）。 |
 | `POST /api/sessions/{tab_id}/prompt` | 向空闲会话发送提示词（Body：`{ "text": "..." }`）。 |
 | `POST /api/sessions/{tab_id}/config` | 动态修改会话的 ACP 配置项（Body：`{ "config_id": "model", "value": "..." }`）。 |
+| `POST /api/sessions/{tab_id}/mode` | 切换活跃会话的原生 ACP Session Mode（Body：`{ "mode_id": "..." }`，优先 `session/set_mode` 并自动兼容 `mode` 配置项）。 |
 | `POST /api/sessions/{tab_id}/cancel` | 触发 `session/cancel` 并自动递归级联取消所有活跃子会话。 |
 | `DELETE /api/sessions/{tab_id}` | 关闭会话并终止对应进程组（自动级联清理子会话进程树）。 |
 | `POST /api/permissions/{request_id}` | 提交工具权限人工审批结果（`{ "outcome": "selected", "option_id": "..." }` 或 `{ "outcome": "cancelled" }`）。 |
@@ -377,7 +397,7 @@ npm run dev
 
 ```json
 {
-  "type": "session_update | session_created | session_status | permission_requested | permission_resolved | elicitation_requested | elicitation_resolved | elicitation_completed | agent_stderr | session_closed",
+  "type": "session_update | session_created | session_status | sub_agent_updated | permission_requested | permission_resolved | elicitation_requested | elicitation_resolved | elicitation_completed | agent_stderr | session_closed",
   "tab_id": "uuid",
   "parent_tab_id": "uuid | null",
   "timestamp": 1763890000000,

@@ -58,6 +58,7 @@ pub struct TuiLaunchOptions {
     pub config_path: PathBuf,
     pub initial_agent: Option<String>,
     pub initial_cwd: Option<PathBuf>,
+    pub initial_collaboration: Option<crate::config::CollaborationConfig>,
 }
 
 enum AsyncEvent {
@@ -83,6 +84,7 @@ enum AsyncEvent {
         result: Result<(), String>,
     },
     ProjectChecked(Result<ProjectCheckResponse, String>),
+    ProjectCollabSaved(Result<ProjectCheckResponse, String>),
     DirBrowsed(Result<FsBrowseResponse, String>),
     DirCreated(Result<String, String>),
     HistoryFetched {
@@ -202,6 +204,7 @@ pub async fn run_tui(opts: TuiLaunchOptions) -> Result<()> {
     spawn_bootstrap(&api, &async_tx);
 
     let mut initial_agent_pending = opts.initial_agent;
+    let mut initial_collab_pending = opts.initial_collaboration;
     let mut term_events = EventStream::new();
     let mut tick_interval = tokio::time::interval(Duration::from_millis(120));
 
@@ -275,6 +278,7 @@ pub async fn run_tui(opts: TuiLaunchOptions) -> Result<()> {
                     &api,
                     &async_tx,
                     &mut initial_agent_pending,
+                    &mut initial_collab_pending,
                     &launch_cwd,
                 );
             }
@@ -327,12 +331,13 @@ fn spawn_create_session(
     agent_id: String,
     cwd: PathBuf,
     target_pane: PaneTarget,
+    collaboration_override: Option<crate::config::CollaborationConfig>,
 ) {
     let api_c = Arc::clone(api);
     let tx_c = tx.clone();
     tokio::spawn(async move {
         let res = api_c
-            .create_session(&agent_id, &cwd)
+            .create_session(&agent_id, &cwd, collaboration_override)
             .await
             .map_err(|e| e.to_string());
         let _ = tx_c.send(AsyncEvent::SessionCreated {
@@ -400,6 +405,7 @@ fn handle_async_event(
     api: &Arc<HubApiClient>,
     tx: &mpsc::UnboundedSender<AsyncEvent>,
     initial_agent_pending: &mut Option<String>,
+    initial_collab_pending: &mut Option<crate::config::CollaborationConfig>,
     launch_cwd: &PathBuf,
 ) {
     match ev {
@@ -423,6 +429,7 @@ fn handle_async_event(
                     agent_id,
                     launch_cwd.clone(),
                     PaneTarget::Primary,
+                    initial_collab_pending.take(),
                 );
             }
         }
@@ -483,6 +490,7 @@ fn handle_async_event(
         }
         AsyncEvent::ProjectChecked(Ok(chk)) => {
             if let ActiveModal::NewSession(ns) = &mut state.modal {
+                ns.sync_collab_from_project_check(&chk);
                 ns.project_check = Some(chk);
             }
         }
@@ -614,6 +622,26 @@ fn handle_async_event(
                 }
             }
         }
+        AsyncEvent::ProjectCollabSaved(res) => {
+            if let ActiveModal::NewSession(ns) = &mut state.modal {
+                ns.collab_saving = false;
+                match res {
+                    Ok(chk) => {
+                        ns.project_check = Some(chk.clone());
+                        ns.sync_collab_from_project_check(&chk);
+                        ns.collab_notice = Some("已写入 .agents/hub.json 协作配置".to_string());
+                    }
+                    Err(err) => {
+                        ns.collab_notice = Some(format!("保存协作配置失败: {err}"));
+                    }
+                }
+            } else {
+                match res {
+                    Ok(_) => state.set_toast("已写入 .agents/hub.json 协作配置"),
+                    Err(err) => state.set_toast(format!("保存协作配置失败: {err}")),
+                }
+            }
+        }
     }
 }
 
@@ -684,6 +712,8 @@ fn handle_paste_event(raw: &str, state: &mut TuiState) {
             AgentModalFocus::Command => ag.command.insert_str(raw),
             AgentModalFocus::Args => ag.args.insert_str(raw),
             AgentModalFocus::ContextWindow => ag.context_window.insert_str(raw),
+            AgentModalFocus::ReadOnlyMode => ag.read_only_mode.insert_str(raw),
+            AgentModalFocus::ReadWriteMode => ag.read_write_mode.insert_str(raw),
             AgentModalFocus::EnvText => ag.env_lines.insert_str(raw),
             _ => {}
         },
@@ -760,6 +790,30 @@ fn open_config_select_modal(
     let Some(session) = state.sessions.get(tab_id) else {
         return;
     };
+    if target_cat == SessionConfigOptionCategory::Mode
+        && let Some(modes) = &session.session_modes
+        && !modes.available_modes.is_empty()
+    {
+        let current = modes.current_mode_id.clone();
+        let choices = modes
+            .available_modes
+            .iter()
+            .map(|m| (m.id.clone(), m.name.clone(), m.description.clone()))
+            .collect::<Vec<_>>();
+        let selected_idx = choices
+            .iter()
+            .position(|(v, _, _)| *v == current)
+            .unwrap_or(0);
+        state.modal = ActiveModal::ConfigSelect(ConfigSelectModalState {
+            tab_id: tab_id.to_string(),
+            config_id: "__session_mode__".to_string(),
+            title: title.to_string(),
+            current_value: current,
+            options: choices,
+            selected_idx,
+        });
+        return;
+    }
     let Some(opt) = find_config_option(&session.config_options, target_cat, fallback_id) else {
         state.set_toast(format!("当前会话不支持 {title}"));
         return;
@@ -1649,6 +1703,7 @@ fn handle_new_session_modal_key(
             let cwd_s = ns.cwd.as_str().trim().to_string();
             let target = ns.target_pane;
             let mode = ns.restore_mode;
+            let collab_override = ns.collaboration_override_if_dirty();
             if let Some(a) = state.agents.get(ns.agent_idx)
                 && !sid.is_empty()
                 && !cwd_s.is_empty()
@@ -1660,6 +1715,7 @@ fn handle_new_session_modal_key(
                     title: None,
                     updated_at: None,
                     mode,
+                    collaboration_override: collab_override,
                 };
                 ns.submitting = true;
                 let api_c = Arc::clone(api);
@@ -1712,6 +1768,7 @@ fn handle_new_session_modal_key(
                     let item = filtered[ns.history_selected_idx.min(len - 1)].clone();
                     let target = ns.target_pane;
                     let mode = ns.restore_mode;
+                    let collab_override = ns.collaboration_override_if_dirty();
                     if let Some(active_tid) = item.active_tab_id
                         && state.sessions.contains_key(&active_tid)
                     {
@@ -1726,6 +1783,7 @@ fn handle_new_session_modal_key(
                         title: item.title,
                         updated_at: item.updated_at,
                         mode,
+                        collaboration_override: collab_override,
                     };
                     let api_c = Arc::clone(api);
                     let tx_c = tx.clone();
@@ -1765,7 +1823,16 @@ fn submit_new_session_from_modal(
     }
     ns.submitting = true;
     ns.error = None;
-    spawn_create_session(api, tx, agent.id.clone(), PathBuf::from(cwd_s), ns.target_pane);
+    let collab_override = ns.collaboration_override_if_dirty();
+    let target_pane = ns.target_pane;
+    spawn_create_session(
+        api,
+        tx,
+        agent.id.clone(),
+        PathBuf::from(cwd_s),
+        target_pane,
+        collab_override,
+    );
 }
 
 fn handle_dir_picker_key(
@@ -1968,7 +2035,10 @@ fn handle_agents_config_key(
             AgentModalFocus::Description => AgentModalFocus::Command,
             AgentModalFocus::Command => AgentModalFocus::Args,
             AgentModalFocus::Args => AgentModalFocus::ContextWindow,
-            AgentModalFocus::ContextWindow => AgentModalFocus::EnvText,
+            AgentModalFocus::ContextWindow => AgentModalFocus::ReadOnlyMode,
+            AgentModalFocus::ReadOnlyMode => AgentModalFocus::ReadWriteMode,
+            AgentModalFocus::ReadWriteMode => AgentModalFocus::AllowAsSubAgent,
+            AgentModalFocus::AllowAsSubAgent => AgentModalFocus::EnvText,
             AgentModalFocus::EnvText => AgentModalFocus::List,
         };
         return;
@@ -2007,6 +2077,17 @@ fn handle_agents_config_key(
         }
         AgentModalFocus::ContextWindow => {
             ag.context_window.handle_key(key);
+        }
+        AgentModalFocus::ReadOnlyMode => {
+            ag.read_only_mode.handle_key(key);
+        }
+        AgentModalFocus::ReadWriteMode => {
+            ag.read_write_mode.handle_key(key);
+        }
+        AgentModalFocus::AllowAsSubAgent => {
+            if key.code == KeyCode::Char(' ') || key.code == KeyCode::Enter {
+                ag.allow_as_sub_agent = !ag.allow_as_sub_agent;
+            }
         }
         AgentModalFocus::EnvText => {
             if key.code == KeyCode::Enter && key.modifiers.is_empty() {
@@ -2084,6 +2165,17 @@ fn submit_agent_config_form(
         }
     }
 
+    let ro_mode = ag.read_only_mode.as_str().trim().to_string();
+    let rw_mode = ag.read_write_mode.as_str().trim().to_string();
+    let sub_agent_modes = if ro_mode.is_empty() && rw_mode.is_empty() {
+        None
+    } else {
+        Some(crate::config::SubAgentModeMapping {
+            read_only: (!ro_mode.is_empty()).then_some(ro_mode),
+            read_write: (!rw_mode.is_empty()).then_some(rw_mode),
+        })
+    };
+
     let req = AgentUpsertRequest {
         id: id.clone(),
         name,
@@ -2092,6 +2184,8 @@ fn submit_agent_config_form(
         args: split_shell_args(ag.args.as_str()),
         env,
         context_window,
+        allow_as_sub_agent: Some(ag.allow_as_sub_agent),
+        sub_agent_modes,
     };
 
     let created = ag.creating;
@@ -2346,7 +2440,7 @@ fn dispatch_hit_target(
                 spawn_hydrate_tab(api, tx, tid);
             }
         }
-        HitTarget::SidebarStopSession(tid) => {
+        HitTarget::SidebarStopSession(tid) | HitTarget::PaneStopChild(tid) => {
             let api_c = Arc::clone(api);
             let tx_c = tx.clone();
             tokio::spawn(async move {
@@ -2355,7 +2449,7 @@ fn dispatch_hit_target(
                 }
             });
         }
-        HitTarget::SidebarCloseSession(tid) => {
+        HitTarget::SidebarCloseSession(tid) | HitTarget::PaneCloseChild(tid) => {
             let api_c = Arc::clone(api);
             let tx_c = tx.clone();
             tokio::spawn(async move {
@@ -2431,6 +2525,21 @@ fn dispatch_hit_target(
                     SessionConfigOptionCategory::ThoughtLevel,
                     "effort",
                     "切换推理强度",
+                );
+            }
+        }
+        HitTarget::PaneSelectMode(p) => {
+            let tid = match p {
+                PaneTarget::Primary => state.active_tab_id.clone(),
+                PaneTarget::Secondary => state.secondary_tab_id.clone(),
+            };
+            if let Some(tid) = tid {
+                open_config_select_modal(
+                    state,
+                    &tid,
+                    SessionConfigOptionCategory::Mode,
+                    "mode",
+                    "切换会话模式",
                 );
             }
         }
@@ -2752,6 +2861,64 @@ fn dispatch_hit_target(
             open_directory_picker(state, api, tx, cur);
         }
         HitTarget::ModalNewSubmit => submit_new_session_from_modal(state, api, tx),
+        HitTarget::ModalNewCollabToggle => {
+            if let ActiveModal::NewSession(ns) = &mut state.modal {
+                ns.collab_enabled = !ns.collab_enabled;
+                ns.collab_dirty = true;
+                ns.collab_notice = Some("已修改协作参数（仅本次有效，或点击保存写入项目）".to_string());
+            }
+        }
+        HitTarget::ModalNewCollabMode => {
+            if let ActiveModal::NewSession(ns) = &mut state.modal {
+                ns.collab_mode = if ns.collab_mode == "read-write" {
+                    "read-only".to_string()
+                } else {
+                    "read-write".to_string()
+                };
+                ns.collab_dirty = true;
+            }
+        }
+        HitTarget::ModalNewCollabDepth => {
+            if let ActiveModal::NewSession(ns) = &mut state.modal {
+                ns.collab_max_depth = match ns.collab_max_depth {
+                    0 | 1 => 2,
+                    2 => 3,
+                    _ => 1,
+                };
+                ns.collab_dirty = true;
+            }
+        }
+        HitTarget::ModalNewCollabFanOut => {
+            if let ActiveModal::NewSession(ns) = &mut state.modal {
+                ns.collab_max_fan_out = if ns.collab_max_fan_out >= 6 {
+                    1
+                } else {
+                    ns.collab_max_fan_out + 1
+                };
+                ns.collab_dirty = true;
+            }
+        }
+        HitTarget::ModalNewCollabSave => {
+            if let ActiveModal::NewSession(ns) = &mut state.modal {
+                let cwd_s = ns.cwd.as_str().trim().to_string();
+                if cwd_s.is_empty() {
+                    ns.collab_notice = Some("请先指定项目工作目录".to_string());
+                } else {
+                    let cfg = ns.build_collaboration_config();
+                    ns.collab_saving = true;
+                    ns.collab_notice = None;
+                    let api_c = Arc::clone(api);
+                    let tx_c = tx.clone();
+                    tokio::spawn(async move {
+                        let res = api_c
+                            .save_project_collaboration(&PathBuf::from(cwd_s), &cfg)
+                            .await
+                            .map_err(|e| e.to_string());
+                        let _ = tx_c.send(AsyncEvent::ProjectCollabSaved(res));
+                    });
+                }
+            }
+        }
         HitTarget::ModalHistoryScope => {
             let params = if let ActiveModal::NewSession(ns) = &mut state.modal {
                 ns.history_scope_cwd_only = !ns.history_scope_cwd_only;
@@ -2790,6 +2957,7 @@ fn dispatch_hit_target(
             {
                 let target = ns.target_pane;
                 let mode = ns.restore_mode;
+                let collab_override = ns.collaboration_override_if_dirty();
                 if let Some(active_tid) = item.active_tab_id
                     && state.sessions.contains_key(&active_tid)
                 {
@@ -2804,6 +2972,7 @@ fn dispatch_hit_target(
                     title: item.title,
                     updated_at: item.updated_at,
                     mode,
+                    collaboration_override: collab_override,
                 };
                 let api_c = Arc::clone(api);
                 let tx_c = tx.clone();
@@ -2956,6 +3125,12 @@ fn dispatch_hit_target(
                 ag.reset_to_new();
             }
         }
+        HitTarget::ModalAgentConfigAllowSubToggle => {
+            if let ActiveModal::AgentsConfig(ag) = &mut state.modal {
+                ag.allow_as_sub_agent = !ag.allow_as_sub_agent;
+                ag.focus = AgentModalFocus::AllowAsSubAgent;
+            }
+        }
         HitTarget::ModalAgentConfigSave => {
             if let ActiveModal::AgentsConfig(ag) = &mut state.modal {
                 submit_agent_config_form(ag, api, tx);
@@ -2993,17 +3168,25 @@ fn dispatch_hit_target(
                 let api_c = Arc::clone(api);
                 let tx_c = tx.clone();
                 tokio::spawn(async move {
-                    let res = api_c
-                        .set_config_option(
-                            &tid,
-                            &SetConfigOptionRequest {
-                                config_id: cfg_id,
-                                value: ConfigOptionInputValue::Str(val),
-                            },
-                        )
-                        .await
-                        .map(|_| ())
-                        .map_err(|e| e.to_string());
+                    let res = if cfg_id == "__session_mode__" {
+                        api_c
+                            .set_session_mode(&tid, &val)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    } else {
+                        api_c
+                            .set_config_option(
+                                &tid,
+                                &SetConfigOptionRequest {
+                                    config_id: cfg_id,
+                                    value: ConfigOptionInputValue::Str(val),
+                                },
+                            )
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    };
                     let _ = tx_c.send(AsyncEvent::ConfigUpdated { pane, result: res });
                 });
             }
@@ -3332,6 +3515,106 @@ fn submit_prompt_or_local_slash(
                         return;
                     }
                 }
+                "mode" => {
+                    if let Some(s) = state.sessions.get(tab_id).cloned() {
+                        if let Some(modes) = &s.session_modes
+                            && !modes.available_modes.is_empty()
+                        {
+                            if arg_text.is_empty() {
+                                state.pane_state_mut(pane).composer.set_text("/mode ");
+                                state.pane_state_mut(pane).slash_dismissed = false;
+                                return;
+                            }
+                            if let Some(m) = modes.available_modes.iter().find(|m| {
+                                m.id.eq_ignore_ascii_case(&arg_text)
+                                    || m.name.eq_ignore_ascii_case(&arg_text)
+                            }) {
+                                let mid = m.id.clone();
+                                state.pane_state_mut(pane).composer.clear();
+                                let tid = tab_id.to_string();
+                                let api_c = Arc::clone(api);
+                                let tx_c = tx.clone();
+                                tokio::spawn(async move {
+                                    let res = api_c
+                                        .set_session_mode(&tid, &mid)
+                                        .await
+                                        .map(|_| ())
+                                        .map_err(|e| e.to_string());
+                                    let _ = tx_c.send(AsyncEvent::ConfigUpdated { pane, result: res });
+                                });
+                            } else {
+                                state.pane_state_mut(pane).send_error =
+                                    Some(format!("未找到会话 Mode \"{arg_text}\""));
+                            }
+                            return;
+                        }
+                        if let Some(opt) = find_config_option(
+                            &s.config_options,
+                            SessionConfigOptionCategory::Mode,
+                            "mode",
+                        ) {
+                            if arg_text.is_empty() {
+                                state.pane_state_mut(pane).composer.set_text("/mode ");
+                                state.pane_state_mut(pane).slash_dismissed = false;
+                                return;
+                            }
+                            let choices = flatten_select_choices(opt);
+                            if let Some((val, _, _)) = choices.into_iter().find(|(v, n, _)| {
+                                v.eq_ignore_ascii_case(&arg_text)
+                                    || n.eq_ignore_ascii_case(&arg_text)
+                            }) {
+                                let cfg_id = opt.id.to_string();
+                                state.pane_state_mut(pane).composer.clear();
+                                let tid = tab_id.to_string();
+                                let api_c = Arc::clone(api);
+                                let tx_c = tx.clone();
+                                tokio::spawn(async move {
+                                    let res = api_c
+                                        .set_config_option(
+                                            &tid,
+                                            &SetConfigOptionRequest {
+                                                config_id: cfg_id,
+                                                value: ConfigOptionInputValue::Str(val),
+                                            },
+                                        )
+                                        .await
+                                        .map(|_| ())
+                                        .map_err(|e| e.to_string());
+                                    let _ =
+                                        tx_c.send(AsyncEvent::ConfigUpdated { pane, result: res });
+                                });
+                            } else {
+                                state.pane_state_mut(pane).send_error =
+                                    Some(format!("未找到会话 Mode \"{arg_text}\""));
+                            }
+                            return;
+                        }
+                        state.pane_state_mut(pane).send_error =
+                            Some("当前 Agent 会话未声明可用的 Mode 列表".to_string());
+                        return;
+                    }
+                }
+                "collab" => {
+                    if let Some(s) = state.sessions.get(tab_id).cloned() {
+                        let stack = if s.call_stack.is_empty() {
+                            "-".to_string()
+                        } else {
+                            s.call_stack.join(" -> ")
+                        };
+                        let md = format!(
+                            "### 当前会话协作状态\n- **MCP Sub-Agent 注入**: {}\n- **层级 Depth**: `{}` (上限 `{}`)\n- **调用链 Call Stack**: `{}`\n- **逻辑 Sub-Agent 模式**: `{}`\n- **已应用 ACP Mode**: `{}`",
+                            if s.collaboration_enabled { "已启用" } else { "未启用" },
+                            s.depth,
+                            s.max_depth,
+                            stack,
+                            s.sub_agent_mode.as_deref().unwrap_or("默认"),
+                            s.applied_session_mode.as_deref().unwrap_or("默认/未设置"),
+                        );
+                        state.pane_state_mut(pane).composer.clear();
+                        state.append_local_assistant_message(tab_id, &md);
+                    }
+                    return;
+                }
                 _ => {}
             }
         }
@@ -3389,6 +3672,9 @@ mod tests {
             args: vec![],
             env: HashMap::new(),
             context_window: Some(200_000),
+            allow_as_sub_agent: true,
+            is_antigravity: false,
+            sub_agent_modes: crate::config::SubAgentModeMapping::default(),
             installed: true,
             resolved_path: Some("/usr/local/bin/claude".to_string()),
         }];
@@ -3406,9 +3692,12 @@ mod tests {
             origin: SessionOrigin::New,
             session_capabilities: AgentSessionCapabilities::default(),
             depth: 0,
+            max_depth: 1,
             call_stack: vec!["claude".to_string()],
             collaboration_enabled: true,
             sub_agent_mode: None,
+            applied_session_mode: None,
+            session_modes: None,
             status: TabStatus::Running,
             error_message: None,
             pid: Some(1111),
@@ -3432,9 +3721,12 @@ mod tests {
             origin: SessionOrigin::New,
             session_capabilities: AgentSessionCapabilities::default(),
             depth: 1,
+            max_depth: 1,
             call_stack: vec!["claude".to_string(), "codex".to_string()],
             collaboration_enabled: false,
             sub_agent_mode: Some("read-only".to_string()),
+            applied_session_mode: Some("read-only".to_string()),
+            session_modes: None,
             status: TabStatus::WaitingPermission,
             error_message: None,
             pid: Some(2222),

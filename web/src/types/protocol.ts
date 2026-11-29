@@ -40,6 +40,32 @@ export interface ListHistoricalSessionsResponse {
   next_cursor: string | null;
 }
 
+export interface SubAgentModeMapping {
+  readOnly?: string | null;
+  readWrite?: string | null;
+}
+
+export interface SessionModeInfo {
+  id: string;
+  name: string;
+  description?: string | null;
+}
+
+export interface SessionModesSnapshot {
+  current_mode_id: string;
+  available_modes: SessionModeInfo[];
+}
+
+export interface CollaborationConfig {
+  enabled: boolean;
+  allowedSubAgents?: string[] | null;
+  maxDepth: number;
+  maxFanOut: number;
+  maxIdleSubSessions?: number;
+  subAgentMode: string;
+  agentSessionModes?: Record<string, SubAgentModeMapping>;
+}
+
 export interface LoadHistoricalSessionPayload {
   agent_id: string;
   session_id: string;
@@ -47,6 +73,7 @@ export interface LoadHistoricalSessionPayload {
   title?: string | null;
   updated_at?: string | null;
   mode?: SessionRestoreMode;
+  collaboration_override?: CollaborationConfig | null;
 }
 
 export interface AgentInfo {
@@ -57,6 +84,9 @@ export interface AgentInfo {
   args?: string[];
   env?: Record<string, string>;
   context_window?: number | null;
+  allow_as_sub_agent?: boolean;
+  is_antigravity?: boolean;
+  sub_agent_modes?: SubAgentModeMapping;
   installed?: boolean;
   resolved_path?: string | null;
 }
@@ -69,6 +99,8 @@ export interface AgentUpsertPayload {
   args: string[];
   env: Record<string, string>;
   context_window: number | null;
+  allow_as_sub_agent?: boolean;
+  sub_agent_modes?: SubAgentModeMapping | null;
 }
 
 export interface SessionCost {
@@ -116,12 +148,21 @@ export interface ProjectCheckResponse {
   cwd: string;
   exists: boolean;
   is_dir: boolean;
+  has_hub_file?: boolean;
   collaboration_enabled: boolean;
   allowed_sub_agents: string[] | null;
   max_depth: number;
   max_fan_out: number;
+  max_idle_sub_sessions?: number;
   sub_agent_mode: string;
+  agent_session_modes?: Record<string, SubAgentModeMapping>;
   error: string | null;
+}
+
+export interface ProbeAgentModesResponse {
+  agent_id: string;
+  session_modes?: SessionModesSnapshot | null;
+  config_options: SessionConfigOption[];
 }
 
 export interface SessionConfigSelectOption {
@@ -187,9 +228,12 @@ export interface SessionSnapshot {
   origin?: SessionOrigin;
   session_capabilities?: AgentSessionCapabilities;
   depth: number;
+  max_depth?: number;
   call_stack: string[];
   collaboration_enabled: boolean;
   sub_agent_mode: string | null;
+  applied_session_mode?: string | null;
+  session_modes?: SessionModesSnapshot | null;
   status: TabStatus;
   error_message: string | null;
   pid?: number | null;
@@ -201,10 +245,35 @@ export interface SessionSnapshot {
   available_commands?: AvailableCommand[];
 }
 
+export interface SubAgentSummary {
+  sub_session_id: string;
+  parent_tab_id: string;
+  agent_id: string;
+  agent_name: string;
+  title: string;
+  prompt_preview: string;
+  sub_agent_mode: string;
+  applied_session_mode?: string | null;
+  depth: number;
+  status: TabStatus;
+  process_alive: boolean;
+  can_follow_up: boolean;
+  turn_count: number;
+  latest_activity?: string | null;
+  final_response: string;
+  stop_reason?: string | null;
+  error_message?: string | null;
+  token_usage?: TokenUsageBreakdown | null;
+  started_at: number;
+  updated_at: number;
+  ended_at?: number | null;
+}
+
 export type WsEventType =
   | "session_update"
   | "session_created"
   | "session_status"
+  | "sub_agent_updated"
   | "permission_requested"
   | "permission_resolved"
   | "elicitation_requested"
@@ -312,6 +381,10 @@ export type SessionUpdatePayload =
       sessionUpdate: "session_info_update";
       title?: string | null;
       updatedAt?: string | null;
+    }
+  | {
+      sessionUpdate: "current_mode_update";
+      currentModeId: string;
     }
   | {
       sessionUpdate: string;
@@ -520,6 +593,7 @@ export type TimelineItem =
       agentId: string;
       agentName: string;
       subAgentMode: string | null;
+      summary?: SubAgentSummary;
       timestamp: number;
     };
 

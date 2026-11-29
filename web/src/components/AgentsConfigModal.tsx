@@ -1,15 +1,31 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useHub } from "../store/hubStore";
-import type { AgentInfo } from "../types/protocol";
+import type { AgentInfo, ProbeAgentModesResponse, SubAgentModeMapping } from "../types/protocol";
 import {
   IconCheck,
   IconCpu,
   IconGauge,
   IconPlus,
+  IconRefresh,
+  IconShieldAlert,
   IconSliders,
+  IconSparkles,
   IconTrash,
   IconX,
 } from "./Icons";
+
+function isAntigravityLike(id: string, command: string): boolean {
+  const i = id.trim().toLowerCase();
+  if (i === "agy" || i === "antigravity") return true;
+  const stem = command.trim().split(/[/\\]/).pop()?.replace(/\.[^.]+$/, "").toLowerCase() ?? "";
+  return stem === "agy" || stem === "antigravity" || stem === "antigravity-cli";
+}
+
+const SUB_AGENT_MODE_PRESETS: Array<{ label: string; readOnly: string; readWrite: string }> = [
+  { label: "Claude", readOnly: "plan", readWrite: "acceptEdits" },
+  { label: "Codex", readOnly: "read-only", readWrite: "auto" },
+  { label: "OpenCode", readOnly: "plan", readWrite: "build" },
+];
 
 interface EnvRow {
   key: string;
@@ -88,6 +104,7 @@ export const AgentsConfigModal: React.FC = () => {
     addAgent,
     updateAgent,
     deleteAgent,
+    probeAgentModes,
   } = useHub();
 
   // "new" means creating a brand new agent; otherwise holds the selected agent id
@@ -100,6 +117,13 @@ export const AgentsConfigModal: React.FC = () => {
   const [argsText, setArgsText] = useState("");
   const [contextWindowText, setContextWindowText] = useState("200000");
   const [envRows, setEnvRows] = useState<EnvRow[]>([]);
+  const [allowAsSubAgent, setAllowAsSubAgent] = useState(true);
+  const [allowSubTouched, setAllowSubTouched] = useState(false);
+  const [readOnlyMode, setReadOnlyMode] = useState("");
+  const [readWriteMode, setReadWriteMode] = useState("");
+  const [probingModes, setProbingModes] = useState(false);
+  const [probeResult, setProbeResult] = useState<ProbeAgentModesResponse | null>(null);
+  const [probeError, setProbeError] = useState<string | null>(null);
 
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -119,6 +143,14 @@ export const AgentsConfigModal: React.FC = () => {
         ? String(agent.context_window)
         : ""
     );
+    setAllowAsSubAgent(
+      agent.allow_as_sub_agent ?? !isAntigravityLike(agent.id, agent.command)
+    );
+    setAllowSubTouched(true);
+    setReadOnlyMode(agent.sub_agent_modes?.readOnly ?? "");
+    setReadWriteMode(agent.sub_agent_modes?.readWrite ?? "");
+    setProbeResult(null);
+    setProbeError(null);
     const entries = Object.entries(agent.env ?? {}).map(([key, value]) => ({
       key,
       value,
@@ -138,6 +170,12 @@ export const AgentsConfigModal: React.FC = () => {
     setCommand("");
     setArgsText("");
     setContextWindowText("200000");
+    setAllowAsSubAgent(true);
+    setAllowSubTouched(false);
+    setReadOnlyMode("");
+    setReadWriteMode("");
+    setProbeResult(null);
+    setProbeError(null);
     setEnvRows([]);
     setConfirmDelete(false);
     setError(null);
@@ -174,14 +212,34 @@ export const AgentsConfigModal: React.FC = () => {
     [mode, state.agents]
   );
 
-  if (!state.agentsModalOpen) return null;
-
   const isCreating = mode === "new";
+  const isCurrentAntigravity = isAntigravityLike(id, command);
+
+  useEffect(() => {
+    if (!state.agentsModalOpen || !isCreating || allowSubTouched) return;
+    setAllowAsSubAgent(!isAntigravityLike(id, command));
+  }, [state.agentsModalOpen, isCreating, allowSubTouched, id, command]);
+
+  if (!state.agentsModalOpen) return null;
 
   const handleNameChange = (val: string) => {
     setName(val);
     if (isCreating && !idTouched) {
       setId(slugifyAgentId(val));
+    }
+  };
+
+  const handleProbeModes = async () => {
+    if (isCreating) return;
+    setProbingModes(true);
+    setProbeError(null);
+    try {
+      const resp = await probeAgentModes(mode);
+      setProbeResult(resp);
+    } catch (err) {
+      setProbeError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProbingModes(false);
     }
   };
 
@@ -230,6 +288,16 @@ export const AgentsConfigModal: React.FC = () => {
       }
     }
 
+    const roMode = readOnlyMode.trim();
+    const rwMode = readWriteMode.trim();
+    const subAgentModes: SubAgentModeMapping | null =
+      roMode || rwMode
+        ? {
+            readOnly: roMode || null,
+            readWrite: rwMode || null,
+          }
+        : null;
+
     const payload = {
       id: trimmedId,
       name: trimmedName,
@@ -238,6 +306,8 @@ export const AgentsConfigModal: React.FC = () => {
       args: splitArgs(argsText),
       env: envObj,
       context_window: parsedContextWindow,
+      allow_as_sub_agent: allowAsSubAgent,
+      sub_agent_modes: subAgentModes,
     };
 
     setSaving(true);
@@ -376,6 +446,11 @@ export const AgentsConfigModal: React.FC = () => {
                         <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
                           {a.id}
                         </span>
+                        {a.allow_as_sub_agent === false && (
+                          <span className="rounded bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-medium text-amber-600 dark:text-amber-300">
+                            禁子代理
+                          </span>
+                        )}
                         {a.context_window && a.context_window > 0 && (
                           <span className="inline-flex items-center gap-0.5 rounded bg-indigo-500/10 px-1.5 py-0.2 font-mono text-[10px] text-indigo-600 dark:text-indigo-300">
                             <IconGauge size={10} />
@@ -543,6 +618,161 @@ export const AgentsConfigModal: React.FC = () => {
                   会话中将结合此上限与 ACP <code className="font-mono">usage_update</code>{" "}
                   实时展示上下文占用进度条。
                 </p>
+              </div>
+
+              {/* Sub-Agent Collaboration & Mode Mapping */}
+              <div className="space-y-3 rounded-xl border border-[var(--border-default)] bg-[var(--bg-panel-alt)] p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                    <IconSparkles size={13} className="text-indigo-500" />
+                    <span>Sub-Agent 协作权限与原生 Mode 映射</span>
+                  </div>
+                  {!isCreating && (
+                    <button
+                      type="button"
+                      disabled={probingModes}
+                      onClick={() => void handleProbeModes()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-medium text-indigo-600 transition-colors hover:bg-indigo-500/20 disabled:opacity-50 dark:text-indigo-300"
+                    >
+                      <IconRefresh size={11} className={probingModes ? "animate-spin" : ""} />
+                      <span>{probingModes ? "探测中..." : "探测可用 Mode"}</span>
+                    </button>
+                  )}
+                </div>
+
+                <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-2.5">
+                  <input
+                    type="checkbox"
+                    checked={allowAsSubAgent}
+                    onChange={(e) => {
+                      setAllowSubTouched(true);
+                      setAllowAsSubAgent(e.target.checked);
+                    }}
+                    className="mt-0.5 h-3.5 w-3.5 rounded accent-indigo-600"
+                  />
+                  <div className="text-[11px] leading-relaxed">
+                    <div className="font-semibold text-[var(--text-primary)]">
+                      允许被其他 Agent 作为 Sub-Agent 委派调用 (allow_as_sub_agent)
+                    </div>
+                    <div className="text-[var(--text-muted)]">
+                      关闭后该 Agent 仍可由用户手动启动作为主会话，但不会出现在子代理{" "}
+                      <code className="font-mono">list_agents</code> 中，也不会接受自动委派。
+                    </div>
+                  </div>
+                </label>
+
+                {isCurrentAntigravity && (
+                  <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300">
+                    <IconShieldAlert size={15} className="mt-0.5 shrink-0" />
+                    <div>
+                      <strong>Antigravity 合规提示：</strong>{" "}
+                      {allowAsSubAgent
+                        ? "您已手动允许 Antigravity (agy) 作为 Sub-Agent 调用，请自行确认符合相关平台用户协议与条款限制。"
+                        : "为防止违反平台用户协议，Antigravity (agy) 默认禁止作为 Sub-Agent 使用；作为用户直接启动的主会话 (Depth 0) 不受影响。"}
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                      只读映射 ACP Mode (readOnly)
+                    </label>
+                    <input
+                      type="text"
+                      value={readOnlyMode}
+                      onChange={(e) => setReadOnlyMode(e.target.value)}
+                      placeholder="例如 plan / read-only"
+                      className="hmux-input w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                      读写映射 ACP Mode (readWrite)
+                    </label>
+                    <input
+                      type="text"
+                      value={readWriteMode}
+                      onChange={(e) => setReadWriteMode(e.target.value)}
+                      placeholder="例如 acceptEdits / auto / build"
+                      className="hmux-input w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                  <span className="text-[var(--text-muted)]">常用预设:</span>
+                  {SUB_AGENT_MODE_PRESETS.map((p) => (
+                    <button
+                      key={p.label}
+                      type="button"
+                      onClick={() => {
+                        setReadOnlyMode(p.readOnly);
+                        setReadWriteMode(p.readWrite);
+                      }}
+                      className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[var(--text-secondary)] hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
+                    >
+                      {p.label}: {p.readOnly} / {p.readWrite}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReadOnlyMode("");
+                      setReadWriteMode("");
+                    }}
+                    className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    清空 (回退人工审批)
+                  </button>
+                </div>
+
+                {probeError && (
+                  <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-500">
+                    探测失败: {probeError}
+                  </div>
+                )}
+
+                {probeResult && (
+                  <div className="space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 text-[11px]">
+                    <div className="font-medium text-[var(--text-secondary)]">
+                      探测结果 (点击填入只读 / 读写映射):
+                    </div>
+                    {probeResult.session_modes?.available_modes?.length ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {probeResult.session_modes.available_modes.map((m) => (
+                          <div
+                            key={m.id}
+                            className="inline-flex items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-panel)] px-2 py-0.5"
+                            title={m.description ?? m.name}
+                          >
+                            <span className="font-mono font-semibold text-[var(--text-primary)]">
+                              {m.id}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setReadOnlyMode(m.id)}
+                              className="rounded bg-indigo-500/15 px-1 text-[10px] text-indigo-600 hover:bg-indigo-500/25 dark:text-indigo-300"
+                            >
+                              设为只读
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setReadWriteMode(m.id)}
+                              className="rounded bg-emerald-500/15 px-1 text-[10px] text-emerald-600 hover:bg-emerald-500/25 dark:text-emerald-300"
+                            >
+                              设为读写
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="text-[var(--text-muted)]">
+                        该 Agent 未在 ACP Session 初始化中返回 `modes` 列表；Sub-Agent 将自动回退标准权限审批流。
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Environment Variables */}

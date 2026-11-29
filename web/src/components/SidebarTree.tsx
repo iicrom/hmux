@@ -183,6 +183,7 @@ export const SidebarTree: React.FC = () => {
                 {node.depth > 0 ? (
                   <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1 py-0.2 text-[10px] font-medium text-amber-600 dark:text-amber-300">
                     {node.sub_agent_mode === "read-only" ? "只读子代理" : `D${node.depth}`}
+                    {node.applied_session_mode ? ` · ${node.applied_session_mode}` : ""}
                   </span>
                 ) : (
                   <>
@@ -452,10 +453,15 @@ export const SidebarTree: React.FC = () => {
               key={agent.id}
               type="button"
               onClick={() => setNewModalOpen(true, "primary", agent.id)}
-              className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
-              title={`${agent.name}: ${agent.description} (${agent.command})${agent.context_window ? ` · Context: ${agent.context_window.toLocaleString()}` : ""}`}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
+              title={`${agent.name}: ${agent.description} (${agent.command})${agent.context_window ? ` · Context: ${agent.context_window.toLocaleString()}` : ""}${agent.allow_as_sub_agent === false ? " · 默认禁止作为 Sub-Agent" : ""}`}
             >
-              {agent.name}
+              <span>{agent.name}</span>
+              {agent.allow_as_sub_agent === false && (
+                <span className="rounded bg-amber-500/15 px-1 text-[9px] text-amber-600 dark:text-amber-300">
+                  主
+                </span>
+              )}
             </button>
           ))}
         </div>

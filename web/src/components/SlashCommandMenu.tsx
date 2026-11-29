@@ -188,12 +188,70 @@ export function buildSlashEntries(
     }
   }
 
+  const nativeModes = session.session_modes?.available_modes ?? [];
+  const modeOpt =
+    nativeModes.length === 0
+      ? session.config_options?.find(
+          (o): o is Extract<typeof o, { type: "select" }> =>
+            o.type === "select" && (o.category === "mode" || o.id === "mode")
+        )
+      : undefined;
+  if ((nativeModes.length > 0 || modeOpt) && !acpNameSet.has("mode")) {
+    const modeChoices =
+      nativeModes.length > 0
+        ? nativeModes.map((m) => ({ value: m.id, name: m.name, description: m.description }))
+        : flattenSelectOptions(modeOpt!.options);
+    const currentModeId =
+      nativeModes.length > 0
+        ? session.session_modes!.current_mode_id
+        : modeOpt!.currentValue;
+    const isTypingModeArgs =
+      parsed && parsed.cmdQuery === "mode" && parsed.hasSpaceAfterCmd;
+
+    if (isTypingModeArgs) {
+      for (const c of modeChoices) {
+        const isCurrent = c.value === currentModeId;
+        entries.push({
+          id: `cfg:mode:${c.value}`,
+          name: "mode",
+          argValue: c.value,
+          commandText: `/mode ${c.value}`,
+          description: `${c.name}${isCurrent ? " (当前模式)" : ""}${
+            c.description ? ` — ${c.description}` : ""
+          }`,
+          source: "config",
+          badge: isCurrent ? "当前 Mode" : "切换 Mode",
+          mode: "local_action",
+        });
+      }
+    } else {
+      const currentName =
+        modeChoices.find((c) => c.value === currentModeId)?.name ?? currentModeId;
+      entries.push({
+        id: "cfg:mode",
+        name: "mode",
+        commandText: "/mode",
+        description: `切换当前会话 ACP Mode (当前: ${currentName}，共 ${modeChoices.length} 个可选)`,
+        hint: modeChoices.map((c) => c.value).join(" | "),
+        source: "config",
+        badge: "会话模式",
+        mode: "fill_input",
+      });
+    }
+  }
+
   // 3. Built-in Hmux workbench slash commands (only if not shadowed by an ACP command of the same name)
   const builtins: Array<Omit<SlashMenuEntry, "id" | "source" | "badge">> = [
     {
       name: "help",
       commandText: "/help",
       description: "在对话流中显示当前会话可用的 Agent /命令 与工作台快捷命令清单",
+      mode: "local_action",
+    },
+    {
+      name: "collab",
+      commandText: "/collab",
+      description: "在对话流中查看当前会话协作配置、深度与 Sub-Agent Mode",
       mode: "local_action",
     },
     {

@@ -1,7 +1,7 @@
 {
   "name": "hmux-web",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "Hmux V0.1 single-window web console for the local ACP multiplexer",
   "scripts": {

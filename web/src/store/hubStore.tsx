@@ -13,6 +13,7 @@ import type {
   AgentSessionCapabilities,
   AgentUpsertPayload,
   AvailableCommand,
+  CollaborationConfig,
   DebugLogEntry,
   ElicitationDecisionPayload,
   ElicitationRequestPayload,
@@ -23,12 +24,16 @@ import type {
   PendingElicitationItem,
   PendingPermissionItem,
   PermissionRequestPayload,
+  ProbeAgentModesResponse,
+  ProjectCheckResponse,
   ResolvedTheme,
   SessionConfigOption,
   SessionCost,
+  SessionModesSnapshot,
   SessionNotificationPayload,
   SessionOrigin,
   SessionSnapshot,
+  SubAgentSummary,
   TabStatus,
   ThemeMode,
   TimelineItem,
@@ -182,6 +187,7 @@ type Action =
   | { type: "APPEND_ASSISTANT_MESSAGE"; tabId: string; text: string }
   | { type: "CLEAR_TIMELINE"; tabId: string }
   | { type: "SET_SESSION_CONFIG_OPTIONS"; tabId: string; configOptions: SessionConfigOption[] }
+  | { type: "SET_SESSION_SNAPSHOT"; snapshot: SessionSnapshot }
   | {
       type: "TRACK_URL_ELICITATION";
       tabId: string;
@@ -285,6 +291,13 @@ function applyWsEnvelope(
             origin: snap.origin ?? existing.origin,
             session_capabilities:
               snap.session_capabilities ?? existing.session_capabilities,
+            max_depth: snap.max_depth ?? existing.max_depth,
+            applied_session_mode:
+              snap.applied_session_mode !== undefined
+                ? snap.applied_session_mode
+                : existing.applied_session_mode,
+            session_modes:
+              snap.session_modes !== undefined ? snap.session_modes : existing.session_modes,
             error_message: snap.error_message ?? existing.error_message,
             config_options:
               snap.config_options && snap.config_options.length > 0
@@ -347,6 +360,9 @@ function applyWsEnvelope(
         updated_at?: string | null;
         origin?: SessionOrigin;
         session_capabilities?: AgentSessionCapabilities;
+        max_depth?: number;
+        applied_session_mode?: string | null;
+        session_modes?: SessionModesSnapshot | null;
         error_message?: string | null;
         stop_reason?: string | null;
         context_used?: number | null;
@@ -369,6 +385,13 @@ function applyWsEnvelope(
               origin: p.origin ?? existing.origin,
               session_capabilities:
                 p.session_capabilities ?? existing.session_capabilities,
+              max_depth: p.max_depth !== undefined ? p.max_depth : existing.max_depth,
+              applied_session_mode:
+                p.applied_session_mode !== undefined
+                  ? p.applied_session_mode
+                  : existing.applied_session_mode,
+              session_modes:
+                p.session_modes !== undefined ? p.session_modes : existing.session_modes,
               error_message:
                 p.error_message ?? (p.status === "error" ? existing.error_message : null),
               context_used:
@@ -410,6 +433,44 @@ function applyWsEnvelope(
         }
       }
       return { ...state, sessions, timelines, activeUrlElicitations, logs };
+    }
+
+    case "sub_agent_updated": {
+      const summary = payload as SubAgentSummary;
+      const list = state.timelines[tab_id] ?? [];
+      const idx = list.findIndex(
+        (item) => item.kind === "subagent" && item.childTabId === summary.sub_session_id
+      );
+      const nextItem: TimelineItem =
+        idx >= 0
+          ? {
+              ...(list[idx] as Extract<TimelineItem, { kind: "subagent" }>),
+              agentId: summary.agent_id,
+              agentName: summary.agent_name,
+              subAgentMode: summary.sub_agent_mode,
+              summary,
+            }
+          : {
+              id: nextId("subagent"),
+              kind: "subagent",
+              childTabId: summary.sub_session_id,
+              agentId: summary.agent_id,
+              agentName: summary.agent_name,
+              subAgentMode: summary.sub_agent_mode,
+              summary,
+              timestamp: summary.started_at || timestamp,
+            };
+      const nextList =
+        idx >= 0 ? list.map((it, i) => (i === idx ? nextItem : it)) : [...list, nextItem];
+      const timelines = { ...state.timelines, [tab_id]: nextList };
+      const logs = appendLog(state.logs, tab_id, {
+        id: nextId("log"),
+        category: "acp",
+        timestamp,
+        summary: `sub_agent_updated: ${summary.agent_name} (${summary.status}${summary.process_alive ? "" : ", released"})`,
+        raw: payload,
+      });
+      return { ...state, timelines, logs };
     }
 
     case "session_update": {
@@ -465,6 +526,22 @@ function applyWsEnvelope(
               [tab_id]: {
                 ...existing,
                 available_commands: cmdUpd.availableCommands,
+              },
+            };
+          }
+        } else if (kind === "current_mode_update") {
+          const modeUpd = update as { currentModeId?: string };
+          const existing = state.sessions[tab_id];
+          if (existing && typeof modeUpd.currentModeId === "string") {
+            const modeId = modeUpd.currentModeId;
+            sessions = {
+              ...state.sessions,
+              [tab_id]: {
+                ...existing,
+                applied_session_mode: existing.depth > 0 ? modeId : existing.applied_session_mode,
+                session_modes: existing.session_modes
+                  ? { ...existing.session_modes, current_mode_id: modeId }
+                  : existing.session_modes,
               },
             };
           }
@@ -1160,6 +1237,15 @@ function reducer(state: HubState, action: Action): HubState {
       };
     }
 
+    case "SET_SESSION_SNAPSHOT":
+      return {
+        ...state,
+        sessions: {
+          ...state.sessions,
+          [action.snapshot.tab_id]: action.snapshot,
+        },
+      };
+
     case "TRACK_URL_ELICITATION": {
       const existing = state.activeUrlElicitations[action.tabId] ?? [];
       const filtered = existing.filter(
@@ -1243,14 +1329,21 @@ export interface HubContextValue {
   createSession: (
     agentId: string,
     cwd: string,
-    targetPane?: PaneTarget
+    targetPane?: PaneTarget,
+    collaborationOverride?: CollaborationConfig | null
   ) => Promise<SessionSnapshot>;
+  saveProjectCollaboration: (
+    cwd: string,
+    collaboration: CollaborationConfig
+  ) => Promise<ProjectCheckResponse>;
+  probeAgentModes: (agentId: string, cwd?: string) => Promise<ProbeAgentModesResponse>;
   sendPrompt: (tabId: string, text: string) => Promise<void>;
   setConfigOption: (
     tabId: string,
     configId: string,
     value: string | boolean
   ) => Promise<SessionConfigOption[]>;
+  setSessionMode: (tabId: string, modeId: string) => Promise<SessionSnapshot>;
   cancelSession: (tabId: string) => Promise<void>;
   closeSession: (tabId: string) => Promise<void>;
   resolvePermission: (
@@ -1651,11 +1744,20 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const createSession = useCallback(
-    async (agentId: string, cwd: string, targetPane: PaneTarget = "primary") => {
+    async (
+      agentId: string,
+      cwd: string,
+      targetPane: PaneTarget = "primary",
+      collaborationOverride?: CollaborationConfig | null
+    ) => {
       const res = await fetch("/api/sessions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ agent_id: agentId, cwd }),
+        body: JSON.stringify({
+          agent_id: agentId,
+          cwd,
+          ...(collaborationOverride ? { collaboration_override: collaborationOverride } : {}),
+        }),
       });
       const body = (await res.json()) as SessionSnapshot & { error?: string };
       if (!res.ok) {
@@ -1680,6 +1782,54 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     },
     [addRecentCwd, hydrateTabEvents]
   );
+
+  const saveProjectCollaboration = useCallback(
+    async (cwd: string, collaboration: CollaborationConfig) => {
+      const res = await fetch("/api/projects/collaboration", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cwd, collaboration }),
+      });
+      const body = (await res.json().catch(() => ({}))) as ProjectCheckResponse & {
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(body.error ?? `Failed to save project collaboration (${res.status})`);
+      }
+      return body;
+    },
+    []
+  );
+
+  const probeAgentModes = useCallback(async (agentId: string, cwd?: string) => {
+    const trimmed = cwd?.trim();
+    const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}/probe-modes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(trimmed ? { cwd: trimmed } : {}),
+    });
+    const body = (await res.json().catch(() => ({}))) as ProbeAgentModesResponse & {
+      error?: string;
+    };
+    if (!res.ok) {
+      throw new Error(body.error ?? `Failed to probe agent modes (${res.status})`);
+    }
+    return body;
+  }, []);
+
+  const setSessionMode = useCallback(async (tabId: string, modeId: string) => {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(tabId)}/mode`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode_id: modeId }),
+    });
+    const body = (await res.json().catch(() => ({}))) as SessionSnapshot & { error?: string };
+    if (!res.ok) {
+      throw new Error(body.error ?? `Failed to set session mode (${res.status})`);
+    }
+    dispatch({ type: "SET_SESSION_SNAPSHOT", snapshot: body });
+    return body;
+  }, []);
 
   const sendPrompt = useCallback(async (tabId: string, text: string) => {
     dispatch({ type: "APPEND_USER_PROMPT", tabId, text });
@@ -1870,8 +2020,11 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         loadHistoricalSession,
         deleteHistoricalSession,
         createSession,
+        saveProjectCollaboration,
+        probeAgentModes,
         sendPrompt,
         setConfigOption,
+        setSessionMode,
         cancelSession,
         closeSession,
         resolvePermission,

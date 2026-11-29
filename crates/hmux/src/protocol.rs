@@ -1,3 +1,4 @@
+use crate::config::{CollaborationConfig, SubAgentModeMapping};
 use agent_client_protocol::v1::schema::{
     AvailableCommand, ElicitationContentValue, SessionConfigOption, SessionConfigOptionValue,
 };
@@ -74,6 +75,25 @@ pub struct TokenUsageBreakdown {
     pub cached_write_tokens: Option<u64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionModeInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionModesSnapshot {
+    pub current_mode_id: String,
+    pub available_modes: Vec<SessionModeInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetSessionModePayload {
+    pub mode_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     pub tab_id: String,
@@ -92,9 +112,15 @@ pub struct SessionSnapshot {
     #[serde(default)]
     pub session_capabilities: AgentSessionCapabilities,
     pub depth: u8,
+    #[serde(default)]
+    pub max_depth: u8,
     pub call_stack: Vec<String>,
     pub collaboration_enabled: bool,
     pub sub_agent_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_session_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_modes: Option<SessionModesSnapshot>,
     pub status: TabStatus,
     pub error_message: Option<String>,
     #[serde(default)]
@@ -119,6 +145,7 @@ pub enum WsEventType {
     SessionUpdate,
     SessionCreated,
     SessionStatus,
+    SubAgentUpdated,
     PermissionRequested,
     PermissionResolved,
     ElicitationRequested,
@@ -159,6 +186,8 @@ impl WsEnvelope {
 pub struct CreateSessionRequest {
     pub agent_id: String,
     pub cwd: PathBuf,
+    #[serde(default)]
+    pub collaboration_override: Option<CollaborationConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +201,8 @@ pub struct LoadHistoricalSessionRequest {
     pub updated_at: Option<String>,
     #[serde(default)]
     pub mode: SessionRestoreMode,
+    #[serde(default)]
+    pub collaboration_override: Option<CollaborationConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,12 +277,24 @@ pub struct ProjectCheckResponse {
     pub cwd: PathBuf,
     pub exists: bool,
     pub is_dir: bool,
+    #[serde(default)]
+    pub has_hub_file: bool,
     pub collaboration_enabled: bool,
     pub allowed_sub_agents: Option<Vec<String>>,
     pub max_depth: u8,
     pub max_fan_out: usize,
+    #[serde(default)]
+    pub max_idle_sub_sessions: usize,
     pub sub_agent_mode: String,
+    #[serde(default)]
+    pub agent_session_modes: HashMap<String, SubAgentModeMapping>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveProjectCollaborationRequest {
+    pub cwd: PathBuf,
+    pub collaboration: CollaborationConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,6 +302,9 @@ pub struct InternalAgentSummary {
     pub id: String,
     pub name: String,
     pub description: String,
+    pub max_mode: String,
+    #[serde(default)]
+    pub configured_session_modes: SubAgentModeMapping,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,7 +312,60 @@ pub struct InternalDelegateRequest {
     pub agent_id: String,
     pub prompt: String,
     #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
     pub sub_session_id: Option<String>,
+    #[serde(default)]
+    pub auto_close: bool,
+    #[serde(default)]
+    pub client_request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InternalCancelDelegateRequest {
+    pub client_request_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct InternalWaitSubAgentsRequest {
+    #[serde(default)]
+    pub sub_session_ids: Vec<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubAgentSummary {
+    pub sub_session_id: String,
+    pub parent_tab_id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub title: String,
+    pub prompt_preview: String,
+    pub sub_agent_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_session_mode: Option<String>,
+    pub depth: u8,
+    pub status: TabStatus,
+    pub process_alive: bool,
+    pub can_follow_up: bool,
+    pub turn_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_activity: Option<String>,
+    #[serde(default)]
+    pub final_response: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_usage: Option<TokenUsageBreakdown>,
+    pub started_at: u64,
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,6 +378,16 @@ pub enum InternalDelegateStreamItem {
         sub_session_id: String,
         final_response: String,
         status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        applied_session_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_usage: Option<TokenUsageBreakdown>,
+    },
+    WaitCompleted {
+        timed_out: bool,
+        settled: Vec<SubAgentSummary>,
+        waiting_approval: Vec<SubAgentSummary>,
+        running: Vec<SubAgentSummary>,
     },
     Error {
         message: String,
@@ -299,6 +408,25 @@ pub struct AgentUpsertRequest {
     pub env: HashMap<String, String>,
     #[serde(default)]
     pub context_window: Option<u64>,
+    #[serde(default)]
+    pub allow_as_sub_agent: Option<bool>,
+    #[serde(default)]
+    pub sub_agent_modes: Option<SubAgentModeMapping>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProbeAgentModesRequest {
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeAgentModesResponse {
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_modes: Option<SessionModesSnapshot>,
+    #[serde(default)]
+    pub config_options: Vec<SessionConfigOption>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

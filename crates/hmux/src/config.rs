@@ -4,11 +4,126 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-/// V0.1 hard ceiling on sub-agent recursion depth.
-pub const V0_1_MAX_DEPTH_CEILING: u8 = 1;
+/// Default recursion depth for sub-agent collaboration.
+pub const DEFAULT_MAX_DEPTH: u8 = 1;
+/// Hard ceiling on sub-agent recursion depth.
+pub const MAX_DEPTH_CEILING: u8 = 3;
+/// Default maximum concurrently active sub-agents per parent session.
+pub const DEFAULT_MAX_FAN_OUT: usize = 3;
+/// Default maximum retained idle sub-agent processes per parent session before LRU eviction.
+pub const DEFAULT_MAX_IDLE_SUB_SESSIONS: usize = 6;
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:4321";
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Returns true if an agent definition refers to Antigravity (`agy`), which is disabled
+/// as a sub-agent by default to prevent violating user agreements.
+pub fn is_antigravity_agent(id: &str, command: &str) -> bool {
+    let id_trimmed = id.trim();
+    if id_trimmed.eq_ignore_ascii_case("agy") || id_trimmed.eq_ignore_ascii_case("antigravity") {
+        return true;
+    }
+    let cmd_trimmed = command.trim();
+    if let Some(stem) = Path::new(cmd_trimmed).file_stem().and_then(|s| s.to_str())
+        && (stem.eq_ignore_ascii_case("agy")
+            || stem.eq_ignore_ascii_case("antigravity")
+            || stem.eq_ignore_ascii_case("antigravity-cli"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Normalize logical sub-agent permission mode strings (`"read-only"` or `"read-write"`).
+pub fn normalize_sub_agent_mode(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "" | "read-only" | "readonly" | "read_only" => Ok("read-only".to_string()),
+        "read-write" | "readwrite" | "read_write" | "general" | "auto" => {
+            Ok("read-write".to_string())
+        }
+        _ => bail!(
+            "Invalid subAgentMode '{raw}' (expected 'read-only' or 'read-write')"
+        ),
+    }
+}
+
+/// Check whether `requested` logical mode is allowed under `ceiling` logical mode.
+pub fn is_mode_within_ceiling(requested: &str, ceiling: &str) -> bool {
+    if ceiling == "read-only" {
+        requested == "read-only"
+    } else {
+        requested == "read-only" || requested == "read-write"
+    }
+}
+
+/// Per-agent mapping from logical sub-agent permission mode to native ACP Session Mode ID.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubAgentModeMapping {
+    #[serde(default, alias = "read_only", skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<String>,
+    #[serde(default, alias = "read_write", skip_serializing_if = "Option::is_none")]
+    pub read_write: Option<String>,
+}
+
+impl SubAgentModeMapping {
+    pub fn normalized(mut self) -> Self {
+        self.read_only = self
+            .read_only
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.read_write = self
+            .read_write
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.read_only.is_none() && self.read_write.is_none()
+    }
+
+    pub fn mode_for(&self, logical_mode: &str) -> Option<&str> {
+        match logical_mode {
+            "read-only" => self.read_only.as_deref(),
+            "read-write" => self.read_write.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// Built-in preset ACP Session Mode mappings for common agents.
+pub fn default_sub_agent_modes_for(id: &str, command: &str) -> SubAgentModeMapping {
+    if is_antigravity_agent(id, command) {
+        return SubAgentModeMapping::default();
+    }
+    let id_lower = id.trim().to_ascii_lowercase();
+    let stem_lower = Path::new(command.trim())
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if id_lower.contains("claude") || stem_lower.contains("claude") {
+        SubAgentModeMapping {
+            read_only: Some("plan".to_string()),
+            read_write: Some("acceptEdits".to_string()),
+        }
+    } else if id_lower.contains("codex") || stem_lower.contains("codex") {
+        SubAgentModeMapping {
+            read_only: Some("read-only".to_string()),
+            read_write: Some("auto".to_string()),
+        }
+    } else if id_lower.contains("opencode") || stem_lower.contains("opencode") {
+        SubAgentModeMapping {
+            read_only: Some("plan".to_string()),
+            read_write: Some("build".to_string()),
+        }
+    } else {
+        SubAgentModeMapping::default()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AgentDefinition {
     pub id: String,
     pub name: String,
@@ -21,6 +136,71 @@ pub struct AgentDefinition {
     pub env: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    pub allow_as_sub_agent: bool,
+    #[serde(default, skip_serializing_if = "SubAgentModeMapping::is_empty")]
+    pub sub_agent_modes: SubAgentModeMapping,
+}
+
+impl Default for AgentDefinition {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            description: String::new(),
+            command: String::new(),
+            args: Vec::new(),
+            env: HashMap::new(),
+            context_window: None,
+            allow_as_sub_agent: true,
+            sub_agent_modes: SubAgentModeMapping::default(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawAgentDefinition {
+    id: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: HashMap<String, String>,
+    #[serde(default)]
+    context_window: Option<u64>,
+    #[serde(default, alias = "allowAsSubAgent")]
+    allow_as_sub_agent: Option<bool>,
+    #[serde(default, alias = "subAgentModes")]
+    sub_agent_modes: Option<SubAgentModeMapping>,
+}
+
+impl<'de> Deserialize<'de> for AgentDefinition {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawAgentDefinition::deserialize(deserializer)?;
+        let allow_as_sub_agent = raw
+            .allow_as_sub_agent
+            .unwrap_or_else(|| !is_antigravity_agent(&raw.id, &raw.command));
+        let sub_agent_modes = raw
+            .sub_agent_modes
+            .map(SubAgentModeMapping::normalized)
+            .unwrap_or_else(|| default_sub_agent_modes_for(&raw.id, &raw.command));
+        Ok(Self {
+            id: raw.id,
+            name: raw.name,
+            description: raw.description,
+            command: raw.command,
+            args: raw.args,
+            env: raw.env,
+            context_window: raw.context_window,
+            allow_as_sub_agent,
+            sub_agent_modes,
+        })
+    }
 }
 
 impl AgentDefinition {
@@ -47,6 +227,7 @@ impl AgentDefinition {
                 }
             })
             .collect();
+        self.sub_agent_modes = self.sub_agent_modes.normalized();
 
         if self.id.is_empty() {
             bail!("Agent id cannot be empty");
@@ -99,15 +280,22 @@ impl Default for HubConfig {
                     args: vec![],
                     env: HashMap::new(),
                     context_window: Some(200_000),
+                    allow_as_sub_agent: true,
+                    sub_agent_modes: default_sub_agent_modes_for(
+                        "claude",
+                        "/usr/local/bin/claude-agent-acp",
+                    ),
                 },
                 AgentDefinition {
                     id: "agy".to_string(),
                     name: "Antigravity CLI".to_string(),
-                    description: "擅长超大上下文代码库分析、文档阅读与方案评审".to_string(),
+                    description: "擅长超大上下文代码库分析、文档阅读与方案评审（默认禁止作为 Sub-Agent 调用）".to_string(),
                     command: "agy".to_string(),
                     args: vec!["acp".to_string()],
                     env: HashMap::new(),
                     context_window: Some(1_000_000),
+                    allow_as_sub_agent: false,
+                    sub_agent_modes: SubAgentModeMapping::default(),
                 },
                 AgentDefinition {
                     id: "codex".to_string(),
@@ -117,6 +305,11 @@ impl Default for HubConfig {
                     args: vec![],
                     env: HashMap::new(),
                     context_window: Some(200_000),
+                    allow_as_sub_agent: true,
+                    sub_agent_modes: default_sub_agent_modes_for(
+                        "codex",
+                        "/usr/local/bin/codex-acp",
+                    ),
                 },
             ],
         }
@@ -211,16 +404,24 @@ pub struct CollaborationConfig {
     pub max_depth: u8,
     #[serde(default = "default_max_fan_out")]
     pub max_fan_out: usize,
+    #[serde(default = "default_max_idle_sub_sessions")]
+    pub max_idle_sub_sessions: usize,
     #[serde(default = "default_sub_agent_mode")]
     pub sub_agent_mode: String,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub agent_session_modes: HashMap<String, SubAgentModeMapping>,
 }
 
 fn default_max_depth() -> u8 {
-    V0_1_MAX_DEPTH_CEILING
+    DEFAULT_MAX_DEPTH
 }
 
 fn default_max_fan_out() -> usize {
-    3
+    DEFAULT_MAX_FAN_OUT
+}
+
+fn default_max_idle_sub_sessions() -> usize {
+    DEFAULT_MAX_IDLE_SUB_SESSIONS
 }
 
 fn default_sub_agent_mode() -> String {
@@ -234,7 +435,9 @@ impl Default for CollaborationConfig {
             allowed_sub_agents: None,
             max_depth: default_max_depth(),
             max_fan_out: default_max_fan_out(),
+            max_idle_sub_sessions: default_max_idle_sub_sessions(),
             sub_agent_mode: default_sub_agent_mode(),
+            agent_session_modes: HashMap::new(),
         }
     }
 }
@@ -244,13 +447,50 @@ impl CollaborationConfig {
         Self::default()
     }
 
-    /// Enforce V0.1 depth ceiling: `min(val, 1)`.
-    pub fn clamp_v0_1(&mut self) {
-        self.max_depth = self.max_depth.min(V0_1_MAX_DEPTH_CEILING);
+    /// Normalize & clamp fields (depth <= MAX_DEPTH_CEILING=3, valid bounds & mode).
+    pub fn sanitize_and_clamp(&mut self) -> Result<()> {
+        self.max_depth = self.max_depth.min(MAX_DEPTH_CEILING);
+        if self.max_fan_out == 0 {
+            self.max_fan_out = 1;
+        } else {
+            self.max_fan_out = self.max_fan_out.min(16);
+        }
+        if self.max_idle_sub_sessions == 0 {
+            self.max_idle_sub_sessions = 1;
+        } else {
+            self.max_idle_sub_sessions = self.max_idle_sub_sessions.min(32);
+        }
+        self.sub_agent_mode = normalize_sub_agent_mode(&self.sub_agent_mode)?;
+
+        if let Some(list) = self.allowed_sub_agents.take() {
+            let mut deduped = Vec::with_capacity(list.len());
+            for item in list {
+                let trimmed = item.trim().to_string();
+                if !trimmed.is_empty() && !deduped.iter().any(|x| x == &trimmed) {
+                    deduped.push(trimmed);
+                }
+            }
+            self.allowed_sub_agents = Some(deduped);
+        }
+
+        let mut clean_modes = HashMap::new();
+        for (agent_id, mapping) in std::mem::take(&mut self.agent_session_modes) {
+            let key = agent_id.trim().to_string();
+            if key.is_empty() {
+                continue;
+            }
+            let norm = mapping.normalized();
+            if !norm.is_empty() {
+                clean_modes.insert(key, norm);
+            }
+        }
+        self.agent_session_modes = clean_modes;
+        Ok(())
     }
 
     /// Resolve the list of sub-agents allowed to be delegated from `self_agent_id`,
-    /// excluding any agent already present in `call_stack` (preventing cycles and self-calls).
+    /// enforcing `allow_as_sub_agent`, preventing cycles/self-calls via `call_stack`,
+    /// and applying any explicit project whitelist.
     pub fn allowed_agents_for<'a>(
         &self,
         self_agent_id: &str,
@@ -263,6 +503,9 @@ impl CollaborationConfig {
         registered
             .iter()
             .filter(|agent| {
+                if !agent.allow_as_sub_agent {
+                    return false;
+                }
                 if agent.id == self_agent_id || call_stack.iter().any(|c| c == &agent.id) {
                     return false;
                 }
@@ -285,6 +528,20 @@ impl CollaborationConfig {
             .into_iter()
             .any(|a| a.id == target_agent_id)
     }
+
+    /// Resolve the target native ACP Session Mode ID for `agent` under `logical_mode`,
+    /// checking project-level `agent_session_modes` overrides first, then `agent.sub_agent_modes`.
+    pub fn resolve_target_session_mode(
+        &self,
+        agent: &AgentDefinition,
+        logical_mode: &str,
+    ) -> Option<String> {
+        self.agent_session_modes
+            .get(&agent.id)
+            .and_then(|m| m.mode_for(logical_mode))
+            .or_else(|| agent.sub_agent_modes.mode_for(logical_mode))
+            .map(|s| s.to_string())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -293,9 +550,13 @@ pub struct ProjectHubFile {
     pub collaboration: CollaborationConfig,
 }
 
+pub fn project_hub_path(cwd: &Path) -> PathBuf {
+    cwd.join(".agents").join("hub.json")
+}
+
 /// Load `{cwd}/.agents/hub.json` if present. Missing file returns disabled collaboration.
 pub fn load_project_collaboration(cwd: &Path) -> Result<CollaborationConfig> {
-    let hub_path = cwd.join(".agents").join("hub.json");
+    let hub_path = project_hub_path(cwd);
     if !hub_path.exists() {
         return Ok(CollaborationConfig::disabled());
     }
@@ -303,8 +564,60 @@ pub fn load_project_collaboration(cwd: &Path) -> Result<CollaborationConfig> {
         .with_context(|| format!("Failed to read {}", hub_path.display()))?;
     let mut parsed: ProjectHubFile = serde_json::from_str(&raw)
         .with_context(|| format!("Failed to parse {}", hub_path.display()))?;
-    parsed.collaboration.clamp_v0_1();
+    parsed.collaboration.sanitize_and_clamp()?;
     Ok(parsed.collaboration)
+}
+
+/// Persist collaboration settings to `{cwd}/.agents/hub.json`, preserving unknown top-level keys.
+pub fn save_project_collaboration(
+    cwd: &Path,
+    mut collaboration: CollaborationConfig,
+) -> Result<CollaborationConfig> {
+    if !cwd.is_absolute() {
+        bail!("Working directory '{}' must be an absolute path", cwd.display());
+    }
+    if !cwd.exists() || !cwd.is_dir() {
+        bail!(
+            "Working directory '{}' does not exist or is not a directory",
+            cwd.display()
+        );
+    }
+    collaboration.sanitize_and_clamp()?;
+
+    let agents_dir = cwd.join(".agents");
+    std::fs::create_dir_all(&agents_dir)
+        .with_context(|| format!("Failed to create {}", agents_dir.display()))?;
+    let hub_path = project_hub_path(cwd);
+
+    let root_value = if hub_path.exists() {
+        let existing_raw = std::fs::read_to_string(&hub_path)
+            .with_context(|| format!("Failed to read {}", hub_path.display()))?;
+        let mut parsed_val: serde_json::Value = serde_json::from_str(&existing_raw)
+            .with_context(|| format!("Failed to parse {}", hub_path.display()))?;
+        if let Some(obj) = parsed_val.as_object_mut() {
+            obj.insert(
+                "collaboration".to_string(),
+                serde_json::to_value(&collaboration)?,
+            );
+            parsed_val
+        } else {
+            serde_json::to_value(ProjectHubFile {
+                collaboration: collaboration.clone(),
+            })?
+        }
+    } else {
+        serde_json::to_value(ProjectHubFile {
+            collaboration: collaboration.clone(),
+        })?
+    };
+
+    let json = serde_json::to_string_pretty(&root_value)?;
+    let tmp_path = hub_path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, &json)
+        .with_context(|| format!("Failed to write temp hub config {}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, &hub_path)
+        .with_context(|| format!("Failed to persist hub config {}", hub_path.display()))?;
+    Ok(collaboration)
 }
 
 #[cfg(test)]
@@ -319,11 +632,12 @@ mod tests {
         assert!(!cfg.enabled);
         assert_eq!(cfg.max_depth, 1);
         assert_eq!(cfg.max_fan_out, 3);
+        assert_eq!(cfg.max_idle_sub_sessions, 6);
         assert_eq!(cfg.sub_agent_mode, "read-only");
     }
 
     #[test]
-    fn max_depth_above_one_is_clamped_to_one() {
+    fn max_depth_above_ceiling_is_clamped_to_three() {
         let dir = TempDir::new().unwrap();
         let agents_dir = dir.path().join(".agents");
         std::fs::create_dir_all(&agents_dir).unwrap();
@@ -332,7 +646,7 @@ mod tests {
             r#"{
                 "collaboration": {
                     "enabled": true,
-                    "allowedSubAgents": ["agy", "codex"],
+                    "allowedSubAgents": ["claude", "codex"],
                     "maxDepth": 5,
                     "maxFanOut": 4,
                     "subAgentMode": "read-only"
@@ -343,11 +657,11 @@ mod tests {
 
         let cfg = load_project_collaboration(dir.path()).unwrap();
         assert!(cfg.enabled);
-        assert_eq!(cfg.max_depth, 1);
+        assert_eq!(cfg.max_depth, 3);
         assert_eq!(cfg.max_fan_out, 4);
         assert_eq!(
             cfg.allowed_sub_agents,
-            Some(vec!["agy".to_string(), "codex".to_string()])
+            Some(vec!["claude".to_string(), "codex".to_string()])
         );
     }
 
@@ -367,6 +681,70 @@ mod tests {
     }
 
     #[test]
+    fn agy_is_disabled_as_sub_agent_by_default_including_legacy_json() {
+        let default_cfg = HubConfig::default();
+        let agy_def = default_cfg.find_agent("agy").unwrap();
+        assert!(!agy_def.allow_as_sub_agent);
+        assert!(default_cfg.find_agent("claude").unwrap().allow_as_sub_agent);
+        assert!(default_cfg.find_agent("codex").unwrap().allow_as_sub_agent);
+
+        let legacy_json = r#"{
+            "bind": "127.0.0.1:4321",
+            "agents": [
+                {
+                    "id": "claude",
+                    "name": "Claude Code",
+                    "command": "/usr/local/bin/claude-agent-acp"
+                },
+                {
+                    "id": "agy",
+                    "name": "Antigravity CLI",
+                    "command": "agy",
+                    "args": ["acp"]
+                },
+                {
+                    "id": "custom-ag",
+                    "name": "Custom AG",
+                    "command": "/opt/bin/antigravity"
+                },
+                {
+                    "id": "codex",
+                    "name": "Codex CLI",
+                    "command": "codex-acp"
+                }
+            ]
+        }"#;
+        let parsed: HubConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.find_agent("claude").unwrap().allow_as_sub_agent);
+        assert!(!parsed.find_agent("agy").unwrap().allow_as_sub_agent);
+        assert!(!parsed.find_agent("custom-ag").unwrap().allow_as_sub_agent);
+        assert!(parsed.find_agent("codex").unwrap().allow_as_sub_agent);
+
+        // Even if hub.json explicitly lists "agy", allowed_agents_for filters it out unless opt-in.
+        let collab = CollaborationConfig {
+            enabled: true,
+            allowed_sub_agents: Some(vec!["agy".to_string(), "codex".to_string()]),
+            ..Default::default()
+        };
+        let allowed_ids: Vec<&str> = collab
+            .allowed_agents_for("claude", &parsed.agents, &["claude".to_string()])
+            .into_iter()
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(allowed_ids, vec!["codex"]);
+
+        // Explicit opt-in in agents.json allows agy if desired.
+        let opt_in_json = r#"{
+            "id": "agy",
+            "name": "Antigravity CLI",
+            "command": "agy",
+            "allow_as_sub_agent": true
+        }"#;
+        let opt_in: AgentDefinition = serde_json::from_str(opt_in_json).unwrap();
+        assert!(opt_in.allow_as_sub_agent);
+    }
+
+    #[test]
     fn allowed_sub_agents_whitelist_empty_and_omitted_rules() {
         let registered = HubConfig::default().agents;
 
@@ -382,7 +760,7 @@ mod tests {
                 .is_empty()
         );
 
-        // Omitted => allows all except self & call_stack
+        // Omitted => allows all except self, call_stack, and allow_as_sub_agent=false (agy)
         let omitted_cfg = CollaborationConfig {
             enabled: true,
             allowed_sub_agents: None,
@@ -393,12 +771,16 @@ mod tests {
             .into_iter()
             .map(|a| a.id.as_str())
             .collect();
-        assert_eq!(allowed_ids, vec!["agy", "codex"]);
+        assert_eq!(allowed_ids, vec!["codex"]);
 
-        // Explicit list => filters and still prevents cycles
+        // Explicit list => filters and still prevents cycles & blocked agents
         let explicit_cfg = CollaborationConfig {
             enabled: true,
-            allowed_sub_agents: Some(vec!["claude".to_string(), "agy".to_string()]),
+            allowed_sub_agents: Some(vec![
+                "claude".to_string(),
+                "agy".to_string(),
+                "codex".to_string(),
+            ]),
             ..Default::default()
         };
         let allowed_ids: Vec<&str> = explicit_cfg
@@ -406,7 +788,47 @@ mod tests {
             .into_iter()
             .map(|a| a.id.as_str())
             .collect();
-        assert_eq!(allowed_ids, vec!["agy"]);
+        assert_eq!(allowed_ids, vec!["codex"]);
+    }
+
+    #[test]
+    fn save_project_collaboration_round_trips_and_preserves_extra_keys() {
+        let dir = TempDir::new().unwrap();
+        let agents_dir = dir.path().join(".agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            agents_dir.join("hub.json"),
+            r#"{"customKey": 42, "collaboration": {"enabled": false}}"#,
+        )
+        .unwrap();
+
+        let saved = save_project_collaboration(
+            dir.path(),
+            CollaborationConfig {
+                enabled: true,
+                allowed_sub_agents: Some(vec!["codex".to_string(), "codex".to_string()]),
+                max_depth: 2,
+                max_fan_out: 4,
+                max_idle_sub_sessions: 8,
+                sub_agent_mode: "general".to_string(),
+                agent_session_modes: HashMap::from([(
+                    "codex".to_string(),
+                    SubAgentModeMapping {
+                        read_only: Some("read-only".to_string()),
+                        read_write: Some("auto".to_string()),
+                    },
+                )]),
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.sub_agent_mode, "read-write");
+        assert_eq!(saved.allowed_sub_agents, Some(vec!["codex".to_string()]));
+
+        let raw = std::fs::read_to_string(agents_dir.join("hub.json")).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(val["customKey"], 42);
+        let reloaded = load_project_collaboration(dir.path()).unwrap();
+        assert_eq!(reloaded, saved);
     }
 
     #[test]
@@ -440,6 +862,11 @@ mod tests {
             args: vec!["  acp ".to_string(), "   ".to_string()],
             env: HashMap::from([("KEY".to_string(), "VAL".to_string()), ("".to_string(), "X".to_string())]),
             context_window: Some(128_000),
+            allow_as_sub_agent: true,
+            sub_agent_modes: SubAgentModeMapping {
+                read_only: Some(" plan ".to_string()),
+                read_write: Some("   ".to_string()),
+            },
         }
         .normalized_and_validated()
         .unwrap();
@@ -447,6 +874,8 @@ mod tests {
         assert_eq!(valid.args, vec!["acp"]);
         assert_eq!(valid.env.len(), 1);
         assert_eq!(valid.context_window, Some(128_000));
+        assert_eq!(valid.sub_agent_modes.read_only.as_deref(), Some("plan"));
+        assert_eq!(valid.sub_agent_modes.read_write, None);
 
         let invalid = AgentDefinition {
             id: "bad id!".to_string(),
@@ -456,6 +885,8 @@ mod tests {
             args: vec![],
             env: HashMap::new(),
             context_window: None,
+            allow_as_sub_agent: true,
+            sub_agent_modes: SubAgentModeMapping::default(),
         };
         assert!(invalid.normalized_and_validated().is_err());
 

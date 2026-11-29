@@ -8,6 +8,7 @@ pub enum SlashQueryKind {
     Command(String),
     ModelArg(String),
     EffortArg(String),
+    ModeArg(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +47,9 @@ pub fn parse_slash_query(input: &str) -> Option<SlashQueryKind> {
         }
         if lower == "effort" {
             return Some(SlashQueryKind::EffortArg(rest.trim().to_string()));
+        }
+        if lower == "mode" {
+            return Some(SlashQueryKind::ModeArg(rest.trim().to_string()));
         }
         return None;
     }
@@ -94,11 +98,51 @@ pub fn flatten_select_choices(opt: &SessionConfigOption) -> Vec<(String, String,
     out
 }
 
+pub fn available_mode_choices(session: &SessionSnapshot) -> Vec<(String, String, Option<String>)> {
+    if let Some(modes) = &session.session_modes
+        && !modes.available_modes.is_empty()
+    {
+        return modes
+            .available_modes
+            .iter()
+            .map(|m| (m.id.clone(), m.name.clone(), m.description.clone()))
+            .collect();
+    }
+    if let Some(opt) = find_config_option(
+        &session.config_options,
+        SessionConfigOptionCategory::Mode,
+        "mode",
+    ) {
+        return flatten_select_choices(opt);
+    }
+    Vec::new()
+}
+
 pub fn build_slash_entries(
     session: &SessionSnapshot,
     query: &SlashQueryKind,
 ) -> Vec<SlashMenuEntry> {
     match query {
+        SlashQueryKind::ModeArg(arg) => {
+            let choices = available_mode_choices(session);
+            let q = arg.to_ascii_lowercase();
+            choices
+                .into_iter()
+                .filter(|(val, name, _)| {
+                    q.is_empty()
+                        || val.to_ascii_lowercase().contains(&q)
+                        || name.to_ascii_lowercase().contains(&q)
+                })
+                .map(|(val, name, desc)| SlashMenuEntry {
+                    id: format!("mode-{val}"),
+                    title: format!("/mode {val}"),
+                    subtitle: desc.unwrap_or(name),
+                    category: "会话模式".to_string(),
+                    command_text: format!("/mode {val}"),
+                    mode: SlashActionMode::LocalAction,
+                })
+                .collect()
+        }
         SlashQueryKind::ModelArg(arg) => {
             let Some(opt) = find_config_option(
                 &session.config_options,
@@ -202,7 +246,11 @@ pub fn build_slash_entries(
             {
                 builtins.push(("effort", "切换推理强度 (/effort <level>)", SlashActionMode::FillInput));
             }
+            if !available_mode_choices(session).is_empty() {
+                builtins.push(("mode", "切换 ACP 会话模式 (/mode <id>)", SlashActionMode::FillInput));
+            }
             builtins.extend([
+                ("collab", "查看当前会话的 Sub-Agent 协作策略", SlashActionMode::LocalAction),
                 ("clear", "清空当前会话本地消息时间线", SlashActionMode::LocalAction),
                 ("stop", "停止当前正在执行的轮次 (session/cancel)", SlashActionMode::LocalAction),
                 ("new", "打开新建 ACP 会话弹窗", SlashActionMode::LocalAction),
@@ -281,7 +329,15 @@ pub fn build_help_markdown(session: &SessionSnapshot) -> String {
             .collect();
         lines.push(format!("- `/effort <level>` — 切换推理强度 (可选: {})", choices.join(", ")));
     }
-    lines.push("- `/clear` · `/stop` · `/new` · `/history` · `/split` · `/logs` · `/agents` · `/approval` · `/close` · `/detach`".to_string());
+    let mode_choices = available_mode_choices(session);
+    if !mode_choices.is_empty() {
+        let choices: Vec<String> = mode_choices
+            .into_iter()
+            .map(|(v, _, _)| format!("`{v}`"))
+            .collect();
+        lines.push(format!("- `/mode <id>` — 切换会话模式 (可选: {})", choices.join(", ")));
+    }
+    lines.push("- `/collab` · `/clear` · `/stop` · `/new` · `/history` · `/split` · `/logs` · `/agents` · `/approval` · `/close` · `/detach`".to_string());
     lines.push(String::new());
     lines.push("**TUI 双态快捷键 (完全避开 tmux `Ctrl+B`):**".to_string());
     lines.push("- **全局**: `Ctrl+P` 命令面板 · `Alt+N/H/G/S/A/L/B/T` 快捷开关 · `Ctrl+Q` 退出 TUI（后台保活）".to_string());

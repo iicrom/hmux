@@ -1,7 +1,8 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use hmux::config::{
-    default_global_config_path, load_or_create_global_config, server_state_path,
+    CollaborationConfig, default_global_config_path, load_or_create_global_config,
+    server_state_path,
 };
 use hmux::daemon::{
     ensure_server_running, kill_running_server, print_server_status_and_sessions,
@@ -24,6 +25,12 @@ struct Cli {
     /// Initial working directory for TUI or `-a` quick session (defaults to $PWD)
     #[arg(short = 'C', long = "cwd")]
     cwd: Option<PathBuf>,
+    /// Enable sub-agent collaboration for the `-a` quick-launched session without modifying `.agents/hub.json`
+    #[arg(long, global = true)]
+    collab: bool,
+    /// Override sub-agent mode (`read-only` or `read-write`) when launching with `--collab`
+    #[arg(long, global = true)]
+    sub_agent_mode: Option<String>,
     /// Override listen address (must be loopback, e.g. 127.0.0.1:4321)
     #[arg(long, global = true)]
     bind: Option<String>,
@@ -47,6 +54,12 @@ enum Commands {
         /// Initial working directory (defaults to $PWD)
         #[arg(short = 'C', long = "cwd")]
         cwd: Option<PathBuf>,
+        /// Enable sub-agent collaboration for the `-a` quick-launched session without writing `.agents/hub.json`
+        #[arg(long)]
+        collab: bool,
+        /// Override sub-agent mode (`read-only` or `read-write`) when launching with `--collab`
+        #[arg(long)]
+        sub_agent_mode: Option<String>,
     },
     /// Start the background hmux-server daemon if not already running
     StartServer,
@@ -76,6 +89,24 @@ fn init_tracing() {
         .init();
 }
 
+fn build_cli_collaboration(
+    collab: bool,
+    mode: Option<String>,
+) -> Result<Option<CollaborationConfig>> {
+    if !collab && mode.is_none() {
+        return Ok(None);
+    }
+    let mut cfg = CollaborationConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    if let Some(m) = mode {
+        cfg.sub_agent_mode = m;
+    }
+    cfg.sanitize_and_clamp()?;
+    Ok(Some(cfg))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -86,6 +117,8 @@ async fn main() -> Result<()> {
 
     match cli.command {
         None => {
+            let initial_collaboration =
+                build_cli_collaboration(cli.collab, cli.sub_agent_mode)?;
             let runtime = ensure_server_running(
                 &config_path,
                 cli.bind.as_deref(),
@@ -97,10 +130,20 @@ async fn main() -> Result<()> {
                 config_path,
                 initial_agent: cli.agent,
                 initial_cwd: cli.cwd,
+                initial_collaboration,
             })
             .await
         }
-        Some(Commands::Tui { agent, cwd }) => {
+        Some(Commands::Tui {
+            agent,
+            cwd,
+            collab,
+            sub_agent_mode,
+        }) => {
+            let initial_collaboration = build_cli_collaboration(
+                collab || cli.collab,
+                sub_agent_mode.or(cli.sub_agent_mode),
+            )?;
             let runtime = ensure_server_running(
                 &config_path,
                 cli.bind.as_deref(),
@@ -112,6 +155,7 @@ async fn main() -> Result<()> {
                 config_path,
                 initial_agent: agent.or(cli.agent),
                 initial_cwd: cwd.or(cli.cwd),
+                initial_collaboration,
             })
             .await
         }

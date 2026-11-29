@@ -1,4 +1,4 @@
-use hmux::config::{AgentDefinition, HubConfig};
+use hmux::config::{AgentDefinition, HubConfig, SubAgentModeMapping};
 use hmux::manager::SessionManager;
 use hmux::protocol::WsEnvelope;
 use hmux::server::build_router;
@@ -362,6 +362,22 @@ def handle_prompt(req_id, params):
         })
         return
 
+    if "MOCK_SLEEP:" in text:
+        try:
+            dur = float(text.split("MOCK_SLEEP:", 1)[1].split()[0])
+        except Exception:
+            dur = 1.0
+        elapsed = 0.0
+        while elapsed < dur:
+            if session_id in cancelled_sessions:
+                cancelled_sessions.discard(session_id)
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+                return
+            time.sleep(0.05)
+            elapsed += 0.05
+
+    cur_mode = mock_mode_state.get("current")
+    mode_prefix = f"|mode={cur_mode}" if cur_mode else ""
     send({
         "jsonrpc": "2.0",
         "method": "session/update",
@@ -369,11 +385,16 @@ def handle_prompt(req_id, params):
             "sessionId": session_id,
             "update": {
                 "sessionUpdate": "agent_message_chunk",
-                "content": {"type": "text", "text": f"[{agent_tag}] echo: {text}"}
+                "content": {"type": "text", "text": f"[{agent_tag}{mode_prefix}] echo: {text}"}
             }
         }
     })
-    send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+    done_res = {"stopReason": "end_turn"}
+    if os.environ.get("MOCK_USAGE") == "1":
+        done_res["usage"] = {"totalTokens": 150, "inputTokens": 100, "outputTokens": 50}
+    send({"jsonrpc": "2.0", "id": req_id, "result": done_res})
+
+mock_mode_state = {"current": None}
 
 for raw_line in sys.stdin:
     line = raw_line.strip()
@@ -529,6 +550,18 @@ for raw_line in sys.stdin:
         if slow_delay > 0:
             time.sleep(slow_delay)
         result = {"sessionId": f"sess-{agent_tag}-{os.getpid()}"}
+        if os.environ.get("MOCK_MODES"):
+            modes = [m.strip() for m in os.environ["MOCK_MODES"].split(",") if m.strip()]
+            if modes:
+                cur_m = os.environ.get("MOCK_INITIAL_MODE", modes[0])
+                mock_mode_state["current"] = cur_m
+                result["modes"] = {
+                    "currentModeId": cur_m,
+                    "availableModes": [
+                        {"id": m, "name": m.upper(), "description": f"Mode {m}"}
+                        for m in modes
+                    ],
+                }
         if os.environ.get("MOCK_CONFIG_OPTIONS") == "1":
             mock_config_state["model"] = "model-alpha"
             mock_config_state["effort"] = "medium"
@@ -583,6 +616,32 @@ for raw_line in sys.stdin:
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "error": {"code": -32602, "message": f"Invalid config option: {cid}={val}"}
+            })
+    elif method == "session/set_mode":
+        log_event("session/set_mode", params)
+        mode_id = params.get("modeId")
+        allowed = [m.strip() for m in os.environ.get("MOCK_MODES", "").split(",") if m.strip()]
+        if allowed and mode_id in allowed:
+            mock_mode_state["current"] = mode_id
+            send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+            sid = params.get("sessionId")
+            if sid:
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "current_mode_update",
+                            "currentModeId": mode_id,
+                        }
+                    }
+                })
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": f"Invalid modeId: {mode_id}"}
             })
     elif method == "session/prompt":
         t = threading.Thread(target=handle_prompt, args=(req_id, params), daemon=True)
@@ -702,6 +761,7 @@ async fn phase2_and_3_acp_lifecycle_permissions_cancel_and_no_orphans() {
             args: vec![],
             env: env_a,
             context_window: None,
+            ..Default::default()
         },
         AgentDefinition {
             id: "agent_b".to_string(),
@@ -711,6 +771,7 @@ async fn phase2_and_3_acp_lifecycle_permissions_cancel_and_no_orphans() {
             args: vec![],
             env: env_b,
             context_window: None,
+            ..Default::default()
         },
         AgentDefinition {
             id: "missing_bin".to_string(),
@@ -720,6 +781,7 @@ async fn phase2_and_3_acp_lifecycle_permissions_cancel_and_no_orphans() {
             args: vec![],
             env: HashMap::new(),
             context_window: None,
+            ..Default::default()
         },
     ];
 
@@ -898,7 +960,7 @@ async fn phase4_collaboration_mcp_relay_and_anti_recursion() {
             "collaboration": {
                 "enabled": true,
                 "allowedSubAgents": ["codex"],
-                "maxDepth": 99,
+                "maxDepth": 1,
                 "maxFanOut": 1,
                 "subAgentMode": "read-only"
             }
@@ -929,6 +991,7 @@ async fn phase4_collaboration_mcp_relay_and_anti_recursion() {
             args: vec![],
             env: env_claude,
             context_window: None,
+            ..Default::default()
         },
         AgentDefinition {
             id: "codex".to_string(),
@@ -938,6 +1001,7 @@ async fn phase4_collaboration_mcp_relay_and_anti_recursion() {
             args: vec![],
             env: env_codex,
             context_window: None,
+            ..Default::default()
         },
         AgentDefinition {
             id: "agy".to_string(),
@@ -947,6 +1011,8 @@ async fn phase4_collaboration_mcp_relay_and_anti_recursion() {
             args: vec![],
             env: env_agy,
             context_window: None,
+            allow_as_sub_agent: false,
+            sub_agent_modes: SubAgentModeMapping::default(),
         },
     ];
 
@@ -1109,7 +1175,23 @@ async fn phase4_collaboration_mcp_relay_and_anti_recursion() {
         .unwrap();
     assert_eq!(self_attempt.status(), reqwest::StatusCode::FORBIDDEN);
 
-    // maxFanOut check: maxFanOut=1 and 1 child already active -> creating a 2nd child MUST return 429
+    // maxFanOut check: maxFanOut counts only concurrently active children.
+    // Start a slow turn on the existing idle codex child so 1 child is active,
+    // then creating a 2nd child MUST return 429 TOO_MANY_REQUESTS.
+    let child_id = child_snap["tab_id"].as_str().unwrap().to_string();
+    let keep_busy = client
+        .post(format!("{base_url}/internal/mcp/start"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({
+            "agent_id": "codex",
+            "sub_session_id": child_id,
+            "prompt": "MOCK_SLEEP:5.0 keep active"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(keep_busy.status().is_success());
+
     let fanout_attempt = client
         .post(format!("{base_url}/internal/mcp/delegate"))
         .header("X-Hub-Token", &root_token)
@@ -1144,7 +1226,7 @@ async fn phase3_and_4_cascade_cancel_close_and_project_check() {
             "collaboration": {
                 "enabled": true,
                 "allowedSubAgents": ["codex"],
-                "maxDepth": 3,
+                "maxDepth": 5,
                 "maxFanOut": 3,
                 "subAgentMode": "read-only"
             }
@@ -1171,6 +1253,7 @@ async fn phase3_and_4_cascade_cancel_close_and_project_check() {
             args: vec![],
             env: env_claude,
             context_window: None,
+            ..Default::default()
         },
         AgentDefinition {
             id: "codex".to_string(),
@@ -1180,6 +1263,7 @@ async fn phase3_and_4_cascade_cancel_close_and_project_check() {
             args: vec![],
             env: env_codex,
             context_window: None,
+            ..Default::default()
         },
     ];
 
@@ -1197,7 +1281,7 @@ async fn phase3_and_4_cascade_cancel_close_and_project_check() {
         .await
         .unwrap();
     assert_eq!(check["collaboration_enabled"], true);
-    assert_eq!(check["max_depth"], 1);
+    assert_eq!(check["max_depth"], 3);
     assert_eq!(check["sub_agent_mode"], "read-only");
 
     // Start root session
@@ -1353,6 +1437,7 @@ async fn slow_session_new_does_not_block_session_creation() {
         args: vec![],
         env: env_slow,
         context_window: None,
+        ..Default::default()
     }];
 
     let (base_url, manager, server_handle) = start_test_server(agents).await;
@@ -1598,6 +1683,7 @@ async fn session_config_options_model_and_effort_roundtrip() {
         args: vec![],
         env: env_map,
         context_window: None,
+        ..Default::default()
     }];
 
     let (base_url, manager, server_handle) = start_test_server(agents).await;
@@ -1710,6 +1796,7 @@ async fn available_commands_update_is_tracked_in_session_snapshot_and_prompted()
         args: vec![],
         env: env_map,
         context_window: None,
+        ..Default::default()
     }];
 
     let (base_url, manager, server_handle) = start_test_server(agents).await;
@@ -1803,6 +1890,7 @@ async fn acp_elicitation_form_url_decline_and_cancel_roundtrip() {
         args: vec![],
         env: env_map,
         context_window: None,
+        ..Default::default()
     }];
 
     let (base_url, manager, server_handle) = start_test_server(agents).await;
@@ -2174,6 +2262,7 @@ async fn acp_historical_sessions_list_load_resume_delete_and_no_orphans() {
             args: vec![],
             env: env_full,
             context_window: None,
+            ..Default::default()
         },
         AgentDefinition {
             id: "hist_resume".to_string(),
@@ -2183,6 +2272,7 @@ async fn acp_historical_sessions_list_load_resume_delete_and_no_orphans() {
             args: vec![],
             env: env_resume_only,
             context_window: None,
+            ..Default::default()
         },
     ];
 
@@ -2464,6 +2554,7 @@ async fn daemon_start_ls_and_kill_server_lifecycle() {
                 ("MOCK_AGENT_TAG".to_string(), "daemon_claude".to_string()),
             ]),
             context_window: Some(200_000),
+            ..Default::default()
         }],
     };
     hmux::config::save_global_config(&cfg_path, &cfg).unwrap();
@@ -2549,4 +2640,887 @@ async fn daemon_start_ls_and_kill_server_lifecycle() {
     for pid in read_recorded_pids(&log_dir) {
         assert!(!is_pid_alive(pid), "Orphan mock agent process {pid} still alive!");
     }
+}
+
+#[tokio::test]
+async fn antigravity_agy_disabled_as_sub_agent_by_default_but_allowed_as_root() {
+    let temp = TempDir::new().unwrap();
+    let log_dir = temp.path().join("logs");
+    let project_dir = temp.path().join("agy_gate_proj");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir_all(project_dir.join(".agents")).unwrap();
+    std::fs::write(
+        project_dir.join(".agents/hub.json"),
+        r#"{
+            "collaboration": {
+                "enabled": true,
+                "allowedSubAgents": ["agy", "codex"],
+                "maxDepth": 1,
+                "maxFanOut": 2
+            }
+        }"#,
+    )
+    .unwrap();
+
+    // 1. Verify legacy agents.json without `allow_as_sub_agent` defaults `agy` -> false, `codex` -> true.
+    let legacy_cfg_path = temp.path().join("legacy_agents.json");
+    std::fs::write(
+        &legacy_cfg_path,
+        r#"{
+            "bind": "127.0.0.1:4321",
+            "agents": [
+                { "id": "agy", "name": "Antigravity CLI", "command": "agy", "args": ["acp"] },
+                { "id": "codex", "name": "Codex CLI", "command": "codex-acp" }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let loaded_legacy = hmux::config::load_or_create_global_config(&legacy_cfg_path).unwrap();
+    assert!(!loaded_legacy.find_agent("agy").unwrap().allow_as_sub_agent);
+    assert!(loaded_legacy.find_agent("codex").unwrap().allow_as_sub_agent);
+
+    let script = write_mock_agent_script(temp.path());
+    let make_env = |tag: &str| {
+        HashMap::from([
+            ("MOCK_LOG_DIR".to_string(), log_dir.display().to_string()),
+            ("MOCK_AGENT_TAG".to_string(), tag.to_string()),
+        ])
+    };
+    let agents = vec![
+        AgentDefinition {
+            id: "claude".to_string(),
+            name: "Claude Code".to_string(),
+            description: "Main".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: make_env("claude"),
+            context_window: None,
+            ..Default::default()
+        },
+        AgentDefinition {
+            id: "codex".to_string(),
+            name: "Codex CLI".to_string(),
+            description: "Worker".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: make_env("codex"),
+            context_window: None,
+            ..Default::default()
+        },
+        AgentDefinition {
+            id: "agy".to_string(),
+            name: "Antigravity CLI".to_string(),
+            description: "Root only by default".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: make_env("agy"),
+            context_window: None,
+            allow_as_sub_agent: false,
+            sub_agent_modes: SubAgentModeMapping::default(),
+        },
+    ];
+
+    let (base_url, manager, server_handle) = start_test_server(agents).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let listed: Vec<Value> = client
+        .get(format!("{base_url}/api/agents"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agy_info = listed.iter().find(|a| a["id"] == "agy").unwrap();
+    assert_eq!(agy_info["allow_as_sub_agent"], json!(false));
+
+    // 2. Human root session (depth == 0) using `agy` MUST still be allowed
+    let agy_root_resp = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({ "agent_id": "agy", "cwd": project_dir }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(agy_root_resp.status(), reqwest::StatusCode::CREATED);
+    let agy_root: Value = agy_root_resp.json().await.unwrap();
+    assert_eq!(agy_root["depth"], 0);
+    client
+        .delete(format!("{base_url}/api/sessions/{}", agy_root["tab_id"].as_str().unwrap()))
+        .send()
+        .await
+        .unwrap();
+
+    // 3. Root `claude` sees only `codex` in `/internal/mcp/agents` (`agy` blocked at depth > 0)
+    let root: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({ "agent_id": "claude", "cwd": project_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let root_token = loop {
+        let evs = read_recorded_events(&log_dir, "claude");
+        if let Some(ev) = evs.iter().find(|e| e["event"] == "session/new")
+            && let Some(t) = ev["env"]["token"].as_str()
+        {
+            break t.to_string();
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+
+    let mcp_agents: Vec<Value> = client
+        .get(format!("{base_url}/internal/mcp/agents"))
+        .header("X-Hub-Token", &root_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_agents.len(), 1);
+    assert_eq!(mcp_agents[0]["id"], "codex");
+
+    for ep in ["delegate", "start"] {
+        let blocked = client
+            .post(format!("{base_url}/internal/mcp/{ep}"))
+            .header("X-Hub-Token", &root_token)
+            .json(&json!({ "agent_id": "agy", "prompt": "should be rejected" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), reqwest::StatusCode::FORBIDDEN);
+    }
+
+    // 4. Explicitly opt-in `allow_as_sub_agent: true` via PUT /api/agents/agy unlocks delegation
+    let upd_resp = client
+        .put(format!("{base_url}/api/agents/agy"))
+        .json(&json!({
+            "id": "agy",
+            "name": "Antigravity CLI",
+            "description": "Opted in",
+            "command": script.display().to_string(),
+            "args": [],
+            "env": make_env("agy"),
+            "context_window": null,
+            "allow_as_sub_agent": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upd_resp.status(), reqwest::StatusCode::OK);
+
+    let mcp_agents_after: Vec<Value> = client
+        .get(format!("{base_url}/internal/mcp/agents"))
+        .header("X-Hub-Token", &root_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(mcp_agents_after.iter().any(|a| a["id"] == "agy"));
+
+    let ok_start = client
+        .post(format!("{base_url}/internal/mcp/start"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({ "agent_id": "agy", "prompt": "explicitly allowed" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_start.status(), reqwest::StatusCode::OK);
+
+    let _ = root;
+    manager.shutdown_all().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for pid in read_recorded_pids(&log_dir) {
+        assert!(!is_pid_alive(pid), "Orphan PID {pid} left behind!");
+    }
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn native_acp_session_modes_probe_switch_subagent_apply_and_fallback() {
+    let temp = TempDir::new().unwrap();
+    let log_dir = temp.path().join("logs");
+    let project_dir = temp.path().join("modes_proj");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir_all(project_dir.join(".agents")).unwrap();
+    std::fs::write(
+        project_dir.join(".agents/hub.json"),
+        r#"{
+            "collaboration": {
+                "enabled": true,
+                "allowedSubAgents": ["mode_agent", "plain_agent"],
+                "maxDepth": 1,
+                "maxFanOut": 2,
+                "subAgentMode": "read-write"
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let script = write_mock_agent_script(temp.path());
+    let agents = vec![
+        AgentDefinition {
+            id: "claude".to_string(),
+            name: "Root".to_string(),
+            description: "Root".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: HashMap::from([
+                ("MOCK_LOG_DIR".to_string(), log_dir.display().to_string()),
+                ("MOCK_AGENT_TAG".to_string(), "claude".to_string()),
+            ]),
+            context_window: None,
+            ..Default::default()
+        },
+        AgentDefinition {
+            id: "mode_agent".to_string(),
+            name: "Mode Agent".to_string(),
+            description: "Supports native ACP modes".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: HashMap::from([
+                ("MOCK_LOG_DIR".to_string(), log_dir.display().to_string()),
+                ("MOCK_AGENT_TAG".to_string(), "mode_agent".to_string()),
+                ("MOCK_MODES".to_string(), "default,plan,acceptEdits".to_string()),
+            ]),
+            context_window: None,
+            allow_as_sub_agent: true,
+            sub_agent_modes: SubAgentModeMapping {
+                read_only: Some("plan".to_string()),
+                read_write: Some("acceptEdits".to_string()),
+            },
+        },
+        AgentDefinition {
+            id: "plain_agent".to_string(),
+            name: "Plain Agent".to_string(),
+            description: "No ACP modes".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: HashMap::from([
+                ("MOCK_LOG_DIR".to_string(), log_dir.display().to_string()),
+                ("MOCK_AGENT_TAG".to_string(), "plain_agent".to_string()),
+            ]),
+            context_window: None,
+            ..Default::default()
+        },
+    ];
+
+    let (base_url, manager, server_handle) = start_test_server(agents).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Probe modes endpoint
+    let probe: Value = client
+        .post(format!("{base_url}/api/agents/mode_agent/probe-modes"))
+        .json(&json!({ "cwd": project_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let avail = probe["session_modes"]["available_modes"].as_array().unwrap();
+    assert_eq!(avail.len(), 3);
+    assert!(avail.iter().any(|m| m["id"] == "plan"));
+
+    // 2. Root session live mode switching via POST /api/sessions/{tab_id}/mode
+    let direct: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({ "agent_id": "mode_agent", "cwd": project_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let direct_tid = direct["tab_id"].as_str().unwrap().to_string();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let sessions: Vec<Value> = client
+            .get(format!("{base_url}/api/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if sessions
+            .iter()
+            .find(|s| s["tab_id"] == direct_tid)
+            .is_some_and(|s| s["status"] == "idle")
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let switched: Value = client
+        .post(format!("{base_url}/api/sessions/{direct_tid}/mode"))
+        .json(&json!({ "mode_id": "acceptEdits" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(switched["session_modes"]["current_mode_id"], "acceptEdits");
+    client
+        .delete(format!("{base_url}/api/sessions/{direct_tid}"))
+        .send()
+        .await
+        .unwrap();
+
+    // 3. Sub-agent native session/set_mode application vs prompt-prefix fallback
+    let _root: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({ "agent_id": "claude", "cwd": project_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let root_token = loop {
+        let evs = read_recorded_events(&log_dir, "claude");
+        if let Some(ev) = evs.iter().find(|e| e["event"] == "session/new")
+            && let Some(t) = ev["env"]["token"].as_str()
+        {
+            break t.to_string();
+        }
+        assert!(tokio::time::Instant::now() < deadline + Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+
+    let mode_stream = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({
+            "agent_id": "mode_agent",
+            "title": "Inspect Repo",
+            "mode": "read-only",
+            "prompt": "Check structure"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(mode_stream.contains(r#""applied_session_mode":"plan""#), "{mode_stream}");
+    assert!(mode_stream.contains("|mode=plan]"), "{mode_stream}");
+    let mode_events = read_recorded_events(&log_dir, "mode_agent");
+    assert!(
+        mode_events
+            .iter()
+            .any(|e| e["event"] == "session/set_mode" && e["data"]["modeId"] == "plan")
+    );
+
+    let plain_stream = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({
+            "agent_id": "plain_agent",
+            "mode": "read-only",
+            "prompt": "Inspect fallback"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(plain_stream.contains(r#""status":"completed""#), "{plain_stream}");
+    let plain_events = read_recorded_events(&log_dir, "plain_agent");
+    assert!(plain_events.iter().any(|e| {
+        e["event"] == "prompt"
+            && e["data"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("[Read-Only Sub-Agent Mode]"))
+    }));
+
+    manager.shutdown_all().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for pid in read_recorded_pids(&log_dir) {
+        assert!(!is_pid_alive(pid), "Orphan PID {pid} left behind!");
+    }
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn async_sub_agents_parallel_wait_lru_idle_eviction_and_mcp_cancel_propagation() {
+    let temp = TempDir::new().unwrap();
+    let log_dir = temp.path().join("logs");
+    let project_dir = temp.path().join("async_lru_proj");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let script = write_mock_agent_script(temp.path());
+
+    let agents = vec![
+        AgentDefinition {
+            id: "claude".to_string(),
+            name: "Claude Root".to_string(),
+            description: "Root".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: HashMap::from([
+                ("MOCK_LOG_DIR".to_string(), log_dir.display().to_string()),
+                ("MOCK_AGENT_TAG".to_string(), "claude".to_string()),
+            ]),
+            context_window: None,
+            ..Default::default()
+        },
+        AgentDefinition {
+            id: "worker".to_string(),
+            name: "Parallel Worker".to_string(),
+            description: "Worker".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: HashMap::from([
+                ("MOCK_LOG_DIR".to_string(), log_dir.display().to_string()),
+                ("MOCK_AGENT_TAG".to_string(), "worker".to_string()),
+                ("MOCK_USAGE".to_string(), "1".to_string()),
+            ]),
+            context_window: None,
+            ..Default::default()
+        },
+    ];
+
+    let (base_url, manager, server_handle) = start_test_server(agents).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
+    let (mut ws, _) = connect_async(&ws_url).await.unwrap();
+
+    // 1. Ephemeral collaboration_override (NO .agents/hub.json written) with maxIdleSubSessions=1
+    let root: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({
+            "agent_id": "claude",
+            "cwd": project_dir,
+            "collaboration_override": {
+                "enabled": true,
+                "maxDepth": 1,
+                "maxFanOut": 2,
+                "maxIdleSubSessions": 1,
+                "subAgentMode": "read-write"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!project_dir.join(".agents/hub.json").exists());
+    assert_eq!(root["collaboration_enabled"], json!(true));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let root_token = loop {
+        let evs = read_recorded_events(&log_dir, "claude");
+        if let Some(ev) = evs.iter().find(|e| e["event"] == "session/new")
+            && let Some(t) = ev["env"]["token"].as_str()
+        {
+            break t.to_string();
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+
+    // 2. Start 2 parallel async workers and wait for both
+    let s1: Value = client
+        .post(format!("{base_url}/internal/mcp/start"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({
+            "agent_id": "worker",
+            "title": "Task One",
+            "prompt": "MOCK_SLEEP:0.35 one"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let s2: Value = client
+        .post(format!("{base_url}/internal/mcp/start"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({
+            "agent_id": "worker",
+            "title": "Task Two",
+            "prompt": "MOCK_SLEEP:0.35 two"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id1 = s1["sub_session_id"].as_str().unwrap().to_string();
+    let id2 = s2["sub_session_id"].as_str().unwrap().to_string();
+
+    let mut pending_ids = vec![id1.clone(), id2.clone()];
+    let mut settled_all: Vec<Value> = Vec::new();
+    while !pending_ids.is_empty() {
+        let wait_body = client
+            .post(format!("{base_url}/internal/mcp/wait"))
+            .header("X-Hub-Token", &root_token)
+            .json(&json!({ "sub_session_ids": pending_ids, "timeout_ms": 10000 }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let wait_done = wait_body
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v["type"] == "wait_completed")
+            .expect("Expected wait_completed item");
+        assert_eq!(wait_done["timed_out"], false);
+        for item in wait_done["settled"].as_array().unwrap() {
+            settled_all.push(item.clone());
+        }
+        pending_ids = wait_done["running"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["sub_session_id"].as_str().map(str::to_string))
+            .collect();
+    }
+    assert_eq!(settled_all.len(), 2);
+
+    // 3. LRU idle eviction with maxIdleSubSessions=1 leaves 1 process_alive=false with preserved summary
+    let evict_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let sub_list = loop {
+        let list: Vec<Value> = client
+            .get(format!("{base_url}/internal/mcp/sub_sessions"))
+            .header("X-Hub-Token", &root_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let dead = list.iter().filter(|x| x["process_alive"] == false).count();
+        let alive = list.iter().filter(|x| x["process_alive"] == true).count();
+        if dead == 1 && alive == 1 {
+            break list;
+        }
+        assert!(tokio::time::Instant::now() < evict_deadline, "LRU never evicted: {list:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let evicted = sub_list.iter().find(|x| x["process_alive"] == false).unwrap();
+    assert!(!evicted["final_response"].as_str().unwrap().is_empty());
+    let evicted_id = evicted["sub_session_id"].as_str().unwrap();
+    let fetched_evicted: Value = client
+        .get(format!("{base_url}/internal/mcp/sub_sessions/{evicted_id}"))
+        .header("X-Hub-Token", &root_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetched_evicted["process_alive"], false);
+    assert_eq!(fetched_evicted["token_usage"]["total_tokens"], 150);
+
+    // Observe `sub_agent_updated` over WS for eviction
+    let mut saw_sub_agent_updated = false;
+    let ws_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < ws_deadline {
+        match tokio::time::timeout_at(ws_deadline, ws.next()).await {
+            Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) => {
+                if let Ok(env) = serde_json::from_str::<WsEnvelope>(&txt)
+                    && matches!(env.event_type, hmux::protocol::WsEventType::SubAgentUpdated)
+                    && env.payload["process_alive"] == false
+                {
+                    saw_sub_agent_updated = true;
+                    break;
+                }
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(saw_sub_agent_updated, "Expected sub_agent_updated WS event after LRU eviction");
+
+    // 4. Close the remaining live child explicitly -> process_alive=false, summary kept
+    let alive_id = sub_list
+        .iter()
+        .find(|x| x["process_alive"] == true)
+        .unwrap()["sub_session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let closed_summary: Value = client
+        .post(format!("{base_url}/internal/mcp/sub_sessions/{alive_id}/close"))
+        .header("X-Hub-Token", &root_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(closed_summary["process_alive"], false);
+
+    // 5. Sync delegate_task MCP notifications/cancelled propagation via real hmux mcp-relay
+    let mut relay = Command::new(env!("CARGO_BIN_EXE_hmux"))
+        .arg("mcp-relay")
+        .env("AGENT_HUB_INTERNAL_URL", format!("{base_url}/internal/mcp"))
+        .env("AGENT_HUB_SESSION_TOKEN", &root_token)
+        .env("AGENT_HUB_DEPTH", "0")
+        .env("AGENT_HUB_MAX_DEPTH", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut relay_in = relay.stdin.take().unwrap();
+    let mut relay_out = BufReader::new(relay.stdout.take().unwrap()).lines();
+    relay_in
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n")
+        .await
+        .unwrap();
+    relay_in
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":{\"name\":\"delegate_task\",\"arguments\":{\"agent_id\":\"worker\",\"prompt\":\"MOCK_SLEEP:10.0 cancel_me\"}}}\n")
+        .await
+        .unwrap();
+    relay_in.flush().await.unwrap();
+    let _ = relay_out.next_line().await.unwrap().unwrap();
+
+    // Wait until a `worker` child enters `running`
+    let run_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let sessions: Vec<Value> = client
+            .get(format!("{base_url}/api/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if sessions
+            .iter()
+            .any(|s| s["agent_id"] == "worker" && s["status"] == "running")
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < run_deadline);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    relay_in
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":99}}\n")
+        .await
+        .unwrap();
+    relay_in.flush().await.unwrap();
+
+    let call_resp_line = loop {
+        let l = tokio::time::timeout(Duration::from_secs(5), relay_out.next_line())
+            .await
+            .expect("mcp-relay did not settle after notifications/cancelled")
+            .unwrap()
+            .unwrap();
+        if l.contains(r#""id":99"#) {
+            break l;
+        }
+    };
+    assert!(call_resp_line.contains("cancelled"), "Expected cancelled result: {call_resp_line}");
+    drop(relay_in);
+    let _ = relay.wait().await;
+
+    let worker_events = read_recorded_events(&log_dir, "worker");
+    assert!(worker_events.iter().any(|e| e["event"] == "session/cancel"));
+
+    manager.shutdown_all().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for pid in read_recorded_pids(&log_dir) {
+        assert!(!is_pid_alive(pid), "Orphan PID {pid} left behind!");
+    }
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn project_collab_put_api_and_multi_depth_delegation_guardrails() {
+    let temp = TempDir::new().unwrap();
+    let log_dir = temp.path().join("logs");
+    let project_dir = temp.path().join("multi_depth_proj");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let script = write_mock_agent_script(temp.path());
+
+    let make_agent = |id: &str| AgentDefinition {
+        id: id.to_string(),
+        name: format!("Agent {id}"),
+        description: id.to_string(),
+        command: script.display().to_string(),
+        args: vec![],
+        env: HashMap::from([
+            ("MOCK_LOG_DIR".to_string(), log_dir.display().to_string()),
+            ("MOCK_AGENT_TAG".to_string(), id.to_string()),
+        ]),
+        context_window: None,
+        ..Default::default()
+    };
+
+    let (base_url, manager, server_handle) = start_test_server(vec![
+        make_agent("agent_a"),
+        make_agent("agent_b"),
+        make_agent("agent_c"),
+    ])
+    .await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. PUT /api/projects/collaboration writes .agents/hub.json with maxDepth=2
+    let put_resp: Value = client
+        .put(format!("{base_url}/api/projects/collaboration"))
+        .json(&json!({
+            "cwd": project_dir,
+            "collaboration": {
+                "enabled": true,
+                "maxDepth": 2,
+                "maxFanOut": 2,
+                "maxIdleSubSessions": 4,
+                "subAgentMode": "read-write"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(project_dir.join(".agents/hub.json").is_file());
+    assert_eq!(put_resp["has_hub_file"], true);
+    assert_eq!(put_resp["max_depth"], 2);
+
+    // 2. Start root agent_a (D0) -> start agent_b (D1, read-only)
+    let root_a: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({ "agent_id": "agent_a", "cwd": project_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let token_a = loop {
+        let evs = read_recorded_events(&log_dir, "agent_a");
+        if let Some(ev) = evs.iter().find(|e| e["event"] == "session/new")
+            && let Some(t) = ev["env"]["token"].as_str()
+        {
+            break t.to_string();
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+
+    let b_summary: Value = client
+        .post(format!("{base_url}/internal/mcp/start"))
+        .header("X-Hub-Token", &token_a)
+        .json(&json!({
+            "agent_id": "agent_b",
+            "mode": "read-only",
+            "prompt": "step 1"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let b_id = b_summary["sub_session_id"].as_str().unwrap().to_string();
+    client
+        .post(format!("{base_url}/internal/mcp/wait"))
+        .header("X-Hub-Token", &token_a)
+        .json(&json!({ "sub_session_ids": [&b_id], "timeout_ms": 5000 }))
+        .send()
+        .await
+        .unwrap();
+
+    let ev_b = read_recorded_events(&log_dir, "agent_b");
+    let b_new = ev_b.iter().find(|e| e["event"] == "session/new").unwrap();
+    assert_eq!(b_new["data"]["mcpServers"].as_array().unwrap().len(), 1);
+    assert_eq!(b_new["env"]["depth"], "1");
+    assert_eq!(b_new["env"]["max_depth"], "2");
+    let token_b = b_new["env"]["token"].as_str().unwrap().to_string();
+
+    // 3. Cycle guard: agent_b (stack ["agent_a", "agent_b"]) cannot call back to agent_a
+    let cycle_resp = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &token_b)
+        .json(&json!({ "agent_id": "agent_a", "mode": "read-only", "prompt": "cycle" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cycle_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 4. Mode ceiling inheritance: read-only agent_b cannot spawn read-write agent_c
+    let escalate_resp = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &token_b)
+        .json(&json!({ "agent_id": "agent_c", "mode": "read-write", "prompt": "escalate" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(escalate_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 5. Read-only agent_c at D2 succeeds with mcpServers == [] and is blocked from D3
+    let c_summary: Value = client
+        .post(format!("{base_url}/internal/mcp/start"))
+        .header("X-Hub-Token", &token_b)
+        .json(&json!({ "agent_id": "agent_c", "mode": "read-only", "prompt": "leaf" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let c_id = c_summary["sub_session_id"].as_str().unwrap().to_string();
+    client
+        .post(format!("{base_url}/internal/mcp/wait"))
+        .header("X-Hub-Token", &token_b)
+        .json(&json!({ "sub_session_ids": [&c_id], "timeout_ms": 5000 }))
+        .send()
+        .await
+        .unwrap();
+
+    let ev_c = read_recorded_events(&log_dir, "agent_c");
+    let c_new = ev_c.iter().find(|e| e["event"] == "session/new").unwrap();
+    assert_eq!(c_new["data"]["mcpServers"], json!([]));
+    assert_eq!(c_new["env"]["depth"], "2");
+    let token_c = c_new["env"]["token"].as_str().unwrap().to_string();
+
+    let sessions: Vec<Value> = client
+        .get(format!("{base_url}/api/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let c_snap = sessions.iter().find(|s| s["tab_id"] == c_id).unwrap();
+    assert_eq!(c_snap["call_stack"], json!(["agent_a", "agent_b", "agent_c"]));
+
+    let leaf_delegate = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &token_c)
+        .json(&json!({ "agent_id": "agent_a", "prompt": "exceed maxDepth" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(leaf_delegate.status(), reqwest::StatusCode::FORBIDDEN);
+    let _ = root_a;
+
+    manager.shutdown_all().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for pid in read_recorded_pids(&log_dir) {
+        assert!(!is_pid_alive(pid), "Orphan PID {pid} left behind!");
+    }
+    server_handle.abort();
 }
