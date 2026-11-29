@@ -143,9 +143,32 @@ impl HubConfig {
     }
 }
 
-pub fn default_global_config_path() -> Result<PathBuf> {
+pub fn default_hmux_dir() -> Result<PathBuf> {
     let home = dirs::home_dir().context("Could not determine home directory")?;
-    Ok(home.join(".agent-hub").join("agents.json"))
+    Ok(home.join(".hmux"))
+}
+
+pub fn default_global_config_path() -> Result<PathBuf> {
+    Ok(default_hmux_dir()?.join("agents.json"))
+}
+
+pub fn runtime_dir_for_config(config_path: &Path) -> PathBuf {
+    match config_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => default_hmux_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    }
+}
+
+pub fn server_state_path(config_path: &Path) -> PathBuf {
+    runtime_dir_for_config(config_path).join("server.json")
+}
+
+pub fn server_log_path(config_path: &Path) -> PathBuf {
+    runtime_dir_for_config(config_path).join("hmux-server.log")
+}
+
+pub fn tui_state_path(config_path: &Path) -> PathBuf {
+    runtime_dir_for_config(config_path).join("tui.json")
 }
 
 pub fn load_or_create_global_config(path: &Path) -> Result<HubConfig> {

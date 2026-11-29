@@ -1,7 +1,7 @@
-# Hmux (`agent-hub`)
+# Hmux (`hmux`)
 
 <p align="center">
-  <strong>本地 ACP 多 Agent 聚合网关与单窗口 Web 工作台</strong>
+  <strong>本地 ACP 多 Agent 聚合网关、终端 TUI 与单窗口 Web 工作台</strong>
 </p>
 
 <p align="center">
@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.1.1-indigo" alt="Version 0.1.1" />
+  <img src="https://img.shields.io/badge/version-0.2.0-indigo" alt="Version 0.2.0" />
   <img src="https://img.shields.io/badge/rust-edition%202024-orange" alt="Rust Edition 2024" />
   <img src="https://img.shields.io/badge/ACP-v1%20native-emerald" alt="ACP v1 Native" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License Apache-2.0" />
@@ -17,9 +17,9 @@
 
 ---
 
-**Hmux**（`agent-hub`）是一个基于官方 Rust **Agent Client Protocol (ACP)** SDK（`agent-client-protocol`）构建的轻量级本地多 Agent 聚合网关与单窗口 Web 控制台（Local ACP Multiplexer）。
+**Hmux**（`hmux`）是一个基于官方 Rust **Agent Client Protocol (ACP)** SDK（`agent-client-protocol`）构建的轻量级本地多 Agent 聚合网关，同时提供 **`tmux` 深度兼容的交互式终端 TUI** 与 **单窗口 Web 工作台**（Local ACP Multiplexer）。
 
-它将本机已安装的各类支持 ACP 协议的编程 Agent（如 **Claude Code**、**Antigravity CLI (`agy`)**、**Codex CLI**、**OpenCode** 等）统一收纳至同一个浏览器工作台中并行运行，并通过**方案 A（项目级按需动态注入 Loopback MCP）**提供受控、防递归的子 Agent 协同能力。
+它将本机已安装的各类支持 ACP 协议的编程 Agent（如 **Claude Code**、**Antigravity CLI (`agy`)**、**Codex CLI**、**OpenCode** 等）统一托管在后台常驻服务 `hmux-server` 中运行（TUI 与浏览器工作台实时互通；退出 TUI 不影响后台运行，通过 `hmux kill-server` 关闭服务），并通过**方案 A（项目级按需动态注入 Loopback MCP）**提供受控、防递归的子 Agent 协同能力。
 
 > 详细架构与工程设计规格请参阅 [《Hmux V0.1 架构与工程实施设计文档》](./hmux_v0_1.md)。
 
@@ -27,9 +27,15 @@
 
 ## 核心特性 (v0.1)
 
-- **单二进制双模式 Rust 服务（`agent-hub`）**
-  - `agent-hub serve`：常驻本地守护进程，负责管理 ACP 子进程池、进程组（Process Group）生命周期清理、提供本地 REST/WebSocket 服务并静态托管 Web 前端。
-  - `agent-hub mcp-relay`：内置零外部脚本依赖的轻量级 stdio JSON-RPC MCP 代理子命令，仅在开启协作的项目主会话中由网关按需动态注入。
+- **单二进制 `tmux` 风格 Client / Server 架构（`hmux`）**
+  - `hmux`（或 `hmux tui`）：直接进入全屏交互式 TUI，并按需自动在后台脱离终端会话拉起 `hmux-server`；按 `q` / `Ctrl+Q` 退出 TUI 仅断开客户端连接，后台会话持续保活运行。
+  - `hmux start-server` / `hmux ls` / `hmux kill-server`：手动启动后台守护进程、查看存活会话树状态、或安全停止服务并级联清理全部 ACP 子进程组。
+  - `hmux serve`：在前台启动 `hmux-server`，负责管理 ACP 子进程池、提供本地 REST/WebSocket 服务并静态托管 Web 前端。
+  - `hmux mcp-relay`：内置零外部脚本依赖的轻量级 stdio JSON-RPC MCP 代理子命令，仅在开启协作的项目主会话中由网关按需动态注入。
+- **`tmux` 深度适配的全功能 TUI 工作台**
+  - **与 Web 端全功能对齐**：树形会话栏、左右/上下自适应分屏（窄 `tmux` 分屏自动切换上下堆叠）、流式 Markdown / GFM 表格渲染、可折叠思考卡片、工具 Unified/Split Diff、内联与全局权限审批 & Elicitation（Form 表单校验与 URL 跳转）、历史会话恢复、目录浏览器、Agents 配置管理以及底部 ACP & Stderr 诊断抽屉。
+  - **零 `Ctrl+B` 冲突的 Input / Normal 双态交互**：输入态保留完整 Emacs Readline、括号粘贴与 `/` 斜杠菜单；按 `Esc` 进入导航态进行单键切换/滚动/折叠；全局 `Ctrl+P` 呼出命令面板，兼容 `Alt+<Key>`。
+  - **单栏边界约束划词复制 + OSC 52 穿透**：鼠标在聊天区或日志区拖选严格限制在单栏内部（绝不串选侧栏与分屏边框），自动通过 OSC 52（支持 `tmux` DCS 穿透）与系统剪贴板复制；Normal 态按 `m` 可随时关闭鼠标捕获交给 `tmux` 原生复制模式。
 - **纯原生 ACP v1 全生命周期驱动**
   - 完整打通 `initialize`、`session/new`、`session/list`、`session/load`、`session/resume`、`session/delete`、`session/prompt`、`session/update` 与 `session/cancel`。
   - **ACP 历史会话管理与回放**：支持按 Agent 调用 `session/list` 浏览历史会话（支持游标分页与目录筛选）、通过 `session/load` 完整回放历史消息流并无缝继续多轮对话（或通过 `session/resume` 快速恢复上下文）、通过 `session/delete` 清理历史记录，并实时同步 `session_info_update` 会话标题。
@@ -47,7 +53,7 @@
   - **树形会话栏与多态状态灯**：直观呈现主会话与嵌套子会话层级，实时同步状态灯（`Starting`、`Idle`、`Running`、`WaitingPermission`、`WaitingElicitation`、`Error`、`Closed`）与浏览器桌面通知。
   - **左右双屏并列视图（Split View）**：支持拖拽调节分屏比例，将主控 Agent 与委派子 Agent 左右同屏并排对比。
   - **富流式消息时间线**：支持流式 Markdown 渲染、可折叠思考过程（`agent_thought_chunk`）、带文件 Unified Diff 的工具调用卡片（`tool_call`）以及任务计划进度条（`plan`）。
-  - **可视化目录选择器与 Agent 注册表管理器**：内置本地目录浏览器（自动识别 Git 仓库与 `.agents/hub.json` 协作标识，支持新建文件夹）以及可视化管理 `~/.agent-hub/agents.json` 的配置弹窗。
+  - **可视化目录选择器与 Agent 注册表管理器**：内置本地目录浏览器（自动识别 Git 仓库与 `.agents/hub.json` 协作标识，支持新建文件夹）以及可视化管理 `~/.hmux/agents.json` 的配置弹窗。
   - **命令面板与 Emacs Readline 编辑体验**：支持 `Cmd+K` / `Ctrl+Shift+K` 全局命令面板、`Alt` 工作台快捷键，且所有输入框原生支持完整的 Emacs Readline 快捷键。
   - **自适应明暗主题与协议调试抽屉**：支持 明亮 / 暗黑 / 跟随系统 主题一键切换；底部可折叠抽屉实时展示原始 ACP JSON 事件流与子进程 `stderr` 诊断日志。
 
@@ -66,7 +72,7 @@
                           (严格绑定本地回环 127.0.0.1)
                                           |
 +-----------------------------------------v-----------------------------------------+
-|                       Hmux 守护进程 (`agent-hub serve`)                           |
+|                       Hmux 守护进程 (`hmux serve`)                                  |
 |                                                                                   |
 |  +-----------------------------------------------------------------------------+  |
 |  | SessionManager: 会话树维护、Token 鉴权、审批与 Elicitation 挂起队列、级联取消 |  |
@@ -84,7 +90,7 @@
 |   由 `session/new` 动态按需拉起   |           |  `mcp_servers: []` (零 MCP 注入,  |
 |                 v                 |           |   深度触顶截断 & 只读约束提示词)  |
 |  +-----------------------------+  |           +-----------------------------------+
-|  | `agent-hub mcp-relay`       |  |                             ^
+|  | `hmux mcp-relay`            |  |                             ^
 |  | (stdio JSON-RPC MCP 服务)   |  |                             |
 |  +--------------+--------------+  |                             |
 +-----------------|-----------------+                             |
@@ -100,12 +106,13 @@ hmux/
 ├── Cargo.toml                      # Rust Workspace 根配置 (Edition 2024, Apache-2.0)
 ├── hmux_v0_1.md                    # V0.1 架构与工程实施设计规格书
 ├── crates/
-│   └── agent-hub/
+│   └── hmux/
 │       ├── Cargo.toml
 │       ├── src/
-│       │   ├── main.rs             # CLI 入口 (`serve` | `mcp-relay`)
+│       │   ├── main.rs             # CLI 入口 (`tui` | `start-server` | `kill-server` | `ls` | `serve` | `mcp-relay`)
 │       │   ├── lib.rs              # 库模块导出
-│       │   ├── config.rs           # `~/.agent-hub/agents.json` 与 `.agents/hub.json` 解析及校验
+│       │   ├── config.rs           # `~/.hmux/agents.json`、运行时路径与 `.agents/hub.json` 解析校验
+│       │   ├── daemon.rs           # `tmux` 风格后台 `hmux-server` 守护进程管理 (`ensure`, `kill-server`, `ls`)
 │       │   ├── discovery.rs        # PATH 可执行文件解析与系统代理环境变量继承
 │       │   ├── protocol.rs         # 前后端 REST/WS 消息结构、SessionSnapshot 与内部 IPC 类型
 │       │   ├── acp/
@@ -114,9 +121,10 @@ hmux/
 │       │   │   └── process.rs      # 子进程拉起、Unix 进程组隔离、stderr 采集与进程树清理
 │       │   ├── manager.rs          # SessionManager 会话树、审批/Elicitation 队列、级联取消与委派
 │       │   ├── server.rs           # Axum REST 控制面、WebSocket(`/ws`) 与内部 MCP Bridge 路由
-│       │   └── mcp_relay.rs        # `agent-hub mcp-relay` stdio JSON-RPC MCP 服务实现
+│       │   ├── mcp_relay.rs        # `hmux mcp-relay` stdio JSON-RPC MCP 服务实现
+│       │   └── tui/                # Ratatui 终端工作台 (`tmux` 渲染兼容、OSC 52、Emacs Readline、弹窗)
 │       └── tests/
-│           └── integration_e2e.rs  # 端到端 ACP 闭环、审批与子 Agent 委派防递归集成测试
+│           └── integration_e2e.rs  # 端到端 ACP 闭环、审批、子 Agent 委派与守护进程集成测试
 └── web/                            # React 19 + TypeScript + Tailwind CSS v4 单窗口前端
     ├── package.json
     └── src/
@@ -148,35 +156,48 @@ npm run build
 cd ..
 ```
 
-构建完成后，前端静态产物将输出至 `web/dist`，`agent-hub serve` 启动时会自动定位并托管该目录。
+构建完成后，前端静态产物将输出至 `web/dist`，`hmux serve` 启动时会自动定位并托管该目录。
 
-### 2. 编译并启动 Hmux 服务
+### 2. 启动 TUI 与后台守护进程
 
 ```bash
-cargo run --release -p agent-hub -- serve
+# 直接进入交互式 TUI（若后台暂无 hmux-server 将自动拉起）
+cargo run --release -p hmux
+
+# 或直接运行构建后的 hmux 二进制：
+hmux                     # 进入 TUI 工作台（默认工作目录为 $PWD）
+hmux -a claude           # 进入 TUI 并立即在当前目录启动 claude 会话
+hmux ls                  # 查看后台 hmux-server 状态与活跃 ACP 会话树
+hmux kill-server         # 关闭后台 hmux-server 并级联清理全部 ACP 会话
+hmux serve               # 前台运行 hmux-server (http://127.0.0.1:4321)
 ```
 
 服务启动后默认行为：
-- 若 `~/.agent-hub/agents.json` 不存在，自动生成包含示例 Agent 的全局配置文件。
+- 若 `~/.hmux/agents.json` 不存在，自动生成包含示例 Agent 的全局配置文件（后台服务运行状态与日志写入 `~/.hmux/server.json` 与 `~/.hmux/hmux-server.log`）。
 - 严格监听本地回环地址 `http://127.0.0.1:4321`。
-- 使用浏览器访问 **[http://127.0.0.1:4321](http://127.0.0.1:4321)** 即可打开 Hmux 单窗口控制台。
+- 使用浏览器访问 **[http://127.0.0.1:4321](http://127.0.0.1:4321)** 即可与所有 TUI 客户端实时共享同一份会话工作台。
 
 ### CLI 命令行参数
 
 ```text
-Usage: agent-hub <COMMAND>
+Usage: hmux [OPTIONS] [COMMAND]
 
 Commands:
-  serve      启动本地 agent-hub HTTP/WebSocket 守护进程并托管 Web 前端
-  mcp-relay  内部 stdio MCP 代理子命令（由网关自动注入至开启协作的会话中）
+  tui           启动交互式 TUI（按需自动拉起后台 hmux-server）
+  start-server  启动后台 hmux-server 守护进程
+  kill-server   关闭后台 hmux-server 并清理全部活跃 ACP 会话
+  ls            查看 hmux-server 状态与活跃 ACP 会话树 [aliases: status]
+  serve         在前台运行 hmux-server（托管 REST/WebSocket 与 Web 前端）
 ```
 
-`agent-hub serve` 参数说明：
+常用参数说明：
 
 | 参数 | 说明 | 默认值 |
 | --- | --- | --- |
+| `-a, --agent <ID>` | 启动 TUI 时立即在当前目录拉起指定 Agent 会话 | 无 |
+| `-C, --cwd <DIR>` | 指定 TUI 或 `-a` 快捷启动的默认工作目录 | `$PWD` |
 | `--bind <ADDR>` | 覆盖监听地址（必须为本地回环 IP，如 `127.0.0.1:4321` 或 `[::1]:4321`） | `agents.json` 中的 `bind`（`127.0.0.1:4321`） |
-| `--config <PATH>` | 指定全局 Agent 注册表 JSON 文件路径 | `~/.agent-hub/agents.json` |
+| `--config <PATH>` | 指定全局 Agent 注册表 JSON 文件路径 | `~/.hmux/agents.json` |
 | `--web-dir <DIR>` | 指定前端静态构建产物目录（需包含 `index.html`） | 自动探测（`$HMUX_WEB_DIR` 或 `./web/dist`） |
 
 ### 前端开发调试模式（HMR 热更新）
@@ -185,7 +206,7 @@ Commands:
 
 ```bash
 # 终端 1：启动 Rust 后端服务 (127.0.0.1:4321)
-cargo run -p agent-hub -- serve
+cargo run -p hmux -- serve
 
 # 终端 2：启动 Vite 前端开发服务器
 cd web
@@ -196,7 +217,7 @@ npm run dev
 
 ## 配置文件规范
 
-### 1. 全局 Agent 注册表（`~/.agent-hub/agents.json`）
+### 1. 全局 Agent 注册表（`~/.hmux/agents.json`）
 
 服务启动时自动加载；也可直接在 Web 控制台顶部点击 **Agents 配置菜单**（或按 `Alt+G`）可视化添加、编辑和删除。
 
@@ -258,7 +279,7 @@ npm run dev
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `enabled` | `boolean` | `false` | 是否为该项目的主会话（`depth == 0`）动态注入内置 `agent-hub mcp-relay` 服务。 |
+| `enabled` | `boolean` | `false` | 是否为该项目的主会话（`depth == 0`）动态注入内置 `hmux mcp-relay` 服务。 |
 | `allowedSubAgents` | `string[] \| null` | `null`（允许除自身外全部） | 允许委派的子 Agent ID 白名单。设为空数组 `[]` 时禁止任何委派；省略该字段时默认允许除自身及当前调用栈外的所有已注册 Agent。 |
 | `maxDepth` | `u8` | `1` | 最大委派深度。v0.1 服务端强制按 `min(val, 1)` 钳制上限为 `1`，彻底杜绝子 Agent 再次套娃委派。 |
 | `maxFanOut` | `usize` | `3` | 同一根会话下允许同时运行的最大活跃子 Agent 数量。 |
@@ -268,7 +289,7 @@ npm run dev
 
 ## 内置 Loopback MCP 协作工具
 
-当项目开启协作时，主会话（`depth == 0`）会通过 `session/new` 自动挂载名为 `agent-hub` 的 stdio MCP 服务，暴露以下 2 个极简工具：
+当项目开启协作时，主会话（`depth == 0`）会通过 `session/new` 自动挂载名为 `hmux` 的 stdio MCP 服务，暴露以下 2 个极简工具：
 
 1. **`list_agents`**
    - **输入参数**：`{}`
@@ -284,7 +305,13 @@ npm run dev
 
 ## 键盘快捷键
 
-### 全局工作台快捷键
+### TUI 工作台快捷键（`tmux` 兼容，零 `Ctrl+B` 冲突）
+
+- **全局操作**：`Ctrl+P` 全局命令面板 · `Ctrl+Q` 退出 TUI（后台 `hmux-server` 持续保活）· `Alt+N/H/G/S/A/L/B/T` 快捷开关
+- **输入态 (`INPUT`)**：完整 Emacs Readline 与括号粘贴 · `Enter` 发送 · `Shift+Enter` / `Ctrl+J` 换行 · `Esc` 进入导航态
+- **导航态 (`NORMAL`)**：`i` / `Enter` 进入输入 · `Tab` / `Shift+Tab` 切换焦点 · `j`/`k` 滚动/移动 · `o` 折叠/展开卡片 · `n` 新建会话 · `H` 历史会话 · `s` 分屏 · `S` 交换分屏 · `a` 审批中心 · `g` Agents 配置 · `l` 日志抽屉 · `b` 侧边栏 · `t` 切换主题 · `m` 切换鼠标捕获 · `y` 复制 · `K` / `Ctrl+C` 停止运行 · `x` 关闭会话 · `q` 退出 TUI
+
+### Web 全局工作台快捷键
 
 > 焦点在输入框外部时可直接使用 `Alt+<Key>`；当焦点位于输入框/文本框内部时，可使用 `Alt+Shift+<Key>` 触发全局操作（以便将纯 `Alt+<Key>` 完整保留给 Emacs Readline 编辑命令）。
 
@@ -362,11 +389,11 @@ npm run dev
 
 ## 安全机制与 V0.1 边界说明
 
-- **严格绑定本地回环地址**：`agent-hub serve` 强制校验监听地址必须为 Loopback IP（`127.0.0.1` 或 `::1`），拒绝绑定 `0.0.0.0` 等公网/局域网地址。
+- **严格绑定本地回环地址**：`hmux serve` 强制校验监听地址必须为 Loopback IP（`127.0.0.1` 或 `::1`），拒绝绑定 `0.0.0.0` 等公网/局域网地址。
 - **原生工具集隔离**：在 ACP `initialize` 阶段显式留空客户端 `fs` 与 `terminal` 能力（仅声明 `elicitation` 的 `form` 与 `url` 能力），确保各 ACP Agent 直接使用其自身原生的文件与终端工具。
-- **纯内存态高性能运行**：V0.1 不引入外部数据库，所有会话树与事件流快照（单会话最多 2,000 条）均保存在内存中，轻量无残留。
-- **零侵入式 Agent 解析**：禁止全盘扫描二进制目录或扫描系统进程表（`ps` / `lsof`）；仅根据 `~/.agent-hub/agents.json` 注册表并在 `PATH` 中解析可执行文件。
-- **`mcp-relay` 纯净输出保障**：所有 `tracing` 日志严格定向至 `stderr`，确保 `agent-hub mcp-relay` 的 `stdout` 仅输出纯净的 MCP JSON-RPC 帧。
+- **纯内存态高性能运行**：V0.1 不引入外部数据库，所有会话树与事件流快照（单会话最多 10,000 条）均保存在内存中，轻量无残留。
+- **零侵入式 Agent 解析**：禁止全盘扫描二进制目录或扫描系统进程表（`ps` / `lsof`）；仅根据 `~/.hmux/agents.json` 注册表并在 `PATH` 中解析可执行文件。
+- **`mcp-relay` 纯净输出保障**：所有 `tracing` 日志严格定向至 `stderr`，确保 `hmux mcp-relay` 的 `stdout` 仅输出纯净的 MCP JSON-RPC 帧。
 
 ---
 

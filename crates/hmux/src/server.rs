@@ -5,7 +5,7 @@ use crate::protocol::{
     AgentUpsertRequest, CreateSessionRequest, ElicitationDecisionRequest, FsBreadcrumb,
     FsBrowseEntry, FsBrowseResponse, FsMkdirRequest, FsRootShortcut, InternalDelegateRequest,
     InternalDelegateStreamItem, LoadHistoricalSessionRequest, PermissionDecisionRequest,
-    ProjectCheckResponse, SendPromptRequest, SetConfigOptionRequest,
+    ProjectCheckResponse, SendPromptRequest, ServerInfoResponse, SetConfigOptionRequest, now_millis,
 };
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket};
@@ -18,20 +18,51 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::sync::Notify;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::{BroadcastStream, UnboundedReceiverStream};
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 #[derive(Clone)]
+pub struct ServerControl {
+    pub bind_addr: String,
+    pub started_at: u64,
+    pub control_token: Option<String>,
+    pub shutdown_notify: Arc<Notify>,
+}
+
+impl Default for ServerControl {
+    fn default() -> Self {
+        Self {
+            bind_addr: "127.0.0.1:0".to_string(),
+            started_at: now_millis(),
+            control_token: None,
+            shutdown_notify: Arc::new(Notify::new()),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct AppState {
     pub manager: Arc<SessionManager>,
+    pub control: ServerControl,
 }
 
 pub fn build_router(manager: Arc<SessionManager>, web_dir: Option<PathBuf>) -> Router {
-    let state = AppState { manager };
+    build_router_with_control(manager, web_dir, ServerControl::default())
+}
+
+pub fn build_router_with_control(
+    manager: Arc<SessionManager>,
+    web_dir: Option<PathBuf>,
+    control: ServerControl,
+) -> Router {
+    let state = AppState { manager, control };
 
     let api = Router::new()
+        .route("/api/server/info", get(get_server_info))
+        .route("/api/server/shutdown", post(shutdown_server))
         .route("/api/agents", get(list_agents).post(create_agent))
         .route("/api/agents/{agent_id}", put(update_agent).delete(delete_agent))
         .route("/api/agents/{agent_id}/history", get(list_agent_history))
@@ -104,6 +135,57 @@ async fn missing_web_ui() -> Html<&'static str> {
 
 fn json_error(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
     (status, Json(json!({ "error": msg.into() })))
+}
+
+async fn get_server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> {
+    let sessions = state.manager.list_sessions().await;
+    let active_sessions = sessions.len();
+    let root_sessions = sessions
+        .iter()
+        .filter(|s| s.parent_tab_id.is_none())
+        .count();
+
+    Json(ServerInfoResponse {
+        service: "hmux".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        pid: std::process::id(),
+        bind_addr: state.control.bind_addr.clone(),
+        started_at: state.control.started_at,
+        active_sessions,
+        root_sessions,
+    })
+}
+
+async fn shutdown_server(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(expected) = state.control.control_token.as_deref() else {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "Server shutdown control token is not enabled",
+        ));
+    };
+
+    let provided = headers
+        .get("X-Hmux-Control-Token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    if provided.is_empty() || provided != expected {
+        return Err(json_error(
+            StatusCode::UNAUTHORIZED,
+            "Invalid or missing X-Hmux-Control-Token header",
+        ));
+    }
+
+    let notify = state.control.shutdown_notify.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        notify.notify_waiters();
+    });
+
+    Ok(Json(json!({ "ok": true })))
 }
 
 fn agent_to_json(a: &AgentDefinition) -> Value {

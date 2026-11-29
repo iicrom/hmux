@@ -1,7 +1,7 @@
-# Hmux (`agent-hub`)
+# Hmux (`hmux`)
 
 <p align="center">
-  <strong>Local ACP Agent Multiplexer & Single-Window Web Workbench</strong>
+  <strong>Local ACP Agent Multiplexer, Terminal TUI & Single-Window Web Workbench</strong>
 </p>
 
 <p align="center">
@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.1.1-indigo" alt="Version 0.1.1" />
+  <img src="https://img.shields.io/badge/version-0.2.0-indigo" alt="Version 0.2.0" />
   <img src="https://img.shields.io/badge/rust-edition%202024-orange" alt="Rust Edition 2024" />
   <img src="https://img.shields.io/badge/ACP-v1%20native-emerald" alt="ACP v1 Native" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License Apache-2.0" />
@@ -17,17 +17,23 @@
 
 ---
 
-**Hmux** (`agent-hub`) is a lightweight, local-first multi-agent multiplexer and single-window web console built on the official Rust **Agent Client Protocol (ACP)** SDK (`agent-client-protocol`).
+**Hmux** (`hmux`) is a lightweight, local-first multi-agent multiplexer featuring a **`tmux`-compatible Terminal User Interface (TUI)** and a **single-window Web Console**, built on the official Rust **Agent Client Protocol (ACP)** SDK (`agent-client-protocol`).
 
-It brings all your locally installed ACP-compatible coding agents—such as **Claude Code**, **Antigravity CLI (`agy`)**, **Codex CLI**, and **OpenCode**—into a unified browser workbench where they can run concurrently, and enables controlled **Sub-Agent Collaboration** through on-demand **Loopback MCP Injection**.
+It brings all your locally installed ACP-compatible coding agents—such as **Claude Code**, **Antigravity CLI (`agy`)**, **Codex CLI**, and **OpenCode**—into a persistent background daemon (`hmux-server`) where multiple TUI clients and browser tabs share live sessions simultaneously, with controlled **Sub-Agent Collaboration** through on-demand **Loopback MCP Injection**.
 
 ---
 
 ## Highlights (v0.1)
 
-- **Single-Binary Dual-Mode Rust Architecture (`agent-hub`)**
-  - `agent-hub serve`: Persistent local daemon that manages ACP child process pools, enforces process-group cleanup, serves the REST/WebSocket control plane, and hosts the static Web UI.
-  - `agent-hub mcp-relay`: Built-in zero-dependency stdio JSON-RPC MCP relay subcommand, dynamically injected into collaboration-enabled root sessions without external wrapper scripts.
+- **Single-Binary `tmux`-Style Client / Server Architecture (`hmux`)**
+  - `hmux` (or `hmux tui`): Launches the interactive Ratatui TUI and automatically spawns a detached background `hmux-server` daemon if none is running. Exiting/detaching the TUI (`q` in Normal mode or `Ctrl+Q`) leaves the daemon and all active ACP sessions running in the background.
+  - `hmux start-server` / `hmux ls` / `hmux kill-server`: Inspect server & session tree status or cleanly stop the background daemon and reap all ACP child process groups.
+  - `hmux serve`: Runs `hmux-server` in the foreground, managing ACP child process pools, serving the REST/WebSocket control plane, and hosting the static Web UI.
+  - `hmux mcp-relay`: Built-in zero-dependency stdio JSON-RPC MCP relay subcommand, dynamically injected into collaboration-enabled root sessions without external wrapper scripts.
+- **`tmux`-Hardened Full-Parity Terminal UI**
+  - **100% Web Feature Parity in Terminal**: Hierarchical session tree, split-screen comparison (auto-stacking vertically on narrow `tmux` panes), streaming Markdown & GFM tables, collapsible thinking blocks with live duration, tool cards with Unified/Split file diffs, inline Permission & Elicitation forms (Form schema validation + URL opener), Global Approval Center, Historical Session browser, Visual Directory Picker, Agent Registry manager, and ACP/Stderr Log Drawer.
+  - **`tmux`-Friendly Keybindings & Dual-Mode Navigation**: Never uses `Ctrl+B` globally. Supports **Input Mode** (full Emacs Readline + Bracketed Paste + `/` slash autocomplete) and **Normal Mode** (`Esc` -> `Tab`/`h/j/k/l`/single-key workbench controls), plus `Ctrl+P` Command Palette and `Alt+<Key>` shortcuts.
+  - **Bounded Single-Pane Mouse Selection & OSC 52 Clipboard**: Mouse dragging inside a chat pane or log drawer clamps strictly to that single pane's inner bounds without bleeding across borders, copying via OSC 52 (with automatic `tmux` DCS passthrough `\x1bPtmux;...`) and native clipboard; press `m` in Normal mode to toggle mouse capture for native `tmux` selection anytime.
 - **Native ACP v1 Full-Lifecycle Engine**
   - Complete support for `initialize`, `session/new`, `session/list`, `session/load`, `session/resume`, `session/delete`, `session/prompt`, `session/update`, and `session/cancel`.
   - **ACP Historical Sessions**: Query historical sessions per agent via `session/list` (with cursor pagination and directory filtering), replay full conversation history into the timeline via `session/load` (or attach without replay via `session/resume`), delete stale history entries via `session/delete`, and sync live session titles via `session_info_update`.
@@ -64,7 +70,7 @@ It brings all your locally installed ACP-compatible coding agents—such as **Cl
                           (Strict Loopback 127.0.0.1)
                                           |
 +-----------------------------------------v-----------------------------------------+
-|                         Hmux Daemon (`agent-hub serve`)                           |
+|                       Hmux Daemon (`hmux serve`)                                |
 |                                                                                   |
 |  +-----------------------------------------------------------------------------+  |
 |  | SessionManager: Session Tree, Token Auth, Pending Approvals & Elicitations  |  |
@@ -82,7 +88,7 @@ It brings all your locally installed ACP-compatible coding agents—such as **Cl
 |     spawns via `session/new`      |           |  `mcp_servers: []` (Zero MCP,     |
 |                 v                 |           |   depth-gated & read-only prompt) |
 |  +-----------------------------+  |           +-----------------------------------+
-|  | `agent-hub mcp-relay`       |  |                             ^
+|  | `hmux mcp-relay`            |  |                             ^
 |  | (stdio MCP Server)          |  |                             |
 |  +--------------+--------------+  |                             |
 +-----------------|-----------------+                             |
@@ -97,12 +103,13 @@ It brings all your locally installed ACP-compatible coding agents—such as **Cl
 hmux/
 ├── Cargo.toml                      # Rust workspace manifest (Edition 2024, Apache-2.0)
 ├── crates/
-│   └── agent-hub/
+│   └── hmux/
 │       ├── Cargo.toml
 │       ├── src/
-│       │   ├── main.rs             # CLI entrypoint (`serve` | `mcp-relay`)
+│       │   ├── main.rs             # CLI (`tui` | `start-server` | `kill-server` | `ls` | `serve` | `mcp-relay`)
 │       │   ├── lib.rs              # Library exports
-│       │   ├── config.rs           # `~/.agent-hub/agents.json` & `.agents/hub.json` loader
+│       │   ├── config.rs           # `~/.hmux/agents.json`, runtime paths & `.agents/hub.json` loader
+│       │   ├── daemon.rs           # Detached `hmux-server` lifecycle (`ensure`, `kill-server`, `ls`)
 │       │   ├── discovery.rs        # PATH executable resolution & system proxy inheritance
 │       │   ├── protocol.rs         # REST/WS payloads, SessionSnapshot & IPC types
 │       │   ├── acp/
@@ -111,9 +118,10 @@ hmux/
 │       │   │   └── process.rs      # Subprocess spawn, process-group isolation & cleanup
 │       │   ├── manager.rs          # SessionManager, cascade cancel, delegation & history
 │       │   ├── server.rs           # Axum REST, WebSocket & internal MCP bridge routes
-│       │   └── mcp_relay.rs        # Stdio JSON-RPC MCP server for sub-agent delegation
+│       │   ├── mcp_relay.rs        # Stdio JSON-RPC MCP server for sub-agent delegation
+│       │   └── tui/                # Ratatui TUI (`tmux`-safe rendering, OSC 52, Emacs Readline, modals)
 │       └── tests/
-│           └── integration_e2e.rs  # End-to-end ACP, permission & MCP delegation tests
+│           └── integration_e2e.rs  # End-to-end ACP, permission, MCP delegation & daemon tests
 └── web/                            # React 19 + TypeScript + Tailwind CSS v4 frontend
     ├── package.json
     └── src/
@@ -145,35 +153,48 @@ npm run build
 cd ..
 ```
 
-This outputs the production frontend bundle to `web/dist`, which `agent-hub serve` automatically detects and serves.
+This outputs the production frontend bundle to `web/dist`, which `hmux serve` automatically detects and serves.
 
-### 2. Build & Start the Hmux Daemon
+### 2. Launch the TUI (or Start/Stop Background Daemon)
 
 ```bash
-cargo run --release -p agent-hub -- serve
+# Launch interactive TUI (automatically starts background hmux-server if needed)
+cargo run --release -p hmux
+
+# Or install/run the `hmux` binary directly:
+hmux                     # Open TUI workbench (default cwd = $PWD)
+hmux -a claude           # Launch TUI and immediately start a `claude` session in $PWD
+hmux ls                  # Show running hmux-server status and active session tree
+hmux kill-server         # Stop background hmux-server and clean up all ACP sessions
+hmux serve               # Run hmux-server in foreground on http://127.0.0.1:4321
 ```
 
 By default, Hmux:
-- Creates `~/.agent-hub/agents.json` with sample agent definitions if it does not exist yet.
+- Creates `~/.hmux/agents.json` with sample agent definitions if it does not exist yet (and stores daemon runtime metadata in `~/.hmux/server.json` & logs in `~/.hmux/hmux-server.log`).
 - Binds strictly to `http://127.0.0.1:4321`.
-- Serves the web console at **[http://127.0.0.1:4321](http://127.0.0.1:4321)**.
+- Serves the web console at **[http://127.0.0.1:4321](http://127.0.0.1:4321)** in sync with all attached TUI clients.
 
 ### CLI Options
 
 ```text
-Usage: agent-hub <COMMAND>
+Usage: hmux [OPTIONS] [COMMAND]
 
 Commands:
-  serve      Start the local agent-hub HTTP/WebSocket daemon and static web UI
-  mcp-relay  Internal stdio MCP relay subcommand injected into collaboration-enabled sessions
+  tui           Launch the interactive TUI (starts background hmux-server if needed)
+  start-server  Start the background hmux-server daemon if not already running
+  kill-server   Stop the running hmux-server daemon and clean up all active ACP sessions
+  ls            Show hmux-server status and active ACP session tree [aliases: status]
+  serve         Run hmux-server in the foreground (hosting REST, WebSocket, and static Web UI)
 ```
 
-Options for `agent-hub serve`:
+Global options (`hmux`, `hmux tui`, `hmux serve`, `hmux ls`, `hmux kill-server`):
 
 | Option | Description | Default |
 | --- | --- | --- |
+| `-a, --agent <ID>` | Immediately create a root session for `<ID>` on TUI launch | None |
+| `-C, --cwd <DIR>` | Initial working directory for TUI / `-a` quick launch | `$PWD` |
 | `--bind <ADDR>` | Override listen address (must be a loopback IP such as `127.0.0.1:4321` or `[::1]:4321`) | Value in `agents.json` (`127.0.0.1:4321`) |
-| `--config <PATH>` | Path to global agent registry JSON file | `~/.agent-hub/agents.json` |
+| `--config <PATH>` | Path to global agent registry JSON file | `~/.hmux/agents.json` |
 | `--web-dir <DIR>` | Directory containing built frontend assets (`index.html`) | Auto-detected (`$HMUX_WEB_DIR` or `./web/dist`) |
 
 ### Frontend Development Mode (Hot Reload)
@@ -182,7 +203,7 @@ If you are iterating on the React UI in `web/`:
 
 ```bash
 # Terminal 1: Start the Rust backend on 127.0.0.1:4321
-cargo run -p agent-hub -- serve
+cargo run -p hmux -- serve
 
 # Terminal 2: Start the Vite dev server with hot module replacement
 cd web
@@ -193,7 +214,7 @@ npm run dev
 
 ## Configuration
 
-### 1. Global Agent Registry (`~/.agent-hub/agents.json`)
+### 1. Global Agent Registry (`~/.hmux/agents.json`)
 
 Loaded on startup (and editable live from the Web Console via the **Agents** configuration modal or `Alt+G`).
 
@@ -255,7 +276,7 @@ Read on demand when creating a root session in `<project_cwd>`. **If this file i
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `enabled` | `boolean` | `false` | Enables dynamic Loopback MCP injection (`agent-hub mcp-relay`) for root sessions (`depth == 0`) in this project. |
+| `enabled` | `boolean` | `false` | Enables dynamic Loopback MCP injection (`hmux mcp-relay`) for root sessions (`depth == 0`) in this project. |
 | `allowedSubAgents` | `string[] \| null` | `null` (all except self) | Whitelist of agent IDs that can be delegated to. An empty array `[]` blocks all delegation. Omitting the field allows any registered agent not currently in the call stack. |
 | `maxDepth` | `u8` | `1` | Maximum delegation depth. Clamped to `min(val, 1)` in v0.1 so sub-agents can never spawn further sub-agents. |
 | `maxFanOut` | `usize` | `3` | Maximum number of concurrent active child sessions under a single root session. |
@@ -265,7 +286,7 @@ Read on demand when creating a root session in `<project_cwd>`. **If this file i
 
 ## Built-in Loopback MCP Tools
 
-When collaboration is enabled for a root session, Hmux injects the `agent-hub` stdio MCP server exposing two tools to the primary agent:
+When collaboration is enabled for a root session, Hmux injects the `hmux` stdio MCP server exposing two tools to the primary agent:
 
 1. **`list_agents`**
    - **Arguments**: `{}`
@@ -281,7 +302,13 @@ When collaboration is enabled for a root session, Hmux injects the `agent-hub` s
 
 ## Keyboard Shortcuts
 
-### Global Workbench Shortcuts
+### TUI Workbench Shortcuts (`tmux`-Safe, Zero `Ctrl+B` Conflict)
+
+- **Global**: `Ctrl+P` Command Palette · `Ctrl+Q` Detach TUI (keeps `hmux-server` alive) · `Alt+N/H/G/S/A/L/B/T` Quick toggles
+- **Input Mode**: Full Emacs Readline + Bracketed Paste · `Enter` Send · `Shift+Enter` / `Ctrl+J` Newline · `Esc` Enter Normal Mode
+- **Normal Mode**: `i` / `Enter` Focus Input · `Tab` / `Shift+Tab` Cycle Focus · `j`/`k` Scroll/Select · `o` Collapse/Expand Card · `n` New Session · `H` History · `s` Split · `S` Swap Panes · `a` Approval Center · `g` Agents Config · `l` Log Drawer · `b` Sidebar · `t` Theme · `m` Toggle Mouse Capture · `y` Copy · `K` / `Ctrl+C` Cancel Turn · `x` Close Session · `q` Detach TUI
+
+### Web Global Workbench Shortcuts
 
 > Outside text inputs, use `Alt+<Key>` (or `Alt+Shift+<Key>` anywhere, including while focused inside an input).
 
@@ -359,11 +386,11 @@ Broadcasts real-time JSON envelopes to all connected browser clients:
 
 ## Security & V0.1 Design Boundaries
 
-- **Strict Loopback Binding**: `agent-hub serve` refuses to start if `--bind` or `agents.json` specifies a non-loopback IP address (such as `0.0.0.0`).
+- **Strict Loopback Binding**: `hmux serve` refuses to start if `--bind` or `agents.json` specifies a non-loopback IP address (such as `0.0.0.0`).
 - **Native Agent Tooling Isolation**: During ACP `initialize`, Hmux intentionally omits client `fs` and `terminal` capabilities (declaring only `elicitation` form & URL capabilities) so each agent uses its own native file and terminal tools.
-- **In-Memory Session State**: All session trees and event buffers (up to 2,000 events per tab) live purely in memory for fast, zero-database operation.
-- **No Unsolicited Host Scanning**: Hmux never scans arbitrary disk directories or process tables (`ps` / `lsof`) to discover agents. Only agents explicitly listed in `~/.agent-hub/agents.json` are resolved against `PATH`.
-- **Pure JSON-RPC Stdout in `mcp-relay`**: All `tracing` logs are strictly directed to `stderr`, guaranteeing zero `stdout` corruption when `agent-hub mcp-relay` communicates over stdio.
+- **In-Memory Session State**: All session trees and event buffers (up to 10,000 events per tab) live purely in memory for fast, zero-database operation.
+- **No Unsolicited Host Scanning**: Hmux never scans arbitrary disk directories or process tables (`ps` / `lsof`) to discover agents. Only agents explicitly listed in `~/.hmux/agents.json` are resolved against `PATH`.
+- **Pure JSON-RPC Stdout in `mcp-relay`**: All `tracing` logs are strictly directed to `stderr`, guaranteeing zero `stdout` corruption when `hmux mcp-relay` communicates over stdio.
 
 ---
 

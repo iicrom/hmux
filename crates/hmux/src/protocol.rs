@@ -337,3 +337,26 @@ pub struct FsMkdirRequest {
     pub parent_path: PathBuf,
     pub name: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerInfoResponse {
+    pub service: String,
+    pub version: String,
+    pub pid: u32,
+    pub bind_addr: String,
+    pub started_at: u64,
+    pub active_sessions: usize,
+    pub root_sessions: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerRuntimeInfo {
+    pub pid: u32,
+    pub bind_addr: String,
+    pub http_base_url: String,
+    pub ws_url: String,
+    pub control_token: String,
+    pub config_path: PathBuf,
+    pub started_at: u64,
+    pub version: String,
+}

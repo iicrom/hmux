@@ -302,7 +302,7 @@ export const AgentsConfigModal: React.FC = () => {
               </h2>
               <p className="text-[11px] text-[var(--text-muted)]">
                 新增、编辑或移除本地 ACP 编程 Agent，配置将实时写入{" "}
-                <code className="font-mono">~/.agent-hub/agents.json</code>
+                <code className="font-mono">~/.hmux/agents.json</code>
               </p>
             </div>
           </div>

@@ -1,7 +1,7 @@
-use agent_hub::config::{AgentDefinition, HubConfig};
-use agent_hub::manager::SessionManager;
-use agent_hub::protocol::WsEnvelope;
-use agent_hub::server::build_router;
+use hmux::config::{AgentDefinition, HubConfig};
+use hmux::manager::SessionManager;
+use hmux::protocol::WsEnvelope;
+use hmux::server::build_router;
 use futures::StreamExt;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -666,7 +666,7 @@ async fn start_test_server(
     let base_url = format!("http://{addr}");
     let manager = SessionManager::new(cfg, format!("{base_url}/internal/mcp"));
     manager
-        .set_relay_executable(Some(PathBuf::from(env!("CARGO_BIN_EXE_agent-hub"))))
+        .set_relay_executable(Some(PathBuf::from(env!("CARGO_BIN_EXE_hmux"))))
         .await;
     let app = build_router(manager.clone(), None);
     let handle = tokio::spawn(async move {
@@ -809,11 +809,11 @@ async fn phase2_and_3_acp_lifecycle_permissions_cancel_and_no_orphans() {
             && let tokio_tungstenite::tungstenite::Message::Text(txt) = msg
         {
             let env: WsEnvelope = serde_json::from_str(&txt).unwrap();
-            if env.tab_id == tab1 && matches!(env.event_type, agent_hub::protocol::WsEventType::AgentStderr) {
+            if env.tab_id == tab1 && matches!(env.event_type, hmux::protocol::WsEventType::AgentStderr) {
                 saw_stderr_tab1 = true;
             }
             if env.tab_id == tab1
-                && matches!(env.event_type, agent_hub::protocol::WsEventType::PermissionRequested)
+                && matches!(env.event_type, hmux::protocol::WsEventType::PermissionRequested)
             {
                 perm_request_id = env.payload["request_id"].as_str().map(str::to_string);
                 break;
@@ -848,7 +848,7 @@ async fn phase2_and_3_acp_lifecycle_permissions_cancel_and_no_orphans() {
         if let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_millis(500), ws.next()).await
             && let tokio_tungstenite::tungstenite::Message::Text(txt) = msg
             && let Ok(env) = serde_json::from_str::<WsEnvelope>(&txt)
-            && matches!(env.event_type, agent_hub::protocol::WsEventType::SessionStatus)
+            && matches!(env.event_type, hmux::protocol::WsEventType::SessionStatus)
             && env.payload["status"] == json!("idle")
         {
             if env.tab_id == tab1 {
@@ -966,7 +966,7 @@ async fn phase4_collaboration_mcp_relay_and_anti_recursion() {
     let root_tab_id = root["tab_id"].as_str().unwrap().to_string();
     assert_eq!(root["collaboration_enabled"], json!(true));
 
-    // Trigger DELEGATE_MCP which runs real `agent-hub mcp-relay` over stdio
+    // Trigger DELEGATE_MCP which runs real `hmux mcp-relay` over stdio
     let prompt_resp = client
         .post(format!("{base_url}/api/sessions/{root_tab_id}/prompt"))
         .json(&json!({ "text": "DELEGATE_MCP" }))
@@ -1049,8 +1049,8 @@ async fn phase4_collaboration_mcp_relay_and_anti_recursion() {
     assert!(ws_joined.contains("delegate_task"));
     assert!(ws_joined.contains("[codex] echo:"));
 
-    // Layer-1 Anti-Recursion: run real `agent-hub mcp-relay` with depth=1, max_depth=1
-    let mut relay_child = Command::new(env!("CARGO_BIN_EXE_agent-hub"))
+    // Layer-1 Anti-Recursion: run real `hmux mcp-relay` with depth=1, max_depth=1
+    let mut relay_child = Command::new(env!("CARGO_BIN_EXE_hmux"))
         .arg("mcp-relay")
         .env("AGENT_HUB_INTERNAL_URL", format!("{base_url}/internal/mcp"))
         .env("AGENT_HUB_SESSION_TOKEN", &child_token)
@@ -1453,7 +1453,7 @@ async fn agent_crud_persistence_fs_browse_and_context_window() {
     assert_eq!(created["installed"], true);
 
     // Verify persisted to agents.json
-    let persisted_cfg = agent_hub::config::load_or_create_global_config(&cfg_path).unwrap();
+    let persisted_cfg = hmux::config::load_or_create_global_config(&cfg_path).unwrap();
     assert_eq!(persisted_cfg.agents.len(), 1);
     assert_eq!(persisted_cfg.agents[0].context_window, Some(128000));
 
@@ -1569,7 +1569,7 @@ async fn agent_crud_persistence_fs_browse_and_context_window() {
         .await
         .unwrap();
     assert_eq!(del_res.status(), reqwest::StatusCode::OK);
-    let persisted_after = agent_hub::config::load_or_create_global_config(&cfg_path).unwrap();
+    let persisted_after = hmux::config::load_or_create_global_config(&cfg_path).unwrap();
     assert!(persisted_after.agents.is_empty());
 
     manager.shutdown_all().await;
@@ -1840,7 +1840,7 @@ async fn acp_elicitation_form_url_decline_and_cancel_roundtrip() {
             && env.tab_id == tab_id
             && matches!(
                 env.event_type,
-                agent_hub::protocol::WsEventType::ElicitationRequested
+                hmux::protocol::WsEventType::ElicitationRequested
             )
         {
             assert_eq!(env.payload["mode"], "form");
@@ -1897,14 +1897,14 @@ async fn acp_elicitation_form_url_decline_and_cancel_roundtrip() {
         {
             if matches!(
                 env.event_type,
-                agent_hub::protocol::WsEventType::ElicitationResolved
+                hmux::protocol::WsEventType::ElicitationResolved
             ) && env.payload["request_id"] == form_req_id
             {
                 saw_form_resolved = true;
             }
             if matches!(
                 env.event_type,
-                agent_hub::protocol::WsEventType::SessionStatus
+                hmux::protocol::WsEventType::SessionStatus
             ) && env.payload["status"] == "idle"
             {
                 saw_idle = true;
@@ -1931,7 +1931,7 @@ async fn acp_elicitation_form_url_decline_and_cancel_roundtrip() {
             && env.tab_id == tab_id
             && matches!(
                 env.event_type,
-                agent_hub::protocol::WsEventType::ElicitationRequested
+                hmux::protocol::WsEventType::ElicitationRequested
             )
         {
             decline_req_id = env.payload["request_id"].as_str().map(str::to_string);
@@ -1957,7 +1957,7 @@ async fn acp_elicitation_form_url_decline_and_cancel_roundtrip() {
             && env.tab_id == tab_id
             && matches!(
                 env.event_type,
-                agent_hub::protocol::WsEventType::SessionStatus
+                hmux::protocol::WsEventType::SessionStatus
             )
             && env.payload["status"] == "idle"
         {
@@ -1985,7 +1985,7 @@ async fn acp_elicitation_form_url_decline_and_cancel_roundtrip() {
             && env.tab_id == tab_id
             && matches!(
                 env.event_type,
-                agent_hub::protocol::WsEventType::ElicitationRequested
+                hmux::protocol::WsEventType::ElicitationRequested
             )
         {
             assert_eq!(env.payload["mode"], "url");
@@ -2017,14 +2017,14 @@ async fn acp_elicitation_form_url_decline_and_cancel_roundtrip() {
         {
             if matches!(
                 env.event_type,
-                agent_hub::protocol::WsEventType::ElicitationCompleted
+                hmux::protocol::WsEventType::ElicitationCompleted
             ) && env.payload["elicitationId"] == "elic-oauth-1"
             {
                 saw_completed_notif = true;
             }
             if matches!(
                 env.event_type,
-                agent_hub::protocol::WsEventType::SessionStatus
+                hmux::protocol::WsEventType::SessionStatus
             ) && env.payload["status"] == "idle"
             {
                 saw_url_idle = true;
@@ -2051,7 +2051,7 @@ async fn acp_elicitation_form_url_decline_and_cancel_roundtrip() {
             && env.tab_id == tab_id
             && matches!(
                 env.event_type,
-                agent_hub::protocol::WsEventType::ElicitationRequested
+                hmux::protocol::WsEventType::ElicitationRequested
             )
         {
             pending_cancel_id = env.payload["request_id"].as_str().map(str::to_string);
@@ -2076,7 +2076,7 @@ async fn acp_elicitation_form_url_decline_and_cancel_roundtrip() {
             && env.tab_id == tab_id
             && matches!(
                 env.event_type,
-                agent_hub::protocol::WsEventType::SessionStatus
+                hmux::protocol::WsEventType::SessionStatus
             )
             && env.payload["status"] == "idle"
         {
@@ -2297,7 +2297,7 @@ async fn acp_historical_sessions_list_load_resume_delete_and_no_orphans() {
     assert!(
         matches!(
             loaded_events[0].event_type,
-            agent_hub::protocol::WsEventType::SessionCreated
+            hmux::protocol::WsEventType::SessionCreated
         ),
         "SessionCreated must precede all replayed session/load updates"
     );
@@ -2436,4 +2436,117 @@ async fn acp_historical_sessions_list_load_resume_delete_and_no_orphans() {
     }
 
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn daemon_start_ls_and_kill_server_lifecycle() {
+    let temp = TempDir::new().unwrap();
+    let cfg_dir = temp.path().join("hmux_runtime");
+    let log_dir = temp.path().join("mock_logs");
+    let proj_dir = temp.path().join("proj");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    let script = write_mock_agent_script(temp.path());
+    let cfg_path = cfg_dir.join("agents.json");
+
+    let cfg = HubConfig {
+        bind: "127.0.0.1:0".to_string(),
+        agents: vec![AgentDefinition {
+            id: "claude".to_string(),
+            name: "Claude Code".to_string(),
+            description: "Mock daemon agent".to_string(),
+            command: "python3".to_string(),
+            args: vec![script.display().to_string()],
+            env: HashMap::from([
+                ("MOCK_LOG_DIR".to_string(), log_dir.display().to_string()),
+                ("MOCK_AGENT_TAG".to_string(), "daemon_claude".to_string()),
+            ]),
+            context_window: Some(200_000),
+        }],
+    };
+    hmux::config::save_global_config(&cfg_path, &cfg).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_hmux");
+
+    // 1. Start detached background daemon via `hmux start-server`
+    let start_out = Command::new(bin)
+        .arg("start-server")
+        .arg("--config")
+        .arg(&cfg_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        start_out.status.success(),
+        "start-server failed: stderr={}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let start_stdout = String::from_utf8_lossy(&start_out.stdout);
+    assert!(
+        start_stdout.contains("hmux-server running"),
+        "Unexpected start-server output: {start_stdout}"
+    );
+
+    let state_path = hmux::config::server_state_path(&cfg_path);
+    assert!(state_path.exists(), "server.json should exist");
+    let runtime: hmux::protocol::ServerRuntimeInfo =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert!(is_pid_alive(runtime.pid as i32));
+
+    // 2. Create a live ACP session via HTTP REST API against the daemon
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let create_res = client
+        .post(format!("{}/api/sessions", runtime.http_base_url))
+        .json(&json!({ "agent_id": "claude", "cwd": proj_dir }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), reqwest::StatusCode::CREATED);
+
+    // 3. Query active session tree via `hmux ls`
+    let ls_out = Command::new(bin)
+        .arg("ls")
+        .arg("--config")
+        .arg(&cfg_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(ls_out.status.success());
+    let ls_stdout = String::from_utf8_lossy(&ls_out.stdout);
+    assert!(
+        ls_stdout.contains("sessions=1") && ls_stdout.contains("Claude Code"),
+        "Unexpected ls output: {ls_stdout}"
+    );
+
+    // 4. Stop background daemon via `hmux kill-server` and verify cascading cleanup
+    let kill_out = Command::new(bin)
+        .arg("kill-server")
+        .arg("--config")
+        .arg(&cfg_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        kill_out.status.success(),
+        "kill-server failed: stderr={}",
+        String::from_utf8_lossy(&kill_out.stderr)
+    );
+    let kill_stdout = String::from_utf8_lossy(&kill_out.stdout);
+    assert!(
+        kill_stdout.contains("hmux-server stopped"),
+        "Unexpected kill-server output: {kill_stdout}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!state_path.exists(), "server.json should be removed");
+    assert!(
+        !is_pid_alive(runtime.pid as i32),
+        "Daemon process {} still alive",
+        runtime.pid
+    );
+    for pid in read_recorded_pids(&log_dir) {
+        assert!(!is_pid_alive(pid), "Orphan mock agent process {pid} still alive!");
+    }
 }

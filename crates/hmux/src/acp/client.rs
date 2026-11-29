@@ -278,7 +278,7 @@ pub async fn start_acp_session(
 
         let conn_res = Client
             .v1()
-            .name("agent-hub")
+            .name("hmux")
             .on_receive_notification(
                 async move |notif: CompleteElicitationNotification, _cx| {
                     cb_elicit_done.on_elicitation_complete(&tab_elicit_done, &notif);
@@ -647,7 +647,7 @@ pub async fn query_acp_agent_sessions(
         let mut tx_opt = Some(res_tx);
         let _ = Client
             .v1()
-            .name("agent-hub")
+            .name("hmux")
             .on_receive_notification(
                 async move |_msg: UntypedMessage, _cx| Ok(()),
                 agent_client_protocol::on_receive_notification!(),
@@ -722,7 +722,7 @@ pub async fn delete_acp_agent_session(
         let mut tx_opt = Some(res_tx);
         let _ = Client
             .v1()
-            .name("agent-hub")
+            .name("hmux")
             .on_receive_notification(
                 async move |_msg: UntypedMessage, _cx| Ok(()),
                 agent_client_protocol::on_receive_notification!(),
@@ -786,7 +786,7 @@ pub async fn delete_acp_agent_session(
 }
 
 /// Build `mcp_servers` for ACP `session/new` / `session/load` / `session/resume` according to Scheme A:
-/// Only inject `agent-hub mcp-relay` when `depth == 0` AND `collaboration_enabled == true`.
+/// Only inject `hmux mcp-relay` when `depth == 0` AND `collaboration_enabled == true`.
 /// Sub-agents (`depth > 0`) and ordinary projects receive an empty list.
 pub fn build_mcp_servers(params: &SessionLaunchParams) -> Result<Vec<McpServer>> {
     if params.depth > 0 || !params.collaboration_enabled {
@@ -798,7 +798,7 @@ pub fn build_mcp_servers(params: &SessionLaunchParams) -> Result<Vec<McpServer>>
         None => std::env::current_exe()?,
     };
 
-    let server = McpServerStdio::new("agent-hub", exe)
+    let server = McpServerStdio::new("hmux", exe)
         .args(vec!["mcp-relay".to_string()])
         .env(vec![
             EnvVariable::new("AGENT_HUB_INTERNAL_URL", &params.internal_mcp_url),

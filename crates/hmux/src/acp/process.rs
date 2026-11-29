@@ -51,7 +51,7 @@ where
     let mut child = cmd.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             anyhow::anyhow!(
-                "Executable '{}' not found in PATH for agent '{}'. Please check ~/.agent-hub/agents.json and your PATH.",
+                "Executable '{}' not found in PATH for agent '{}'. Please check ~/.hmux/agents.json and your PATH.",
                 spec.command,
                 spec.agent_id
             )

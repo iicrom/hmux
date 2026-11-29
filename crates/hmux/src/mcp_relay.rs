@@ -188,7 +188,7 @@ pub async fn run_mcp_relay() -> Result<()> {
                             }
                         },
                         "serverInfo": {
-                            "name": "agent-hub",
+                            "name": "hmux",
                             "version": env!("CARGO_PKG_VERSION")
                         }
                     }),
