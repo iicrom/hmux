@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from "react";
-import { useHub } from "../store/hubStore";
+import React, { memo, useMemo, useState } from "react";
+import { useHubActions, useHubSelector } from "../store/hubStore";
 import type {
   ActiveUrlElicitation,
   ElicitationArrayProperty,
@@ -89,14 +89,23 @@ function buildInitialDraft(
   return draft;
 }
 
-export const ElicitationRequestCard: React.FC<{
+const EMPTY_ELICITATIONS: ElicitationRequestPayload[] = [];
+const EMPTY_URL_ELICITATIONS: ActiveUrlElicitation[] = [];
+
+export const ElicitationRequestCard = memo(function ElicitationRequestCard({
+  tabId,
+  request,
+  queueIndex = 1,
+  queueTotal = 1,
+  compact = false,
+}: {
   tabId: string;
   request: ElicitationRequestPayload;
   queueIndex?: number;
   queueTotal?: number;
   compact?: boolean;
-}> = ({ tabId, request, queueIndex = 1, queueTotal = 1, compact = false }) => {
-  const { resolveElicitation } = useHub();
+}) {
+  const resolveElicitation = useHubActions().resolveElicitation;
 
   const schema = request.requestedSchema;
   const properties = useMemo(
@@ -854,12 +863,15 @@ export const ElicitationRequestCard: React.FC<{
       )}
     </div>
   );
-};
+});
+ElicitationRequestCard.displayName = "ElicitationRequestCard";
 
-export const ElicitationBar: React.FC<{ tabId: string }> = ({ tabId }) => {
-  const { state, dismissUrlElicitation } = useHub();
-  const queue: ElicitationRequestPayload[] = state.pendingElicitations[tabId] ?? [];
-  const activeUrls: ActiveUrlElicitation[] = state.activeUrlElicitations[tabId] ?? [];
+export const ElicitationBar = memo(function ElicitationBar({ tabId }: { tabId: string }) {
+  const dismissUrlElicitation = useHubActions().dismissUrlElicitation;
+  const queue = useHubSelector((s) => s.pendingElicitations[tabId] ?? EMPTY_ELICITATIONS);
+  const activeUrls = useHubSelector(
+    (s) => s.activeUrlElicitations[tabId] ?? EMPTY_URL_ELICITATIONS
+  );
 
   if (queue.length === 0 && activeUrls.length === 0) return null;
 
@@ -912,4 +924,5 @@ export const ElicitationBar: React.FC<{ tabId: string }> = ({ tabId }) => {
       )}
     </>
   );
-};
+});
+ElicitationBar.displayName = "ElicitationBar";

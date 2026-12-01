@@ -1,5 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import { useHub } from "../store/hubStore";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  shallowEqual,
+  useHubActions,
+  useHubSelector,
+  useHubStore,
+  type HubState,
+} from "../store/hubStore";
+import type { DebugLogEntry, SessionSnapshot } from "../types/protocol";
 import {
   IconCheck,
   IconChevronDown,
@@ -10,8 +17,67 @@ import {
   IconX,
 } from "./Icons";
 
-export const LogDrawer: React.FC = () => {
-  const { state, setDrawerOpen, setDrawerHeight, clearLogs } = useHub();
+const EMPTY_LOGS: DebugLogEntry[] = [];
+const EMPTY_ORDER: string[] = [];
+const EMPTY_SESSIONS: Record<string, SessionSnapshot> = {};
+
+// Serialised `raw` payloads are cached per log entry object so typing in the
+// search box (or appending new rows) never re-stringifies the up-to-1000 history.
+const rawStringCache = new WeakMap<object, string>();
+function getRawHaystack(raw: unknown): string {
+  if (typeof raw === "string") return raw.toLowerCase();
+  if (raw && typeof raw === "object") {
+    const cached = rawStringCache.get(raw as object);
+    if (cached !== undefined) return cached;
+    const str = (JSON.stringify(raw) ?? "").toLowerCase();
+    rawStringCache.set(raw as object, str);
+    return str;
+  }
+  return (JSON.stringify(raw) ?? "").toLowerCase();
+}
+
+interface DrawerMeta {
+  drawerOpen: boolean;
+  drawerHeight: number;
+  focusedPane: HubState["focusedPane"];
+  splitMode: boolean;
+  secondaryTabId: string | null;
+  activeTabId: string | null;
+  sessionOrder: string[];
+  sessions: Record<string, SessionSnapshot>;
+}
+
+const selectDrawer = (s: HubState): DrawerMeta => {
+  if (!s.drawerOpen) {
+    // Closed: don't carry the session map / order through the subscription.
+    return {
+      drawerOpen: false,
+      drawerHeight: s.drawerHeight,
+      focusedPane: s.focusedPane,
+      splitMode: s.splitMode,
+      secondaryTabId: s.secondaryTabId,
+      activeTabId: s.activeTabId,
+      sessionOrder: EMPTY_ORDER,
+      sessions: EMPTY_SESSIONS,
+    };
+  }
+  return {
+    drawerOpen: true,
+    drawerHeight: s.drawerHeight,
+    focusedPane: s.focusedPane,
+    splitMode: s.splitMode,
+    secondaryTabId: s.secondaryTabId,
+    activeTabId: s.activeTabId,
+    sessionOrder: s.sessionOrder,
+    sessions: s.sessions,
+  };
+};
+
+const LogDrawerInner: React.FC = () => {
+  const meta = useHubSelector(selectDrawer, shallowEqual);
+  const { setDrawerOpen, setDrawerHeight, clearLogs } = useHubActions();
+  const store = useHubStore();
+
   const [filter, setFilter] = useState<"all" | "acp" | "stderr">("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedTabOverride, setSelectedTabOverride] = useState<string | null>(null);
@@ -22,51 +88,86 @@ export const LogDrawer: React.FC = () => {
 
   // Default to the currently focused pane's tabId unless overridden
   const defaultTabId =
-    state.focusedPane === "secondary" && state.splitMode && state.secondaryTabId
-      ? state.secondaryTabId
-      : state.activeTabId;
+    meta.focusedPane === "secondary" && meta.splitMode && meta.secondaryTabId
+      ? meta.secondaryTabId
+      : meta.activeTabId;
 
   const effectiveTabId =
-    selectedTabOverride && state.sessions[selectedTabOverride]
+    selectedTabOverride && meta.sessions[selectedTabOverride]
       ? selectedTabOverride
       : defaultTabId;
 
-  const logs = useMemo(
-    () => (effectiveTabId ? (state.logs[effectiveTabId] ?? []) : []),
-    [effectiveTabId, state.logs]
+  // Subscribe only to the active tab's log slice: high-frequency appends to other
+  // tabs (or unrelated store updates) keep the same array reference and bail out.
+  const getLogsSnapshot = useCallback(() => {
+    if (!effectiveTabId) return EMPTY_LOGS;
+    return store.getState().logs[effectiveTabId] ?? EMPTY_LOGS;
+  }, [store, effectiveTabId]);
+
+  const logs = React.useSyncExternalStore(
+    store.subscribe,
+    getLogsSnapshot,
+    getLogsSnapshot
   );
 
   const filtered = useMemo(() => {
+    if (!meta.drawerOpen) return EMPTY_LOGS;
     const q = searchQuery.trim().toLowerCase();
     return logs.filter((entry) => {
       if (filter !== "all" && entry.category !== filter) return false;
       if (!q) return true;
       return (
-        entry.summary.toLowerCase().includes(q) ||
-        JSON.stringify(entry.raw).toLowerCase().includes(q)
+        entry.summary.toLowerCase().includes(q) || getRawHaystack(entry.raw).includes(q)
       );
     });
-  }, [logs, filter, searchQuery]);
+  }, [logs, filter, searchQuery, meta.drawerOpen]);
+
+  const stderrCount = useMemo(
+    () => logs.filter((entry) => entry.category === "stderr").length,
+    [logs]
+  );
 
   useEffect(() => {
-    if (state.drawerOpen && autoScroll && listRef.current) {
-      listRef.current.scrollTop = listRef.current.scrollHeight;
-    }
-  }, [filtered.length, state.drawerOpen, autoScroll]);
+    if (!meta.drawerOpen || !autoScroll) return;
+    const el = listRef.current;
+    if (!el) return;
+    let rafId: number | null = requestAnimationFrame(() => {
+      rafId = null;
+      el.scrollTop = el.scrollHeight;
+    });
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [filtered.length, meta.drawerOpen, autoScroll]);
 
+  // Drawer resize: rAF-mutate the list height during drag, commit once on mouseup.
   const startResize = (e: React.MouseEvent) => {
     e.preventDefault();
     const startY = e.clientY;
-    const startHeight = state.drawerHeight;
+    const startHeight = meta.drawerHeight;
+    let rafId: number | null = null;
+    let latest = startHeight;
+
+    const apply = () => {
+      rafId = null;
+      const el = listRef.current;
+      if (el) el.style.height = `${latest}px`;
+    };
 
     const onMouseMove = (moveEvent: MouseEvent) => {
       const delta = startY - moveEvent.clientY;
-      setDrawerHeight(startHeight + delta);
+      latest = Math.max(150, Math.min(560, Math.round(startHeight + delta)));
+      if (rafId === null) rafId = requestAnimationFrame(apply);
     };
 
     const onMouseUp = () => {
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", onMouseUp);
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      setDrawerHeight(latest);
     };
 
     window.addEventListener("mousemove", onMouseMove);
@@ -84,12 +185,10 @@ export const LogDrawer: React.FC = () => {
     }
   };
 
-  const stderrCount = logs.filter((l) => l.category === "stderr").length;
-
   return (
     <div className="hmux-panel relative shrink-0 border-t select-none">
       {/* Top Resize Drag Handle when open */}
-      {state.drawerOpen && (
+      {meta.drawerOpen && (
         <div
           onMouseDown={startResize}
           className="absolute -top-1 right-0 left-0 z-20 h-1.5 cursor-row-resize transition-colors hover:bg-indigo-500/60"
@@ -102,10 +201,10 @@ export const LogDrawer: React.FC = () => {
         <div className="flex items-center gap-2.5">
           <button
             type="button"
-            onClick={() => setDrawerOpen(!state.drawerOpen)}
+            onClick={() => setDrawerOpen(!meta.drawerOpen)}
             className="flex items-center gap-1.5 font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
           >
-            {state.drawerOpen ? (
+            {meta.drawerOpen ? (
               <IconChevronDown size={14} />
             ) : (
               <IconChevronRight size={14} />
@@ -125,14 +224,14 @@ export const LogDrawer: React.FC = () => {
           )}
 
           {/* Session selector inside drawer */}
-          {state.drawerOpen && state.sessionOrder.length > 1 && (
+          {meta.drawerOpen && meta.sessionOrder.length > 1 && (
             <select
               value={effectiveTabId ?? ""}
               onChange={(e) => setSelectedTabOverride(e.target.value || null)}
               className="hmux-input rounded-md border px-2 py-0.5 text-[11px]"
             >
-              {state.sessionOrder.map((id) => {
-                const s = state.sessions[id];
+              {meta.sessionOrder.map((id) => {
+                const s = meta.sessions[id];
                 if (!s) return null;
                 return (
                   <option key={id} value={id}>
@@ -145,7 +244,7 @@ export const LogDrawer: React.FC = () => {
           )}
         </div>
 
-        {state.drawerOpen && (
+        {meta.drawerOpen && (
           <div className="flex flex-wrap items-center gap-2">
             {/* Search input */}
             <div className="relative">
@@ -215,10 +314,10 @@ export const LogDrawer: React.FC = () => {
       </div>
 
       {/* Drawer Content */}
-      {state.drawerOpen && (
+      {meta.drawerOpen && (
         <div
           ref={listRef}
-          style={{ height: `${state.drawerHeight}px` }}
+          style={{ height: `${meta.drawerHeight}px` }}
           className="overflow-y-auto overscroll-contain border-t border-[var(--border-subtle)] bg-[var(--bg-code)] px-4 py-2 font-mono text-[11px] text-slate-300 select-text"
         >
           {filtered.length === 0 ? (
@@ -229,7 +328,7 @@ export const LogDrawer: React.FC = () => {
             filtered.map((entry) => (
               <details
                 key={entry.id}
-                className="group border-b border-slate-800/80 py-1.5"
+                className="hmux-log-row group border-b border-slate-800/80 py-1.5"
               >
                 <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-slate-300 hover:text-white">
                   <div className="flex min-w-0 items-center gap-2">
@@ -283,3 +382,5 @@ export const LogDrawer: React.FC = () => {
     </div>
   );
 };
+
+export const LogDrawer = React.memo(LogDrawerInner);

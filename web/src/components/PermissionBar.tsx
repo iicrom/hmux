@@ -1,15 +1,17 @@
-import React, { useState } from "react";
-import { useHub } from "../store/hubStore";
+import { memo, useState } from "react";
+import { useHubActions, useHubSelector } from "../store/hubStore";
 import type { PermissionOption, PermissionRequestPayload } from "../types/protocol";
 import { IconChevronDown, IconChevronRight, IconShieldAlert } from "./Icons";
 
-export const PermissionBar: React.FC<{ tabId: string }> = ({ tabId }) => {
-  const { state, resolvePermission } = useHub();
+const EMPTY_PERMISSIONS: PermissionRequestPayload[] = [];
+
+export const PermissionBar = memo(function PermissionBar({ tabId }: { tabId: string }) {
+  const resolvePermission = useHubActions().resolvePermission;
   const [submitting, setSubmitting] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const queue: PermissionRequestPayload[] = state.pendingPermissions[tabId] ?? [];
+  const queue = useHubSelector((s) => s.pendingPermissions[tabId] ?? EMPTY_PERMISSIONS);
   if (queue.length === 0) return null;
 
   const current = queue[0];
@@ -158,4 +160,5 @@ export const PermissionBar: React.FC<{ tabId: string }> = ({ tabId }) => {
       )}
     </div>
   );
-};
+});
+PermissionBar.displayName = "PermissionBar";

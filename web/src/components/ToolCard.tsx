@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from "react";
-import { useHub } from "../store/hubStore";
+import React, { memo, useMemo, useState } from "react";
+import { useHubActions, useHubSelector } from "../store/hubStore";
 import type { SessionSnapshot, ToolCallData } from "../types/protocol";
 import {
   IconCheck,
@@ -163,22 +163,22 @@ function DiffBlock({
   );
 }
 
-/**
- * Try to extract delegation info (sub_session_id, agent_id, prompt, final_response)
- * from a tool call if it is a Loopback MCP `delegate_task` call.
- */
-function parseDelegationDetails(
-  tool: ToolCallData,
-  parentSession: SessionSnapshot | undefined,
-  sessions: Record<string, SessionSnapshot>
-): {
+interface DelegationStaticInfo {
   isDelegation: boolean;
   targetAgentId?: string;
   delegatedPrompt?: string;
   subSessionId?: string;
   finalResponse?: string;
-  matchedChild?: SessionSnapshot;
-} {
+}
+
+/**
+ * Extract delegation info (sub_session_id, agent_id, prompt, final_response)
+ * from a tool call if it is a Loopback MCP `delegate_task` call.
+ *
+ * Intentionally depends on `tool` ONLY (never on `state.sessions`) so that
+ * unrelated session/store mutations never trigger a re-parse of the JSON.
+ */
+function parseDelegationStatic(tool: ToolCallData): DelegationStaticInfo {
   const titleLower = (tool.title ?? "").toLowerCase();
   const nameLower = (tool.name ?? "").toLowerCase();
   let isDelegation =
@@ -203,7 +203,6 @@ function parseDelegationDetails(
     }
   }
 
-  // Also check content text or rawOutput for {"sub_session_id": "...", "final_response": "..."}
   const inspectResultJson = (val: unknown) => {
     if (!val) return;
     if (typeof val === "string") {
@@ -241,44 +240,63 @@ function parseDelegationDetails(
     }
   }
 
-  let matchedChild: SessionSnapshot | undefined;
-  if (subSessionId && sessions[subSessionId]) {
-    matchedChild = sessions[subSessionId];
-  } else if (isDelegation && parentSession) {
-    // Match by targetAgentId among parent's children, or pick the latest child
-    const children = parentSession.child_tab_ids
-      .map((id) => sessions[id])
-      .filter((c): c is SessionSnapshot => Boolean(c));
-    if (targetAgentId) {
-      matchedChild =
-        children.find((c) => c.agent_id === targetAgentId) ?? children[children.length - 1];
-    } else if (children.length === 1) {
-      matchedChild = children[0];
-    }
-  }
-
-  return {
-    isDelegation,
-    targetAgentId,
-    delegatedPrompt,
-    subSessionId: subSessionId ?? matchedChild?.tab_id,
-    finalResponse,
-    matchedChild,
-  };
+  return { isDelegation, targetAgentId, delegatedPrompt, subSessionId, finalResponse };
 }
 
-export const ToolCard: React.FC<{ tool: ToolCallData; sessionTabId?: string }> = ({
+export const ToolCard = memo(function ToolCard({
   tool,
   sessionTabId,
-}) => {
-  const { state, selectTab, openInSplit, setApprovalCenterOpen } = useHub();
+}: {
+  tool: ToolCallData;
+  sessionTabId?: string;
+}) {
+  const { selectTab, openInSplit, setApprovalCenterOpen } = useHubActions();
   const [expanded, setExpanded] = useState(false);
 
-  const parentSession = sessionTabId ? state.sessions[sessionTabId] : undefined;
-  const delegation = useMemo(
-    () => parseDelegationDetails(tool, parentSession, state.sessions),
-    [tool, parentSession, state.sessions]
+  // Static parse depends only on `tool` — no store reads.
+  const delegation = useMemo(() => parseDelegationStatic(tool), [tool]);
+
+  // Resolve which child session (if any) this delegation maps to. Returns a
+  // primitive id so the selector only re-renders when the mapping changes.
+  const resolvedChildId = useHubSelector((s) => {
+    if (!delegation.isDelegation && !delegation.subSessionId) return undefined;
+    const direct = delegation.subSessionId;
+    if (direct && s.sessions[direct]) return direct;
+    if (!delegation.isDelegation || !sessionTabId) return undefined;
+    const parent = s.sessions[sessionTabId];
+    if (!parent) return undefined;
+    const children = parent.child_tab_ids
+      .map((id) => s.sessions[id])
+      .filter((c): c is SessionSnapshot => Boolean(c));
+    if (delegation.targetAgentId) {
+      const match =
+        children.find((c) => c.agent_id === delegation.targetAgentId) ??
+        children[children.length - 1];
+      return match?.tab_id;
+    }
+    if (children.length === 1) return children[0].tab_id;
+    return undefined;
+  });
+
+  const childSession = useHubSelector((s) =>
+    resolvedChildId ? s.sessions[resolvedChildId] : undefined
   );
+  const childPendingCount = useHubSelector((s) =>
+    resolvedChildId
+      ? (s.pendingPermissions[resolvedChildId]?.length ?? 0) +
+        (s.pendingElicitations[resolvedChildId]?.length ?? 0)
+      : 0
+  );
+  const latestChildText = useHubSelector((s) => {
+    if (!resolvedChildId) return "";
+    const list = s.timelines[resolvedChildId];
+    if (!list || list.length === 0) return "";
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const it = list[i];
+      if (it.kind === "assistant") return it.text;
+    }
+    return "";
+  });
 
   const statusColor =
     tool.status === "completed"
@@ -290,15 +308,26 @@ export const ToolCard: React.FC<{ tool: ToolCallData; sessionTabId?: string }> =
           : "bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-default)]";
 
   const hasDiff = (tool.content ?? []).some((c) => c.type === "diff");
-  const childSession = delegation.matchedChild;
-  const childPendingCount = childSession
-    ? (state.pendingPermissions[childSession.tab_id] ?? []).length +
-      (state.pendingElicitations[childSession.tab_id] ?? []).length
-    : 0;
-  const childTimeline = childSession ? (state.timelines[childSession.tab_id] ?? []) : [];
-  const latestChildAssistant = [...childTimeline]
-    .reverse()
-    .find((item) => item.kind === "assistant");
+
+  // Compute the (potentially large) JSON serialization at most once per render,
+  // and only while the details are actually expanded.
+  const rawInputJson = useMemo(
+    () =>
+      expanded && tool.rawInput !== undefined && tool.rawInput !== null
+        ? JSON.stringify(tool.rawInput, null, 2)
+        : null,
+    [expanded, tool.rawInput]
+  );
+  const rawOutputJson = useMemo(
+    () =>
+      expanded && tool.rawOutput !== undefined && tool.rawOutput !== null
+        ? JSON.stringify(tool.rawOutput, null, 2)
+        : null,
+    [expanded, tool.rawOutput]
+  );
+
+  const previewText = delegation.finalResponse ?? latestChildText;
+  const showPreview = Boolean(delegation.finalResponse) || latestChildText.length > 0;
 
   return (
     <div
@@ -398,17 +427,13 @@ export const ToolCard: React.FC<{ tool: ToolCallData; sessionTabId?: string }> =
             </div>
           )}
 
-          {(delegation.finalResponse ||
-            (latestChildAssistant && latestChildAssistant.kind === "assistant")) && (
+          {showPreview && (
             <div className="mt-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-2.5 py-1.5 text-[var(--text-secondary)]">
               <div className="mb-0.5 text-[10px] font-medium text-[var(--text-muted)]">
                 子代理实时输出预览:
               </div>
               <div className="line-clamp-3 whitespace-pre-wrap text-[11px]">
-                {delegation.finalResponse ??
-                  (latestChildAssistant && latestChildAssistant.kind === "assistant"
-                    ? latestChildAssistant.text
-                    : "")}
+                {previewText}
               </div>
             </div>
           )}
@@ -464,30 +489,30 @@ export const ToolCard: React.FC<{ tool: ToolCallData; sessionTabId?: string }> =
             return null;
           })}
 
-          {expanded && tool.rawInput !== undefined && tool.rawInput !== null && (
+          {rawInputJson !== null && (
             <div className="space-y-1">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-medium text-[var(--text-muted)]">
                   Input Arguments
                 </span>
-                <CopyButton text={JSON.stringify(tool.rawInput, null, 2)} />
+                <CopyButton text={rawInputJson} />
               </div>
               <pre className="max-h-44 overflow-auto rounded-lg border border-[var(--border-default)] bg-[var(--bg-code)] p-2.5 font-mono text-[11px] text-slate-300">
-                {JSON.stringify(tool.rawInput, null, 2)}
+                {rawInputJson}
               </pre>
             </div>
           )}
 
-          {expanded && tool.rawOutput !== undefined && tool.rawOutput !== null && (
+          {rawOutputJson !== null && (
             <div className="space-y-1">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-medium text-[var(--text-muted)]">
                   Raw Output
                 </span>
-                <CopyButton text={JSON.stringify(tool.rawOutput, null, 2)} />
+                <CopyButton text={rawOutputJson} />
               </div>
               <pre className="max-h-44 overflow-auto rounded-lg border border-[var(--border-default)] bg-[var(--bg-code)] p-2.5 font-mono text-[11px] text-slate-300">
-                {JSON.stringify(tool.rawOutput, null, 2)}
+                {rawOutputJson}
               </pre>
             </div>
           )}
@@ -495,4 +520,5 @@ export const ToolCard: React.FC<{ tool: ToolCallData; sessionTabId?: string }> =
       )}
     </div>
   );
-};
+});
+ToolCard.displayName = "ToolCard";

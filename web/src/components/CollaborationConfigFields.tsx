@@ -4,7 +4,7 @@ import type {
   CollaborationConfig,
   SubAgentModelConfig,
 } from "../types/protocol";
-import { parseModelList } from "./AgentsConfigModal";
+import { parseModelList } from "../utils/agentFormat";
 import { IconShieldAlert } from "./Icons";
 
 export function initAllowedModelInputs(

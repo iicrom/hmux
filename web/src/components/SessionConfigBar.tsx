@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import { useHub } from "../store/hubStore";
+import React, { memo, useEffect, useMemo, useRef, useState } from "react";
+import { useHubActions } from "../store/hubStore";
 import type {
   SessionConfigOption,
   SessionConfigSelectGroup,
@@ -309,11 +309,14 @@ const SelectPopover: React.FC<SelectPopoverProps> = ({
   );
 };
 
-export const SessionConfigBar: React.FC<{
+export const SessionConfigBar = memo(function SessionConfigBar({
+  session,
+  onError,
+}: {
   session: SessionSnapshot;
   onError: (msg: string | null) => void;
-}> = ({ session, onError }) => {
-  const { setConfigOption, setSessionMode } = useHub();
+}) {
+  const { setConfigOption, setSessionMode } = useHubActions();
   const [updatingKey, setUpdatingKey] = useState<string | null>(null);
 
   const options = session.config_options ?? [];
@@ -516,4 +519,5 @@ export const SessionConfigBar: React.FC<{
       )}
     </div>
   );
-};
+});
+SessionConfigBar.displayName = "SessionConfigBar";

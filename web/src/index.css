@@ -425,6 +425,12 @@ html.dark {
     background-image: none;
     color: var(--thought-badge-text);
   }
+
+  .animate-ping,
+  .animate-pulse,
+  .animate-bounce {
+    animation: none !important;
+  }
 }
 
 .hmux-thought-card {
@@ -500,4 +506,15 @@ html.dark {
   padding-left: 0.7rem;
   border-left: 2px solid var(--thought-rail);
   color: var(--text-muted);
+}
+
+/* Off-screen layout skipping for long, scrollable lists */
+.hmux-timeline-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+}
+
+.hmux-log-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 24px;
 }

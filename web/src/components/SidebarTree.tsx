@@ -1,6 +1,16 @@
-import React, { useMemo, useState } from "react";
-import { useHub } from "../store/hubStore";
-import type { SessionSnapshot } from "../types/protocol";
+import React, { useMemo, useRef, useState } from "react";
+import {
+  shallowEqual,
+  useHubActions,
+  useHubSelector,
+  type HubState,
+} from "../store/hubStore";
+import type {
+  AgentInfo,
+  ElicitationRequestPayload,
+  PermissionRequestPayload,
+  SessionSnapshot,
+} from "../types/protocol";
 import {
   IconColumns,
   IconCpu,
@@ -17,9 +27,65 @@ import { StatusDot } from "./StatusBadge";
 
 type FilterMode = "all" | "running" | "waiting";
 
-export const SidebarTree: React.FC = () => {
+interface TreeNodeMeta {
+  matches: boolean;
+  hasDescendantRunning: boolean;
+  hasDescendantWaiting: boolean;
+}
+
+interface SidebarSlice {
+  sessions: Record<string, SessionSnapshot>;
+  sessionOrder: string[];
+  pendingPermissions: Record<string, PermissionRequestPayload[]>;
+  pendingElicitations: Record<string, ElicitationRequestPayload[]>;
+  activeTabId: string | null;
+  secondaryTabId: string | null;
+  splitMode: boolean;
+  sidebarCollapsed: boolean;
+  sidebarWidth: number;
+  agents: AgentInfo[];
+}
+
+const EMPTY_SESSIONS: Record<string, SessionSnapshot> = {};
+const EMPTY_ORDER: string[] = [];
+const EMPTY_PERMS: Record<string, PermissionRequestPayload[]> = {};
+const EMPTY_ELICITS: Record<string, ElicitationRequestPayload[]> = {};
+const EMPTY_AGENTS: AgentInfo[] = [];
+
+const selectSidebar = (s: HubState): SidebarSlice => {
+  // While collapsed the tree is not rendered, so skip carrying heavy session/log
+  // state through the store subscription (avoids re-renders during streaming).
+  if (s.sidebarCollapsed) {
+    return {
+      sessions: EMPTY_SESSIONS,
+      sessionOrder: EMPTY_ORDER,
+      pendingPermissions: EMPTY_PERMS,
+      pendingElicitations: EMPTY_ELICITS,
+      activeTabId: null,
+      secondaryTabId: null,
+      splitMode: false,
+      sidebarCollapsed: true,
+      sidebarWidth: s.sidebarWidth,
+      agents: EMPTY_AGENTS,
+    };
+  }
+  return {
+    sessions: s.sessions,
+    sessionOrder: s.sessionOrder,
+    pendingPermissions: s.pendingPermissions,
+    pendingElicitations: s.pendingElicitations,
+    activeTabId: s.activeTabId,
+    secondaryTabId: s.secondaryTabId,
+    splitMode: s.splitMode,
+    sidebarCollapsed: false,
+    sidebarWidth: s.sidebarWidth,
+    agents: s.agents,
+  };
+};
+
+const SidebarTreeInner: React.FC = () => {
+  const data = useHubSelector(selectSidebar, shallowEqual);
   const {
-    state,
     selectTab,
     openInSplit,
     setNewModalOpen,
@@ -27,113 +93,161 @@ export const SidebarTree: React.FC = () => {
     cancelSession,
     closeSession,
     setSidebarWidth,
-  } = useHub();
+  } = useHubActions();
 
   const [query, setQuery] = useState("");
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
+  const asideRef = useRef<HTMLElement | null>(null);
 
-  const roots = useMemo(() => {
-    return state.sessionOrder
-      .map((id) => state.sessions[id])
-      .filter((s): s is SessionSnapshot => Boolean(s) && s.parent_tab_id === null);
-  }, [state.sessionOrder, state.sessions]);
+  const {
+    sessions,
+    sessionOrder,
+    pendingPermissions,
+    pendingElicitations,
+    activeTabId,
+    secondaryTabId,
+    splitMode,
+    sidebarCollapsed,
+    sidebarWidth,
+    agents,
+  } = data;
 
-  const hasDescendantWaiting = (node: SessionSnapshot): boolean => {
-    for (const cid of node.child_tab_ids) {
-      const child = state.sessions[cid];
-      if (!child) continue;
-      const childPending =
-        (state.pendingPermissions[cid] ?? []).length > 0 ||
-        (state.pendingElicitations[cid] ?? []).length > 0;
-      if (
-        child.status === "waiting_permission" ||
-        child.status === "waiting_elicitation" ||
-        childPending ||
-        hasDescendantWaiting(child)
-      ) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  const hasDescendantRunning = (node: SessionSnapshot): boolean => {
-    for (const cid of node.child_tab_ids) {
-      const child = state.sessions[cid];
-      if (!child) continue;
-      if (child.status === "running" || hasDescendantRunning(child)) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  const nodeMatchesFilter = (node: SessionSnapshot): boolean => {
+  // Single DFS pass memoising per-node match + descendant-running/-waiting flags,
+  // replacing the previous repeated full-tree recursion inside filter and render.
+  const { meta: nodeMeta, rootNodes } = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const selfTextMatch =
-      !q ||
-      node.agent_name.toLowerCase().includes(q) ||
-      node.agent_id.toLowerCase().includes(q) ||
-      node.cwd.toLowerCase().includes(q) ||
-      node.tab_id.toLowerCase().includes(q) ||
-      Boolean(node.title && node.title.toLowerCase().includes(q)) ||
-      Boolean(node.acp_session_id && node.acp_session_id.toLowerCase().includes(q));
+    const meta = new Map<string, TreeNodeMeta>();
 
-    const selfPending =
-      (state.pendingPermissions[node.tab_id] ?? []).length > 0 ||
-      (state.pendingElicitations[node.tab_id] ?? []).length > 0;
-    const selfStatusMatch =
-      filterMode === "all" ||
-      (filterMode === "running" &&
-        (node.status === "running" || hasDescendantRunning(node))) ||
-      (filterMode === "waiting" &&
-        (node.status === "waiting_permission" ||
-          node.status === "waiting_elicitation" ||
-          selfPending ||
-          hasDescendantWaiting(node)));
+    const selfPending = (id: string): boolean =>
+      (pendingPermissions[id]?.length ?? 0) > 0 ||
+      (pendingElicitations[id]?.length ?? 0) > 0;
 
-    if (selfTextMatch && selfStatusMatch) return true;
+    const visit = (id: string, visiting: Set<string>): TreeNodeMeta => {
+      const cached = meta.get(id);
+      if (cached) return cached;
+      const node = sessions[id];
+      if (!node) {
+        const empty: TreeNodeMeta = {
+          matches: false,
+          hasDescendantRunning: false,
+          hasDescendantWaiting: false,
+        };
+        meta.set(id, empty);
+        return empty;
+      }
+      if (visiting.has(id)) {
+        return { matches: false, hasDescendantRunning: false, hasDescendantWaiting: false };
+      }
+      visiting.add(id);
 
-    return node.child_tab_ids.some((cid) => {
-      const child = state.sessions[cid];
-      return child ? nodeMatchesFilter(child) : false;
-    });
-  };
+      let childMatches = false;
+      let descRunning = false;
+      let descWaiting = false;
+      for (const cid of node.child_tab_ids) {
+        const child = sessions[cid];
+        if (!child) continue;
+        const info = visit(cid, visiting);
+        if (info.matches) childMatches = true;
+        if (child.status === "running" || info.hasDescendantRunning) descRunning = true;
+        if (
+          child.status === "waiting_permission" ||
+          child.status === "waiting_elicitation" ||
+          selfPending(cid) ||
+          info.hasDescendantWaiting
+        ) {
+          descWaiting = true;
+        }
+      }
+      visiting.delete(id);
 
+      const selfTextMatch =
+        !q ||
+        node.agent_name.toLowerCase().includes(q) ||
+        node.agent_id.toLowerCase().includes(q) ||
+        node.cwd.toLowerCase().includes(q) ||
+        node.tab_id.toLowerCase().includes(q) ||
+        Boolean(node.title && node.title.toLowerCase().includes(q)) ||
+        Boolean(node.acp_session_id && node.acp_session_id.toLowerCase().includes(q));
+      const selfStatusMatch =
+        filterMode === "all" ||
+        (filterMode === "running" && (node.status === "running" || descRunning)) ||
+        (filterMode === "waiting" &&
+          (node.status === "waiting_permission" ||
+            node.status === "waiting_elicitation" ||
+            selfPending(id) ||
+            descWaiting));
+
+      const info: TreeNodeMeta = {
+        matches: (selfTextMatch && selfStatusMatch) || childMatches,
+        hasDescendantRunning: descRunning,
+        hasDescendantWaiting: descWaiting,
+      };
+      meta.set(id, info);
+      return info;
+    };
+
+    const roots: { node: SessionSnapshot; info: TreeNodeMeta }[] = [];
+    for (const id of sessionOrder) {
+      const node = sessions[id];
+      if (!node || node.parent_tab_id !== null) continue;
+      roots.push({ node, info: visit(id, new Set()) });
+    }
+    return { meta, rootNodes: roots };
+  }, [sessions, sessionOrder, pendingPermissions, pendingElicitations, query, filterMode]);
+
+  const filteredRoots = rootNodes.filter((entry) => entry.info.matches);
+
+  // Sidebar resize: directly mutate the aside DOM width via rAF while dragging,
+  // committing (and persisting) the final width once on mouseup.
   const startResize = (e: React.MouseEvent) => {
     e.preventDefault();
     const startX = e.clientX;
-    const startWidth = state.sidebarWidth;
+    const startWidth = sidebarWidth;
+    let rafId: number | null = null;
+    let latest = startWidth;
+
+    const apply = () => {
+      rafId = null;
+      const el = asideRef.current;
+      if (el) el.style.width = `${latest}px`;
+    };
 
     const onMouseMove = (moveEvent: MouseEvent) => {
       const delta = moveEvent.clientX - startX;
-      setSidebarWidth(startWidth + delta);
+      latest = Math.max(220, Math.min(460, Math.round(startWidth + delta)));
+      if (rafId === null) rafId = requestAnimationFrame(apply);
     };
 
     const onMouseUp = () => {
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", onMouseUp);
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      setSidebarWidth(latest);
     };
 
     window.addEventListener("mousemove", onMouseMove);
     window.addEventListener("mouseup", onMouseUp);
   };
 
-  if (state.sidebarCollapsed) {
+  if (sidebarCollapsed) {
     return null;
   }
 
   const renderNode = (node: SessionSnapshot, indentLevel = 0) => {
-    if (!nodeMatchesFilter(node)) return null;
+    const info = nodeMeta.get(node.tab_id);
+    if (!info || !info.matches) return null;
 
-    const isPrimary = state.activeTabId === node.tab_id;
-    const isSecondary = state.splitMode && state.secondaryTabId === node.tab_id;
-    const permCount = (state.pendingPermissions[node.tab_id] ?? []).length;
-    const elicitCount = (state.pendingElicitations[node.tab_id] ?? []).length;
+    const isPrimary = activeTabId === node.tab_id;
+    const isSecondary = splitMode && secondaryTabId === node.tab_id;
+    const permCount = (pendingPermissions[node.tab_id] ?? []).length;
+    const elicitCount = (pendingElicitations[node.tab_id] ?? []).length;
     const pendingCount = permCount + elicitCount;
-    const childWaiting = node.parent_tab_id === null && hasDescendantWaiting(node);
+    const childWaiting = node.parent_tab_id === null && info.hasDescendantWaiting;
     const children = node.child_tab_ids
-      .map((cid) => state.sessions[cid])
+      .map((cid) => sessions[cid])
       .filter((c): c is SessionSnapshot => Boolean(c));
 
     const folderName = node.cwd.split("/").filter(Boolean).pop() || node.cwd;
@@ -309,11 +423,10 @@ export const SidebarTree: React.FC = () => {
     );
   };
 
-  const filteredRoots = roots.filter(nodeMatchesFilter);
-
   return (
     <aside
-      style={{ width: `${state.sidebarWidth}px` }}
+      ref={asideRef}
+      style={{ width: `${sidebarWidth}px` }}
       className="hmux-panel relative flex h-full min-h-0 shrink-0 flex-col overflow-hidden border-r"
     >
       {/* Search & Status Filter Bar */}
@@ -366,14 +479,14 @@ export const SidebarTree: React.FC = () => {
           </div>
 
           <span className="text-[11px] text-[var(--text-muted)]">
-            {Object.keys(state.sessions).length} 会话
+            {Object.keys(sessions).length} 会话
           </span>
         </div>
       </div>
 
       {/* Session Tree List */}
       <div className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain p-2">
-        {roots.length === 0 ? (
+        {rootNodes.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center px-4 py-10 text-center">
             <div className="mb-2 flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-muted)]">
               <IconNetwork size={18} />
@@ -408,7 +521,7 @@ export const SidebarTree: React.FC = () => {
             无匹配的会话
           </div>
         ) : (
-          filteredRoots.map((root) => renderNode(root, 0))
+          filteredRoots.map((entry) => renderNode(entry.node, 0))
         )}
       </div>
 
@@ -417,7 +530,7 @@ export const SidebarTree: React.FC = () => {
         <div className="mb-1.5 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
           <span className="flex items-center gap-1 font-medium">
             <IconCpu size={12} />
-            <span>已注册 Agent ({state.agents.length})</span>
+            <span>已注册 Agent ({agents.length})</span>
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -448,7 +561,7 @@ export const SidebarTree: React.FC = () => {
           </div>
         </div>
         <div className="flex flex-wrap gap-1">
-          {state.agents.map((agent) => (
+          {agents.map((agent) => (
             <button
               key={agent.id}
               type="button"
@@ -476,3 +589,5 @@ export const SidebarTree: React.FC = () => {
     </aside>
   );
 };
+
+export const SidebarTree = React.memo(SidebarTreeInner);

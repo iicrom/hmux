@@ -19,6 +19,9 @@ import {
   IconX,
 } from "./Icons";
 import { findModelOption, flattenSelectOptions } from "./SessionConfigBar";
+import { formatContextSize, parseModelList } from "../utils/agentFormat";
+
+export { formatContextSize, parseModelList } from "../utils/agentFormat";
 
 function isAntigravityLike(id: string, command: string): boolean {
   const i = id.trim().toLowerCase();
@@ -44,18 +47,6 @@ const CONTEXT_WINDOW_PRESETS = [
   { label: "256K", value: 256_000 },
   { label: "1M", value: 1_000_000 },
 ];
-
-export function formatContextSize(tokens: number): string {
-  if (tokens >= 1_000_000) {
-    const m = tokens / 1_000_000;
-    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
-  }
-  if (tokens >= 1_000) {
-    const k = tokens / 1_000;
-    return `${Number.isInteger(k) ? k : k.toFixed(1)}K`;
-  }
-  return String(tokens);
-}
 
 function splitArgs(raw: string): string[] {
   const result: string[] = [];
@@ -100,17 +91,6 @@ function slugifyAgentId(name: string): string {
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 32);
-}
-
-export function parseModelList(raw: string): string[] {
-  const out: string[] = [];
-  for (const part of raw.split(/[,;\n]+/)) {
-    const trimmed = part.trim();
-    if (trimmed && !out.some((x) => x.toLowerCase() === trimmed.toLowerCase())) {
-      out.push(trimmed);
-    }
-  }
-  return out;
 }
 
 export const AgentsConfigModal: React.FC = () => {

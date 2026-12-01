@@ -9,7 +9,7 @@ import type {
   SessionRestoreMode,
   SubAgentModelConfig,
 } from "../types/protocol";
-import { formatContextSize } from "./AgentsConfigModal";
+import { formatContextSize } from "../utils/agentFormat";
 import {
   CollaborationConfigFields,
   buildCleanCollaborationConfig,

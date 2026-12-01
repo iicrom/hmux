@@ -1,5 +1,11 @@
-import React, { useState } from "react";
-import { useHub } from "../store/hubStore";
+import React, { useMemo, useState } from "react";
+import {
+  selectAllPendingElicitations,
+  selectAllPendingPermissions,
+  useHubActions,
+  useHubSelector,
+  type HubState,
+} from "../store/hubStore";
 import type {
   PendingElicitationItem,
   PendingPermissionItem,
@@ -8,31 +14,52 @@ import type {
 import { ElicitationRequestCard } from "./ElicitationBar";
 import { IconCheck, IconColumns, IconShieldAlert, IconX } from "./Icons";
 
-export const GlobalApprovalCenter: React.FC = () => {
-  const {
-    state,
-    allPendingPermissions,
-    allPendingElicitations,
-    setApprovalCenterOpen,
-    selectTab,
-    openInSplit,
-    resolvePermission,
-  } = useHub();
+const EMPTY_PENDING: PendingPermissionItem[] = [];
+const EMPTY_ELICITS: PendingElicitationItem[] = [];
+
+const selApprovalOpen = (s: HubState) => s.approvalCenterOpen;
+const selActiveTabId = (s: HubState) => s.activeTabId;
+const selSecondaryTabId = (s: HubState) => s.secondaryTabId;
+const selSplitMode = (s: HubState) => s.splitMode;
+const selectPendingPermissions = (s: HubState) => {
+  const items = selectAllPendingPermissions(s);
+  return items.length > 0 ? items : EMPTY_PENDING;
+};
+const selectPendingElicitations = (s: HubState) => {
+  const items = selectAllPendingElicitations(s);
+  return items.length > 0 ? items : EMPTY_ELICITS;
+};
+
+const GlobalApprovalCenterInner: React.FC = () => {
+  const approvalCenterOpen = useHubSelector(selApprovalOpen);
+  const activeTabId = useHubSelector(selActiveTabId);
+  const secondaryTabId = useHubSelector(selSecondaryTabId);
+  const splitMode = useHubSelector(selSplitMode);
+  const allPendingPermissions = useHubSelector(selectPendingPermissions);
+  const allPendingElicitations = useHubSelector(selectPendingElicitations);
+  const { setApprovalCenterOpen, selectTab, openInSplit, resolvePermission } =
+    useHubActions();
 
   const [submittingId, setSubmittingId] = useState<string | null>(null);
 
-  // Check if there are background permissions/elicitations not currently visible in active/secondary pane
-  const visibleTabIds = new Set<string>();
-  if (state.activeTabId) visibleTabIds.add(state.activeTabId);
-  if (state.splitMode && state.secondaryTabId) visibleTabIds.add(state.secondaryTabId);
+  // Tabs currently visible in the primary/secondary panes.
+  const visibleTabIds = useMemo(() => {
+    const set = new Set<string>();
+    if (activeTabId) set.add(activeTabId);
+    if (splitMode && secondaryTabId) set.add(secondaryTabId);
+    return set;
+  }, [activeTabId, splitMode, secondaryTabId]);
 
-  const backgroundPermissions = allPendingPermissions.filter(
-    (item) => !visibleTabIds.has(item.tabId)
+  const backgroundPermissions = useMemo(
+    () => allPendingPermissions.filter((item) => !visibleTabIds.has(item.tabId)),
+    [allPendingPermissions, visibleTabIds]
   );
-  const backgroundElicitations = allPendingElicitations.filter(
-    (item) => !visibleTabIds.has(item.tabId)
+  const backgroundElicitations = useMemo(
+    () => allPendingElicitations.filter((item) => !visibleTabIds.has(item.tabId)),
+    [allPendingElicitations, visibleTabIds]
   );
   const backgroundTotal = backgroundPermissions.length + backgroundElicitations.length;
+  const totalPending = allPendingPermissions.length + allPendingElicitations.length;
   const backgroundFirstAgent =
     backgroundPermissions[0]?.session?.agent_name ??
     backgroundElicitations[0]?.session?.agent_name ??
@@ -226,12 +253,14 @@ export const GlobalApprovalCenter: React.FC = () => {
     );
   };
 
-  const totalPending = allPendingPermissions.length + allPendingElicitations.length;
+  if (!approvalCenterOpen && backgroundTotal === 0) {
+    return null;
+  }
 
   return (
     <>
       {/* Floating Background Approval Banner when another tab/sub-agent is waiting for permission or elicitation */}
-      {!state.approvalCenterOpen && backgroundTotal > 0 && (
+      {!approvalCenterOpen && backgroundTotal > 0 && (
         <div className="fixed right-5 bottom-14 z-40 max-w-sm animate-bounce">
           <div className="hmux-float flex items-center justify-between gap-3 rounded-xl border border-amber-500/60 px-3.5 py-2.5 text-xs">
             <div className="flex items-center gap-2">
@@ -259,7 +288,7 @@ export const GlobalApprovalCenter: React.FC = () => {
       )}
 
       {/* Modal Dialog */}
-      {state.approvalCenterOpen && (
+      {approvalCenterOpen && (
         <div
           onClick={() => setApprovalCenterOpen(false)}
           className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-backdrop)] p-4 backdrop-blur-xs"
@@ -317,3 +346,5 @@ export const GlobalApprovalCenter: React.FC = () => {
     </>
   );
 };
+
+export const GlobalApprovalCenter = React.memo(GlobalApprovalCenterInner);

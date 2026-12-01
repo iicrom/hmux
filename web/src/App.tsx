@@ -1,41 +1,76 @@
-import React, { useEffect, useRef, useState } from "react";
-import { AgentsConfigModal } from "./components/AgentsConfigModal";
-import { CommandPalette } from "./components/CommandPalette";
+import React, { Suspense, useEffect, useRef, useState } from "react";
 import { GlobalApprovalCenter } from "./components/GlobalApprovalCenter";
 import { LogDrawer } from "./components/LogDrawer";
-import { NewSessionModal } from "./components/NewSessionModal";
-import { SessionCollaborationModal } from "./components/SessionCollaborationModal";
 import { SessionPane } from "./components/SessionPane";
 import { SidebarTree } from "./components/SidebarTree";
 import { TopWorkspaceBar } from "./components/TopWorkspaceBar";
-import { useHub } from "./store/hubStore";
+import {
+  shallowEqual,
+  useHubActions,
+  useHubSelector,
+  useHubStore,
+  type HubState,
+} from "./store/hubStore";
 import {
   handleEmacsReadlineKeyDown,
   isEditableElement,
 } from "./utils/emacsReadline";
 
+// Heavy overlays are code-split and only mounted while their trigger is open,
+// keeping the initial bundle lean and the streaming hot-path render tree small.
+const CommandPalette = React.lazy(() =>
+  import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette }))
+);
+const NewSessionModal = React.lazy(() =>
+  import("./components/NewSessionModal").then((m) => ({ default: m.NewSessionModal }))
+);
+const SessionCollaborationModal = React.lazy(() =>
+  import("./components/SessionCollaborationModal").then((m) => ({
+    default: m.SessionCollaborationModal,
+  }))
+);
+const AgentsConfigModal = React.lazy(() =>
+  import("./components/AgentsConfigModal").then((m) => ({ default: m.AgentsConfigModal }))
+);
+
+interface AppLayoutSlice {
+  splitMode: boolean;
+  activeTabId: string | null;
+  secondaryTabId: string | null;
+  commandPaletteOpen: boolean;
+  newModalOpen: boolean;
+  agentsModalOpen: boolean;
+  sessionCollabModalTabId: string | null;
+}
+
+const selectAppLayout = (s: HubState): AppLayoutSlice => ({
+  splitMode: s.splitMode,
+  activeTabId: s.activeTabId,
+  secondaryTabId: s.secondaryTabId,
+  commandPaletteOpen: s.commandPaletteOpen,
+  newModalOpen: s.newModalOpen,
+  agentsModalOpen: s.agentsModalOpen,
+  sessionCollabModalTabId: s.sessionCollabModalTabId,
+});
+
 export default function App() {
-  const {
-    state,
-    setCommandPaletteOpen,
-    setNewModalOpen,
-    setAgentsModalOpen,
-    setSplitMode,
-    setApprovalCenterOpen,
-    setDrawerOpen,
-    setSidebarCollapsed,
-    cycleThemeMode,
-  } = useHub();
+  const layout = useHubSelector(selectAppLayout, shallowEqual);
+  const actions = useHubActions();
+  const store = useHubStore();
 
   const [splitRatio, setSplitRatio] = useState(0.5);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const primaryPaneRef = useRef<HTMLDivElement | null>(null);
+  const secondaryPaneRef = useRef<HTMLDivElement | null>(null);
 
-  // Global keyboard shortcuts (preserving all Emacs-style Readline bindings in editable controls)
+  // Global keyboard shortcuts (preserving all Emacs-style Readline bindings in editable controls).
+  // Flags are read from the store snapshot inside the handler, so this listener registers once.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const inEditable = isEditableElement(e.target);
       const keyLower = e.key.toLowerCase();
       const code = e.code;
+      const s = store.getState();
 
       // Cmd+K (macOS) or Ctrl+Shift+K (anytime) or Ctrl+K when NOT in an editable input -> Command Palette.
       // Inside inputs/textareas, Ctrl+K is strictly preserved as Emacs Readline `kill-line`.
@@ -45,7 +80,7 @@ export default function App() {
         (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && !inEditable && keyLower === "k")
       ) {
         e.preventDefault();
-        setCommandPaletteOpen(!state.commandPaletteOpen);
+        actions.setCommandPaletteOpen(!s.commandPaletteOpen);
         return;
       }
 
@@ -54,42 +89,42 @@ export default function App() {
       if (e.altKey && !e.ctrlKey && !e.metaKey && (!inEditable || e.shiftKey)) {
         if (code === "KeyN" || keyLower === "n") {
           e.preventDefault();
-          setNewModalOpen(true, "primary", null, "new");
+          actions.setNewModalOpen(true, "primary", null, "new");
           return;
         }
         if (code === "KeyH" || keyLower === "h") {
           e.preventDefault();
-          setNewModalOpen(true, "primary", null, "history");
+          actions.setNewModalOpen(true, "primary", null, "history");
           return;
         }
         if (code === "KeyG" || keyLower === "g") {
           e.preventDefault();
-          setAgentsModalOpen(!state.agentsModalOpen);
+          actions.setAgentsModalOpen(!s.agentsModalOpen);
           return;
         }
         if (code === "KeyS" || keyLower === "s") {
           e.preventDefault();
-          setSplitMode(!state.splitMode);
+          actions.setSplitMode(!s.splitMode);
           return;
         }
         if (code === "KeyA" || keyLower === "a") {
           e.preventDefault();
-          setApprovalCenterOpen(!state.approvalCenterOpen);
+          actions.setApprovalCenterOpen(!s.approvalCenterOpen);
           return;
         }
         if (code === "KeyL" || keyLower === "l") {
           e.preventDefault();
-          setDrawerOpen(!state.drawerOpen);
+          actions.setDrawerOpen(!s.drawerOpen);
           return;
         }
         if (code === "KeyB" || keyLower === "b") {
           e.preventDefault();
-          setSidebarCollapsed(!state.sidebarCollapsed);
+          actions.setSidebarCollapsed(!s.sidebarCollapsed);
           return;
         }
         if (code === "KeyT" || keyLower === "t") {
           e.preventDefault();
-          cycleThemeMode();
+          actions.cycleThemeMode();
           return;
         }
       }
@@ -100,38 +135,44 @@ export default function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    state.commandPaletteOpen,
-    state.agentsModalOpen,
-    state.splitMode,
-    state.approvalCenterOpen,
-    state.drawerOpen,
-    state.sidebarCollapsed,
-    setCommandPaletteOpen,
-    setNewModalOpen,
-    setAgentsModalOpen,
-    setSplitMode,
-    setApprovalCenterOpen,
-    setDrawerOpen,
-    setSidebarCollapsed,
-    cycleThemeMode,
-  ]);
+  }, [store, actions]);
 
+  // Split resize: mutate pane DOM widths directly via rAF during the drag and
+  // commit the final ratio to React state only once on mouseup (zero re-renders while dragging).
   const startSplitResize = (e: React.MouseEvent) => {
     e.preventDefault();
     const container = stageRef.current;
     if (!container) return;
 
+    let rafId: number | null = null;
+    let latestRatio = splitRatio;
+
+    const apply = () => {
+      rafId = null;
+      if (primaryPaneRef.current) {
+        primaryPaneRef.current.style.width = `${latestRatio * 100}%`;
+      }
+      if (secondaryPaneRef.current) {
+        secondaryPaneRef.current.style.width = `${(1 - latestRatio) * 100}%`;
+      }
+    };
+
     const onMouseMove = (moveEvent: MouseEvent) => {
       const rect = container.getBoundingClientRect();
       if (rect.width <= 0) return;
       const ratio = (moveEvent.clientX - rect.left) / rect.width;
-      setSplitRatio(Math.max(0.25, Math.min(0.75, ratio)));
+      latestRatio = Math.max(0.25, Math.min(0.75, ratio));
+      if (rafId === null) rafId = requestAnimationFrame(apply);
     };
 
     const onMouseUp = () => {
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", onMouseUp);
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      setSplitRatio(latestRatio);
     };
 
     window.addEventListener("mousemove", onMouseMove);
@@ -151,16 +192,17 @@ export default function App() {
           <div ref={stageRef} className="flex min-h-0 flex-1 overflow-hidden">
             {/* Primary Pane */}
             <div
+              ref={primaryPaneRef}
               style={{
-                width: state.splitMode ? `${splitRatio * 100}%` : "100%",
+                width: layout.splitMode ? `${splitRatio * 100}%` : "100%",
               }}
               className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden"
             >
-              <SessionPane tabId={state.activeTabId} pane="primary" />
+              <SessionPane tabId={layout.activeTabId} pane="primary" />
             </div>
 
             {/* Split Divider & Secondary Pane */}
-            {state.splitMode && (
+            {layout.splitMode && (
               <>
                 <div
                   onMouseDown={startSplitResize}
@@ -168,10 +210,11 @@ export default function App() {
                   title="拖拽调节左右分屏比例"
                 />
                 <div
+                  ref={secondaryPaneRef}
                   style={{ width: `${(1 - splitRatio) * 100}%` }}
                   className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden"
                 >
-                  <SessionPane tabId={state.secondaryTabId} pane="secondary" />
+                  <SessionPane tabId={layout.secondaryTabId} pane="secondary" />
                 </div>
               </>
             )}
@@ -184,10 +227,18 @@ export default function App() {
 
       {/* Overlays & Modals */}
       <GlobalApprovalCenter />
-      <CommandPalette />
-      <NewSessionModal />
-      <SessionCollaborationModal />
-      <AgentsConfigModal />
+      <Suspense fallback={null}>
+        {layout.commandPaletteOpen && <CommandPalette />}
+      </Suspense>
+      <Suspense fallback={null}>
+        {layout.newModalOpen && <NewSessionModal />}
+      </Suspense>
+      <Suspense fallback={null}>
+        {layout.sessionCollabModalTabId !== null && <SessionCollaborationModal />}
+      </Suspense>
+      <Suspense fallback={null}>
+        {layout.agentsModalOpen && <AgentsConfigModal />}
+      </Suspense>
     </div>
   );
 }

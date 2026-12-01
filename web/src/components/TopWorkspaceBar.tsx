@@ -1,5 +1,12 @@
 import React, { useState } from "react";
-import { useHub } from "../store/hubStore";
+import {
+  selectAllPendingElicitations,
+  selectAllPendingPermissions,
+  shallowEqual,
+  useHubActions,
+  useHubSelector,
+  type HubState,
+} from "../store/hubStore";
 import {
   IconBell,
   IconColumns,
@@ -16,11 +23,57 @@ import {
   IconTerminal,
 } from "./Icons";
 
-export const TopWorkspaceBar: React.FC = () => {
+interface TopBarSlice {
+  wsConnected: boolean;
+  splitMode: boolean;
+  secondaryTabId: string | null;
+  drawerOpen: boolean;
+  sidebarCollapsed: boolean;
+  themeMode: HubState["themeMode"];
+  resolvedTheme: HubState["resolvedTheme"];
+  agentsModalOpen: boolean;
+  agentCount: number;
+  rootCount: number;
+  subCount: number;
+  runningCount: number;
+  totalSessions: number;
+  pendingTotal: number;
+}
+
+const selectTopBar = (s: HubState): TopBarSlice => {
+  let rootCount = 0;
+  let subCount = 0;
+  let runningCount = 0;
+  let totalSessions = 0;
+  for (const session of Object.values(s.sessions)) {
+    totalSessions += 1;
+    if (session.parent_tab_id === null) rootCount += 1;
+    else subCount += 1;
+    if (session.status === "running") runningCount += 1;
+  }
+  const pendingTotal =
+    selectAllPendingPermissions(s).length + selectAllPendingElicitations(s).length;
+  return {
+    wsConnected: s.wsConnected,
+    splitMode: s.splitMode,
+    secondaryTabId: s.secondaryTabId,
+    drawerOpen: s.drawerOpen,
+    sidebarCollapsed: s.sidebarCollapsed,
+    themeMode: s.themeMode,
+    resolvedTheme: s.resolvedTheme,
+    agentsModalOpen: s.agentsModalOpen,
+    agentCount: s.agents.length,
+    rootCount,
+    subCount,
+    runningCount,
+    totalSessions,
+    pendingTotal,
+  };
+};
+
+const TopWorkspaceBarInner: React.FC = () => {
+  const bar = useHubSelector(selectTopBar, shallowEqual);
   const {
-    state,
-    allPendingPermissions,
-    allPendingElicitations,
     setSidebarCollapsed,
     setSplitMode,
     swapPanes,
@@ -30,7 +83,7 @@ export const TopWorkspaceBar: React.FC = () => {
     setCommandPaletteOpen,
     setDrawerOpen,
     setThemeMode,
-  } = useHub();
+  } = useHubActions();
 
   const [notifPerm, setNotifPerm] = useState<NotificationPermission | "unsupported">(
     typeof window !== "undefined" && "Notification" in window
@@ -45,11 +98,7 @@ export const TopWorkspaceBar: React.FC = () => {
     }
   };
 
-  const sessionsList = Object.values(state.sessions);
-  const rootCount = sessionsList.filter((s) => s.parent_tab_id === null).length;
-  const subCount = sessionsList.filter((s) => s.parent_tab_id !== null).length;
-  const runningCount = sessionsList.filter((s) => s.status === "running").length;
-  const pendingTotal = allPendingPermissions.length + allPendingElicitations.length;
+  const { rootCount, subCount, runningCount, pendingTotal, totalSessions } = bar;
 
   return (
     <header className="hmux-panel relative z-30 flex h-12 shrink-0 items-center justify-between border-b px-3 select-none">
@@ -57,9 +106,9 @@ export const TopWorkspaceBar: React.FC = () => {
       <div className="flex items-center gap-2.5">
         <button
           type="button"
-          onClick={() => setSidebarCollapsed(!state.sidebarCollapsed)}
+          onClick={() => setSidebarCollapsed(!bar.sidebarCollapsed)}
           className="rounded-lg p-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
-          title={state.sidebarCollapsed ? "展开会话侧栏 (Alt+B)" : "收起会话侧栏 (Alt+B)"}
+          title={bar.sidebarCollapsed ? "展开会话侧栏 (Alt+B)" : "收起会话侧栏 (Alt+B)"}
         >
           <IconPanelLeft size={16} />
         </button>
@@ -79,21 +128,21 @@ export const TopWorkspaceBar: React.FC = () => {
         {/* WebSocket connection status */}
         <div
           className={`ml-1 flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
-            state.wsConnected
+            bar.wsConnected
               ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
               : "border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400"
           }`}
         >
           <span
             className={`h-1.5 w-1.5 rounded-full ${
-              state.wsConnected ? "bg-emerald-500" : "animate-ping bg-rose-500"
+              bar.wsConnected ? "bg-emerald-500" : "animate-ping bg-rose-500"
             }`}
           />
-          <span>{state.wsConnected ? "已连接" : "重连中"}</span>
+          <span>{bar.wsConnected ? "已连接" : "重连中"}</span>
         </div>
 
         {/* Quick fleet counters */}
-        {sessionsList.length > 0 && (
+        {totalSessions > 0 && (
           <div className="hidden items-center gap-2 border-l border-[var(--border-subtle)] pl-3 text-xs text-[var(--text-muted)] md:flex">
             <span>
               主会话 <strong className="text-[var(--text-primary)]">{rootCount}</strong>
@@ -159,18 +208,18 @@ export const TopWorkspaceBar: React.FC = () => {
         <div className="flex items-center rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-0.5">
           <button
             type="button"
-            onClick={() => setSplitMode(!state.splitMode)}
+            onClick={() => setSplitMode(!bar.splitMode)}
             className={`flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-colors ${
-              state.splitMode
+              bar.splitMode
                 ? "bg-indigo-600 text-white shadow-xs"
                 : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             }`}
             title="切换左右分屏并列视图 (Alt+S)"
           >
             <IconColumns size={14} />
-            <span className="hidden lg:inline">{state.splitMode ? "双屏并列" : "分屏"}</span>
+            <span className="hidden lg:inline">{bar.splitMode ? "双屏并列" : "分屏"}</span>
           </button>
-          {state.splitMode && state.secondaryTabId && (
+          {bar.splitMode && bar.secondaryTabId && (
             <button
               type="button"
               onClick={swapPanes}
@@ -185,9 +234,9 @@ export const TopWorkspaceBar: React.FC = () => {
         {/* Log Drawer Toggle */}
         <button
           type="button"
-          onClick={() => setDrawerOpen(!state.drawerOpen)}
+          onClick={() => setDrawerOpen(!bar.drawerOpen)}
           className={`flex items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors ${
-            state.drawerOpen
+            bar.drawerOpen
               ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
               : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
           }`}
@@ -202,7 +251,7 @@ export const TopWorkspaceBar: React.FC = () => {
           type="button"
           onClick={() => setAgentsModalOpen(true)}
           className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-            state.agentsModalOpen
+            bar.agentsModalOpen
               ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
               : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
           }`}
@@ -211,7 +260,7 @@ export const TopWorkspaceBar: React.FC = () => {
           <IconSliders size={14} />
           <span className="hidden lg:inline">Agents</span>
           <span className="rounded bg-[var(--bg-panel)] px-1 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
-            {state.agents.length}
+            {bar.agentCount}
           </span>
         </button>
 
@@ -236,7 +285,7 @@ export const TopWorkspaceBar: React.FC = () => {
             type="button"
             onClick={() => setThemeMode("light")}
             className={`rounded-md p-1 transition-colors ${
-              state.themeMode === "light"
+              bar.themeMode === "light"
                 ? "bg-[var(--bg-panel)] text-amber-500 shadow-xs"
                 : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             }`}
@@ -248,7 +297,7 @@ export const TopWorkspaceBar: React.FC = () => {
             type="button"
             onClick={() => setThemeMode("dark")}
             className={`rounded-md p-1 transition-colors ${
-              state.themeMode === "dark"
+              bar.themeMode === "dark"
                 ? "bg-[var(--bg-panel)] text-indigo-400 shadow-xs"
                 : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             }`}
@@ -260,7 +309,7 @@ export const TopWorkspaceBar: React.FC = () => {
             type="button"
             onClick={() => setThemeMode("system")}
             className={`rounded-md p-1 transition-colors ${
-              state.themeMode === "system"
+              bar.themeMode === "system"
                 ? "bg-[var(--bg-panel)] text-indigo-500 shadow-xs"
                 : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             }`}
@@ -295,3 +344,5 @@ export const TopWorkspaceBar: React.FC = () => {
     </header>
   );
 };
+
+export const TopWorkspaceBar = React.memo(TopWorkspaceBarInner);

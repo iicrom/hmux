@@ -1,7 +1,21 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import { useHub } from "../store/hubStore";
-import type { PaneTarget, SessionSnapshot } from "../types/protocol";
-import { formatContextSize } from "./AgentsConfigModal";
+import {
+  forwardRef,
+  memo,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  shallowEqual,
+  useHubActions,
+  useHubSelector,
+  useHubStore,
+} from "../store/hubStore";
+import type { PaneTarget, SessionSnapshot, TimelineItem } from "../types/protocol";
+import { formatContextSize } from "../utils/agentFormat";
 import { ChatStream } from "./ChatStream";
 import { ElicitationBar } from "./ElicitationBar";
 import {
@@ -38,71 +52,755 @@ import {
 } from "./SlashCommandMenu";
 import { StatusDot, StatusPill } from "./StatusBadge";
 
-export const SessionPane: React.FC<{
+const EMPTY_TIMELINE: TimelineItem[] = [];
+const EMPTY_SESSIONS: SessionSnapshot[] = [];
+const EMPTY_PENDING_MAP: Record<string, number> = {};
+
+export interface SessionComposerHandle {
+  handleQuickPrompt: (text: string) => void;
+}
+
+interface SessionComposerProps {
+  session: SessionSnapshot;
+  pane: PaneTarget;
+}
+
+const SessionComposer = memo(
+  forwardRef<SessionComposerHandle, SessionComposerProps>(function SessionComposer(
+    { session, pane },
+    ref
+  ) {
+    const {
+      sendPrompt,
+      setConfigOption,
+      setSessionMode,
+      cancelSession,
+      closeSession,
+      clearTimeline,
+      appendLocalAssistantMessage,
+      setNewModalOpen,
+      setSplitMode,
+      setDrawerOpen,
+      setAgentsModalOpen,
+      setSessionCollabModalTabId,
+    } = useHubActions();
+    const store = useHubStore();
+
+    const [input, setInput] = useState("");
+    const [sendError, setSendError] = useState<string | null>(null);
+    const [slashDismissed, setSlashDismissed] = useState(false);
+    const [slashSelectedIndex, setSlashSelectedIndex] = useState(0);
+    const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+    const heightRafRef = useRef<number | null>(null);
+
+    const parsedSlash = useMemo(() => parseSlashQuery(input), [input]);
+    const slashEntries = useMemo(
+      () => (parsedSlash ? buildSlashEntries(session, parsedSlash) : []),
+      [session, parsedSlash]
+    );
+    const slashMenuOpen =
+      Boolean(parsedSlash) && !slashDismissed && slashEntries.length > 0;
+
+    useEffect(() => {
+      setSlashSelectedIndex(0);
+      setSlashDismissed(false);
+    }, [input, session.tab_id]);
+
+    // Batch the auto-resize layout read/write into a single animation frame so
+    // each keystroke does not force a synchronous reflow.
+    useEffect(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      if (heightRafRef.current !== null) cancelAnimationFrame(heightRafRef.current);
+      heightRafRef.current = requestAnimationFrame(() => {
+        const node = textareaRef.current;
+        if (!node) return;
+        node.style.height = "auto";
+        node.style.height = `${Math.min(Math.max(node.scrollHeight, 36), 144)}px`;
+      });
+      return () => {
+        if (heightRafRef.current !== null) {
+          cancelAnimationFrame(heightRafRef.current);
+          heightRafRef.current = null;
+        }
+      };
+    }, [input, session.tab_id]);
+
+    const buildHelpMarkdown = (target: SessionSnapshot): string => {
+      const lines: string[] = [];
+      lines.push(`### \`/\` 斜杠命令帮助 (${target.agent_name})`);
+      const acpCmds = target.available_commands ?? [];
+      if (acpCmds.length > 0) {
+        lines.push("");
+        lines.push(`**${target.agent_name} 原生 ACP 命令 (${acpCmds.length}):**`);
+        for (const cmd of acpCmds) {
+          const clean = normalizeCommandName(cmd.name);
+          const hint = cmd.input?.hint ? ` \`${cmd.input.hint}\`` : "";
+          lines.push(`- \`/${clean}\`${hint} — ${cmd.description || "Agent 命令"}`);
+        }
+      } else {
+        lines.push("");
+        lines.push(
+          `*当前 Agent 暂未通过 ACP \`available_commands_update\` 广播原生命令（您仍可直接输入 \`/命令\` 发送给 ${target.agent_name}）。*`
+        );
+      }
+
+      lines.push("");
+      lines.push("**Hmux 工作台快捷斜杠命令:**");
+      const modelOpt = findModelOption(target.config_options);
+      if (modelOpt) {
+        const choices = flattenSelectOptions(modelOpt.options)
+          .map((c) => `\`${c.value}\``)
+          .join(", ");
+        lines.push(`- \`/model <id>\` — 切换当前会话模型 (可选: ${choices})`);
+      }
+      const effortOpt = findEffortOption(target.config_options);
+      if (effortOpt) {
+        const choices = flattenSelectOptions(effortOpt.options)
+          .map((c) => `\`${c.value}\``)
+          .join(", ");
+        lines.push(`- \`/effort <level>\` — 切换推理强度档位 (可选: ${choices})`);
+      }
+      lines.push("- `/clear` — 清空当前会话面板的本地消息时间线");
+      lines.push("- `/stop` — 停止当前正在执行的轮次 (`session/cancel`)");
+      lines.push("- `/new` — 打开新建 ACP Agent 会话弹窗");
+      lines.push(
+        "- `/history` — 打开当前 Agent 的 ACP 历史会话浏览器 (`session/list` / `session/load`)"
+      );
+      lines.push("- `/split` — 切换左右双屏并列对比视图");
+      lines.push("- `/logs` — 展开或收起底部 ACP 调试日志抽屉");
+      lines.push("- `/agents` — 打开全局 Agents 配置管理");
+      lines.push("- `/close` — 关闭当前会话并销毁进程树");
+      lines.push("- `/help` — 显示本帮助信息");
+      return lines.join("\n");
+    };
+
+    /**
+     * Attempt to execute a built-in workbench or config slash command locally.
+     * Returns true if handled locally, or false if the text should be sent to the ACP agent as a prompt.
+     */
+    const tryExecuteLocalSlashCommand = async (rawText: string): Promise<boolean> => {
+      const trimmed = rawText.trim();
+      if (!trimmed.startsWith("/")) return false;
+
+      const afterSlash = trimmed.slice(1);
+      const spaceIdx = afterSlash.search(/\s/);
+      const cmdName = (
+        spaceIdx === -1 ? afterSlash : afterSlash.slice(0, spaceIdx)
+      ).toLowerCase();
+      const argText = spaceIdx === -1 ? "" : afterSlash.slice(spaceIdx + 1).trim();
+
+      // If the ACP agent explicitly advertised a command with this exact name, always forward to the agent!
+      const acpRegistered = (session.available_commands ?? []).some(
+        (c) => normalizeCommandName(c.name).toLowerCase() === cmdName
+      );
+      if (acpRegistered) {
+        return false;
+      }
+
+      switch (cmdName) {
+        case "help": {
+          setInput("");
+          setSendError(null);
+          appendLocalAssistantMessage(session.tab_id, buildHelpMarkdown(session));
+          return true;
+        }
+        case "clear": {
+          setInput("");
+          setSendError(null);
+          clearTimeline(session.tab_id);
+          return true;
+        }
+        case "stop":
+        case "cancel": {
+          setInput("");
+          setSendError(null);
+          await cancelSession(session.tab_id);
+          return true;
+        }
+        case "new": {
+          setInput("");
+          setSendError(null);
+          setNewModalOpen(true, pane, session.agent_id, "new");
+          return true;
+        }
+        case "history": {
+          setInput("");
+          setSendError(null);
+          setNewModalOpen(true, pane, session.agent_id, "history");
+          return true;
+        }
+        case "split": {
+          setInput("");
+          setSendError(null);
+          setSplitMode(!store.getState().splitMode);
+          return true;
+        }
+        case "logs": {
+          setInput("");
+          setSendError(null);
+          setDrawerOpen(!store.getState().drawerOpen);
+          return true;
+        }
+        case "agents": {
+          setInput("");
+          setSendError(null);
+          setAgentsModalOpen(true);
+          return true;
+        }
+        case "close": {
+          setInput("");
+          setSendError(null);
+          await closeSession(session.tab_id);
+          return true;
+        }
+        case "collab": {
+          const lowerArg = argText.toLowerCase();
+          if (lowerArg === "edit" || lowerArg === "config" || lowerArg === "settings") {
+            setInput("");
+            setSendError(null);
+            setSessionCollabModalTabId(session.tab_id);
+            return true;
+          }
+          if (argText) {
+            return false;
+          }
+          setInput("");
+          setSendError(null);
+          const stack =
+            session.call_stack.length > 0 ? session.call_stack.join(" -> ") : "-";
+          const collabCfg = session.collaboration;
+          const allowedDesc = collabCfg?.allowedSubAgents
+            ? collabCfg.allowedSubAgents.length > 0
+              ? collabCfg.allowedSubAgents.map((id) => `\`${id}\``).join(", ")
+              : "*(空名单 — 禁止全部)*"
+            : "全部合规 Agent";
+          const lines = [
+            "### 当前会话协作状态",
+            `- **Loopback MCP 进程注入**: ${
+              (session.mcp_injected ?? session.collaboration_enabled)
+                ? "已注入"
+                : "未注入（独立会话）"
+            }`,
+            `- **Sub-Agent 委派状态**: ${
+              session.collaboration_enabled ? "已启用" : "未启用/已暂停"
+            }`,
+            `- **层级 Depth**: \`${session.depth}\` (上限 \`${session.max_depth ?? 1}\`)`,
+            `- **调用链 Call Stack**: \`${stack}\``,
+            `- **逻辑 Sub-Agent 模式上限**: \`${
+              collabCfg?.subAgentMode ?? session.sub_agent_mode ?? "默认"
+            }\``,
+            `- **并发上限 / 空闲上限**: \`maxFanOut=${collabCfg?.maxFanOut ?? 3}\` · \`maxIdle=${
+              collabCfg?.maxIdleSubSessions ?? 6
+            }\``,
+            `- **允许的 Sub-Agent 白名单**: ${allowedDesc}`,
+            `- **已应用 ACP Mode**: \`${session.applied_session_mode ?? "默认/未设置"}\``,
+            `- **已应用模型**: \`${session.applied_model ?? "默认/未指定"}\``,
+          ];
+          if (collabCfg?.agentModels && Object.keys(collabCfg.agentModels).length > 0) {
+            const modelSummary = Object.entries(collabCfg.agentModels)
+              .map(([id, m]) => {
+                const parts: string[] = [];
+                if (m.defaultModel) parts.push(`default=${m.defaultModel}`);
+                if (m.allowedModels?.length)
+                  parts.push(`allow=[${m.allowedModels.join(", ")}]`);
+                return `\`${id}\`(${parts.join("; ")})`;
+              })
+              .join(", ");
+            lines.push(`- **模型策略覆盖**: ${modelSummary}`);
+          }
+          if (session.depth === 0) {
+            lines.push(
+              "",
+              "*提示：点击顶栏「协作状态」徽章或输入 `/collab edit` 即可直接编辑当前会话的 Sub-Agent 配置。*"
+            );
+          }
+          appendLocalAssistantMessage(session.tab_id, lines.join("\n"));
+          return true;
+        }
+        case "mode": {
+          const nativeModes = session.session_modes?.available_modes ?? [];
+          if (nativeModes.length > 0) {
+            if (!argText) {
+              setInput("/mode ");
+              setSlashDismissed(false);
+              textareaRef.current?.focus();
+              return true;
+            }
+            const matched = nativeModes.find(
+              (m) =>
+                m.id.toLowerCase() === argText.toLowerCase() ||
+                m.name.toLowerCase() === argText.toLowerCase()
+            );
+            if (!matched) {
+              setSendError(
+                `未找到会话 Mode "${argText}"，可选: ${nativeModes
+                  .map((m) => m.id)
+                  .join(", ")}`
+              );
+              return true;
+            }
+            setInput("");
+            setSendError(null);
+            try {
+              await setSessionMode(session.tab_id, matched.id);
+            } catch (err) {
+              setSendError(err instanceof Error ? err.message : String(err));
+            }
+            return true;
+          }
+          const modeOpt = session.config_options?.find(
+            (o): o is Extract<typeof o, { type: "select" }> =>
+              o.type === "select" && (o.category === "mode" || o.id === "mode")
+          );
+          if (!modeOpt) {
+            setSendError("当前 Agent 会话未声明可用的 Mode 列表");
+            return true;
+          }
+          const modeChoices = flattenSelectOptions(modeOpt.options);
+          if (!argText) {
+            setInput("/mode ");
+            setSlashDismissed(false);
+            textareaRef.current?.focus();
+            return true;
+          }
+          const matched = modeChoices.find(
+            (c) =>
+              c.value.toLowerCase() === argText.toLowerCase() ||
+              c.name.toLowerCase() === argText.toLowerCase()
+          );
+          if (!matched) {
+            setSendError(
+              `未找到会话 Mode "${argText}"，可选: ${modeChoices
+                .map((c) => c.value)
+                .join(", ")}`
+            );
+            return true;
+          }
+          setInput("");
+          setSendError(null);
+          try {
+            await setConfigOption(session.tab_id, modeOpt.id, matched.value);
+          } catch (err) {
+            setSendError(err instanceof Error ? err.message : String(err));
+          }
+          return true;
+        }
+        case "model": {
+          const modelOpt = findModelOption(session.config_options);
+          if (!modelOpt) return false;
+          const choices = flattenSelectOptions(modelOpt.options);
+          if (!argText) {
+            setInput("/model ");
+            setSlashDismissed(false);
+            textareaRef.current?.focus();
+            return true;
+          }
+          const matched = choices.find(
+            (c) =>
+              c.value.toLowerCase() === argText.toLowerCase() ||
+              c.name.toLowerCase() === argText.toLowerCase()
+          );
+          if (!matched) {
+            setSendError(
+              `未找到模型 "${argText}"，可选: ${choices.map((c) => c.value).join(", ")}`
+            );
+            return true;
+          }
+          setInput("");
+          setSendError(null);
+          try {
+            await setConfigOption(session.tab_id, modelOpt.id, matched.value);
+          } catch (err) {
+            setSendError(err instanceof Error ? err.message : String(err));
+          }
+          return true;
+        }
+        case "effort": {
+          const effortOpt = findEffortOption(session.config_options);
+          if (!effortOpt) return false;
+          const choices = flattenSelectOptions(effortOpt.options);
+          if (!argText) {
+            setInput("/effort ");
+            setSlashDismissed(false);
+            textareaRef.current?.focus();
+            return true;
+          }
+          const matched = choices.find(
+            (c) =>
+              c.value.toLowerCase() === argText.toLowerCase() ||
+              c.name.toLowerCase() === argText.toLowerCase()
+          );
+          if (!matched) {
+            setSendError(
+              `未找到 Effort 档位 "${argText}"，可选: ${choices
+                .map((c) => c.value)
+                .join(", ")}`
+            );
+            return true;
+          }
+          setInput("");
+          setSendError(null);
+          try {
+            await setConfigOption(session.tab_id, effortOpt.id, matched.value);
+          } catch (err) {
+            setSendError(err instanceof Error ? err.message : String(err));
+          }
+          return true;
+        }
+        default:
+          return false;
+      }
+    };
+
+    const handleSelectSlashEntry = async (entry: SlashMenuEntry) => {
+      if (entry.mode === "fill_input") {
+        const nextVal = `${entry.commandText} `;
+        setInput(nextVal);
+        setSlashDismissed(false);
+        textareaRef.current?.focus();
+        return;
+      }
+      if (entry.mode === "local_action") {
+        await tryExecuteLocalSlashCommand(entry.commandText);
+        return;
+      }
+      // mode === "send_prompt"
+      setInput("");
+      setSlashDismissed(true);
+      await handleSend(entry.commandText);
+    };
+
+    const handleSend = async (overrideText?: string) => {
+      const textToSend = (overrideText ?? input).trim();
+      if (!textToSend) {
+        return;
+      }
+      if (await tryExecuteLocalSlashCommand(textToSend)) {
+        return;
+      }
+      if (session.status !== "idle" && session.status !== "starting") {
+        return;
+      }
+      setSendError(null);
+      if (overrideText === undefined) {
+        setInput("");
+      }
+      try {
+        await sendPrompt(session.tab_id, textToSend);
+      } catch (err) {
+        setSendError(err instanceof Error ? err.message : String(err));
+      }
+    };
+
+    // Expose a stable imperative bridge so the parent (and ChatStream's
+    // memoized quick prompts) can trigger a send without re-rendering the
+    // composer on every keystroke.
+    const sendRef = useRef<(text?: string) => void>(() => {});
+    sendRef.current = (text) => {
+      void handleSend(text);
+    };
+    useImperativeHandle(
+      ref,
+      () => ({
+        handleQuickPrompt: (text: string) => {
+          sendRef.current(text);
+        },
+      }),
+      []
+    );
+
+    const canSend =
+      (session.status === "idle" || session.status === "starting") &&
+      input.trim().length > 0;
+    const isBusy =
+      session.status === "running" ||
+      session.status === "waiting_permission" ||
+      session.status === "waiting_elicitation";
+
+    return (
+      <div className="hmux-panel relative z-20 shrink-0 border-t px-4 py-3">
+        <SessionConfigBar session={session} onError={setSendError} />
+
+        {sendError && (
+          <div className="mb-2 flex items-center justify-between rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-500">
+            <span>{sendError}</span>
+            <button
+              type="button"
+              onClick={() => setSendError(null)}
+              className="ml-2 hover:opacity-75"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
+        <div
+          className={`relative flex items-end gap-2 rounded-2xl border bg-[var(--bg-input)] px-2.5 py-1.5 shadow-2xs transition-all ${
+            slashMenuOpen
+              ? "border-indigo-500/70 ring-3 ring-indigo-500/15"
+              : "border-[var(--border-default)] focus-within:border-[var(--border-accent)] focus-within:ring-3 focus-within:ring-[var(--accent-soft-bg)]"
+          } ${
+            session.status !== "idle" && session.status !== "starting"
+              ? "opacity-75"
+              : ""
+          }`}
+        >
+          {slashMenuOpen && (
+            <SlashCommandMenu
+              entries={slashEntries}
+              selectedIndex={slashSelectedIndex}
+              session={session}
+              onHighlight={setSlashSelectedIndex}
+              onSelect={(entry) => void handleSelectSlashEntry(entry)}
+              onClose={() => setSlashDismissed(true)}
+            />
+          )}
+
+          <button
+            type="button"
+            disabled={session.status !== "idle" && session.status !== "starting"}
+            onClick={() => {
+              if (input.trim().startsWith("/")) {
+                setSlashDismissed((v) => !v);
+              } else {
+                setInput("/");
+                setSlashDismissed(false);
+              }
+              textareaRef.current?.focus();
+            }}
+            title={
+              (session.available_commands?.length ?? 0) > 0
+                ? `斜杠命令菜单 (${session.available_commands?.length} 项 Agent 原生命令)`
+                : "打开 / 斜杠命令菜单"
+            }
+            className={`group relative inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-xs font-semibold transition-all duration-150 select-none disabled:cursor-not-allowed disabled:opacity-40 ${
+              slashMenuOpen || input.trim().startsWith("/")
+                ? "border-indigo-500/60 bg-gradient-to-b from-indigo-500/20 to-indigo-600/15 text-indigo-600 shadow-[0_1px_6px_-1px_rgba(99,102,241,0.3),inset_0_1px_0_rgba(255,255,255,0.12)] dark:border-indigo-400/50 dark:text-indigo-300"
+                : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] hover:border-indigo-500/45 hover:bg-indigo-500/10 hover:text-indigo-600 active:scale-95 dark:hover:text-indigo-300"
+            }`}
+          >
+            <IconSlashCommand
+              size={15}
+              className="transition-transform duration-150 group-hover:scale-105"
+            />
+            {(session.available_commands?.length ?? 0) > 0 && (
+              <span
+                className={`inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 font-mono text-[10px] leading-none font-bold transition-colors ${
+                  slashMenuOpen || input.trim().startsWith("/")
+                    ? "bg-indigo-500 text-white"
+                    : "bg-indigo-500/15 text-indigo-600 group-hover:bg-indigo-500/25 dark:bg-indigo-500/20 dark:text-indigo-300"
+                }`}
+              >
+                {session.available_commands?.length}
+              </span>
+            )}
+          </button>
+
+          <textarea
+            ref={textareaRef}
+            rows={1}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              const isCtrlOnly =
+                e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+              if (slashMenuOpen && slashEntries.length > 0) {
+                if (
+                  e.key === "ArrowDown" ||
+                  (isCtrlOnly && e.key.toLowerCase() === "n")
+                ) {
+                  e.preventDefault();
+                  setSlashSelectedIndex((i) => (i + 1) % slashEntries.length);
+                  return;
+                }
+                if (
+                  e.key === "ArrowUp" ||
+                  (isCtrlOnly && e.key.toLowerCase() === "p")
+                ) {
+                  e.preventDefault();
+                  setSlashSelectedIndex(
+                    (i) => (i - 1 + slashEntries.length) % slashEntries.length
+                  );
+                  return;
+                }
+                if (
+                  e.key === "Escape" ||
+                  (isCtrlOnly && e.key.toLowerCase() === "g")
+                ) {
+                  e.preventDefault();
+                  setSlashDismissed(true);
+                  return;
+                }
+                if (e.key === "Tab") {
+                  e.preventDefault();
+                  const picked = slashEntries[slashSelectedIndex];
+                  if (picked) {
+                    setInput(`${picked.commandText} `);
+                    setSlashDismissed(false);
+                  }
+                  return;
+                }
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  const picked = slashEntries[slashSelectedIndex];
+                  if (picked && parsedSlash) {
+                    // When user hasn't typed custom free-form arguments for an ACP command yet,
+                    // or is selecting a specific sub-option / command from the menu:
+                    const exactWithArgs =
+                      parsedSlash.hasSpaceAfterCmd &&
+                      parsedSlash.argQuery.length > 0 &&
+                      !picked.argValue;
+                    if (!exactWithArgs) {
+                      e.preventDefault();
+                      void handleSelectSlashEntry(picked);
+                      return;
+                    }
+                  }
+                }
+              }
+
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void handleSend();
+              }
+            }}
+            placeholder={
+              session.status === "idle"
+                ? `发送指令给 ${session.agent_name}，输入 / 唤起命令菜单 (Enter 发送，Shift+Enter / Ctrl+J 换行)...`
+                : session.status === "starting"
+                  ? `Agent 正在初始化中，可先输入指令或 /命令 给 ${session.agent_name} (Enter 入队自动发送)...`
+                  : session.status === "waiting_permission"
+                    ? "当前会话正在等待权限审批，请先在上方审批条或全局审批中心处理..."
+                    : session.status === "waiting_elicitation"
+                      ? "当前会话正在等待补充信息 (Elicitation)，请先在上方交互卡片中填写或处理..."
+                      : `Agent 正在执行中 (${session.status})...`
+            }
+            disabled={session.status !== "idle" && session.status !== "starting"}
+            className="block max-h-36 min-h-9 w-full flex-1 resize-none bg-transparent px-1.5 py-2 text-sm leading-5 text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none disabled:cursor-not-allowed"
+          />
+
+          {isBusy ? (
+            <button
+              type="button"
+              onClick={() => void cancelSession(session.tab_id)}
+              title="停止当前生成轮次 (session/cancel)"
+              className="group inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-amber-500/50 bg-gradient-to-b from-amber-500/20 to-amber-600/15 px-3.5 text-xs font-semibold text-amber-600 shadow-[0_2px_8px_-2px_rgba(245,158,11,0.25),inset_0_1px_0_rgba(255,255,255,0.1)] transition-all duration-150 select-none hover:border-amber-500/70 hover:from-amber-500/30 hover:to-amber-600/25 active:scale-95 dark:text-amber-300"
+            >
+              <IconStop
+                size={12}
+                className="transition-transform duration-150 group-hover:scale-105"
+              />
+              <span>停止生成</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!canSend}
+              onClick={() => void handleSend()}
+              title={canSend ? "发送指令 (Enter)" : "请输入指令内容后发送"}
+              className={`group inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition-all duration-150 select-none ${
+                canSend
+                  ? "border-indigo-500/80 bg-gradient-to-b from-indigo-500 to-indigo-600 text-white shadow-[0_2px_10px_-2px_rgba(79,70,229,0.55),inset_0_1px_0_rgba(255,255,255,0.22)] hover:from-indigo-400 hover:to-indigo-500 hover:shadow-[0_4px_14px_-2px_rgba(79,70,229,0.65)] active:scale-95"
+                  : "cursor-not-allowed border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 text-[var(--text-muted)] opacity-75"
+              }`}
+            >
+              <IconSend
+                size={13}
+                className={`transition-transform duration-150 ${
+                  canSend ? "group-hover:translate-x-0.5" : "opacity-70"
+                }`}
+              />
+              <span>发送</span>
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  })
+);
+SessionComposer.displayName = "SessionComposer";
+
+export const SessionPane = memo(function SessionPane({
+  tabId,
+  pane,
+}: {
   tabId: string | null;
   pane: PaneTarget;
-}> = ({ tabId, pane }) => {
+}) {
   const {
-    state,
     selectTab,
     openInSplit,
     setSplitMode,
     swapPanes,
     setFocusedPane,
-    setDrawerOpen,
     setNewModalOpen,
     setAgentsModalOpen,
     setSessionCollabModalTabId,
     setApprovalCenterOpen,
-    sendPrompt,
-    setConfigOption,
-    setSessionMode,
     cancelSession,
     closeSession,
-    clearTimeline,
-    appendLocalAssistantMessage,
-  } = useHub();
+  } = useHubActions();
 
-  const [input, setInput] = useState("");
-  const [sendError, setSendError] = useState<string | null>(null);
+  const session = useHubSelector((s) => (tabId ? s.sessions[tabId] : undefined));
+  const timeline = useHubSelector((s) =>
+    tabId ? (s.timelines[tabId] ?? EMPTY_TIMELINE) : EMPTY_TIMELINE
+  );
+  const focusedPane = useHubSelector((s) => s.focusedPane);
+  const splitMode = useHubSelector((s) => s.splitMode);
+  const activeTabId = useHubSelector((s) => s.activeTabId);
+  const secondaryTabId = useHubSelector((s) => s.secondaryTabId);
+  const agents = useHubSelector((s) => s.agents);
+
+  const parentSession = useHubSelector((s) => {
+    const sess = tabId ? s.sessions[tabId] : undefined;
+    const pid = sess?.parent_tab_id;
+    return pid ? s.sessions[pid] : undefined;
+  });
+
+  const childSessions = useHubSelector((s) => {
+    const sess = tabId ? s.sessions[tabId] : undefined;
+    if (!sess || sess.child_tab_ids.length === 0) return EMPTY_SESSIONS;
+    const out: SessionSnapshot[] = [];
+    for (const id of sess.child_tab_ids) {
+      const c = s.sessions[id];
+      if (c) out.push(c);
+    }
+    return out.length === 0 ? EMPTY_SESSIONS : out;
+  }, shallowEqual);
+
+  const childPendingMap = useHubSelector((s) => {
+    const sess = tabId ? s.sessions[tabId] : undefined;
+    if (!sess || sess.child_tab_ids.length === 0) return EMPTY_PENDING_MAP;
+    const map: Record<string, number> = {};
+    for (const id of sess.child_tab_ids) {
+      map[id] =
+        (s.pendingPermissions[id]?.length ?? 0) +
+        (s.pendingElicitations[id]?.length ?? 0);
+    }
+    return map;
+  }, shallowEqual);
+
+  const otherSessions = useHubSelector((s) => {
+    if (tabId && s.sessions[tabId]) return EMPTY_SESSIONS;
+    const out: SessionSnapshot[] = [];
+    for (const id of s.sessionOrder) {
+      const sess = s.sessions[id];
+      if (!sess) continue;
+      if (pane === "secondary" && sess.tab_id === s.activeTabId) continue;
+      out.push(sess);
+    }
+    return out.length === 0 ? EMPTY_SESSIONS : out;
+  }, shallowEqual);
+
   const [cwdCopied, setCwdCopied] = useState(false);
   const [ctxDetailOpen, setCtxDetailOpen] = useState(false);
-  const [slashDismissed, setSlashDismissed] = useState(false);
-  const [slashSelectedIndex, setSlashSelectedIndex] = useState(0);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerRef = useRef<SessionComposerHandle | null>(null);
 
-  const session = tabId ? state.sessions[tabId] : undefined;
-  const timeline = tabId ? (state.timelines[tabId] ?? []) : [];
-  const isFocused = state.focusedPane === pane;
+  const handleQuickPrompt = useCallback((text: string) => {
+    composerRef.current?.handleQuickPrompt(text);
+  }, []);
 
-  const parsedSlash = useMemo(() => parseSlashQuery(input), [input]);
-  const slashEntries = useMemo(
-    () => (session && parsedSlash ? buildSlashEntries(session, parsedSlash) : []),
-    [session, parsedSlash]
-  );
-  const slashMenuOpen =
-    Boolean(session) &&
-    Boolean(parsedSlash) &&
-    !slashDismissed &&
-    slashEntries.length > 0;
-
-  useEffect(() => {
-    setSlashSelectedIndex(0);
-    setSlashDismissed(false);
-  }, [input, tabId]);
-
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(Math.max(el.scrollHeight, 36), 144)}px`;
-  }, [input, tabId]);
-
-  const parentSession =
-    session?.parent_tab_id ? state.sessions[session.parent_tab_id] : undefined;
-  const childSessions = (session?.child_tab_ids ?? [])
-    .map((id) => state.sessions[id])
-    .filter((c): c is SessionSnapshot => Boolean(c));
+  const isFocused = focusedPane === pane;
 
   const handleCopyCwd = async () => {
     if (!session) return;
@@ -115,372 +813,8 @@ export const SessionPane: React.FC<{
     }
   };
 
-  const buildHelpMarkdown = (target: SessionSnapshot): string => {
-    const lines: string[] = [];
-    lines.push(`### \`/\` 斜杠命令帮助 (${target.agent_name})`);
-    const acpCmds = target.available_commands ?? [];
-    if (acpCmds.length > 0) {
-      lines.push("");
-      lines.push(`**${target.agent_name} 原生 ACP 命令 (${acpCmds.length}):**`);
-      for (const cmd of acpCmds) {
-        const clean = normalizeCommandName(cmd.name);
-        const hint = cmd.input?.hint ? ` \`${cmd.input.hint}\`` : "";
-        lines.push(`- \`/${clean}\`${hint} — ${cmd.description || "Agent 命令"}`);
-      }
-    } else {
-      lines.push("");
-      lines.push(
-        `*当前 Agent 暂未通过 ACP \`available_commands_update\` 广播原生命令（您仍可直接输入 \`/命令\` 发送给 ${target.agent_name}）。*`
-      );
-    }
-
-    lines.push("");
-    lines.push("**Hmux 工作台快捷斜杠命令:**");
-    const modelOpt = findModelOption(target.config_options);
-    if (modelOpt) {
-      const choices = flattenSelectOptions(modelOpt.options)
-        .map((c) => `\`${c.value}\``)
-        .join(", ");
-      lines.push(`- \`/model <id>\` — 切换当前会话模型 (可选: ${choices})`);
-    }
-    const effortOpt = findEffortOption(target.config_options);
-    if (effortOpt) {
-      const choices = flattenSelectOptions(effortOpt.options)
-        .map((c) => `\`${c.value}\``)
-        .join(", ");
-      lines.push(`- \`/effort <level>\` — 切换推理强度档位 (可选: ${choices})`);
-    }
-    lines.push("- `/clear` — 清空当前会话面板的本地消息时间线");
-    lines.push("- `/stop` — 停止当前正在执行的轮次 (`session/cancel`)");
-    lines.push("- `/new` — 打开新建 ACP Agent 会话弹窗");
-    lines.push("- `/history` — 打开当前 Agent 的 ACP 历史会话浏览器 (`session/list` / `session/load`)");
-    lines.push("- `/split` — 切换左右双屏并列对比视图");
-    lines.push("- `/logs` — 展开或收起底部 ACP 调试日志抽屉");
-    lines.push("- `/agents` — 打开全局 Agents 配置管理");
-    lines.push("- `/close` — 关闭当前会话并销毁进程树");
-    lines.push("- `/help` — 显示本帮助信息");
-    return lines.join("\n");
-  };
-
-  /**
-   * Attempt to execute a built-in workbench or config slash command locally.
-   * Returns true if handled locally, or false if the text should be sent to the ACP agent as a prompt.
-   */
-  const tryExecuteLocalSlashCommand = async (rawText: string): Promise<boolean> => {
-    if (!session) return false;
-    const trimmed = rawText.trim();
-    if (!trimmed.startsWith("/")) return false;
-
-    const afterSlash = trimmed.slice(1);
-    const spaceIdx = afterSlash.search(/\s/);
-    const cmdName = (
-      spaceIdx === -1 ? afterSlash : afterSlash.slice(0, spaceIdx)
-    ).toLowerCase();
-    const argText = spaceIdx === -1 ? "" : afterSlash.slice(spaceIdx + 1).trim();
-
-    // If the ACP agent explicitly advertised a command with this exact name, always forward to the agent!
-    const acpRegistered = (session.available_commands ?? []).some(
-      (c) => normalizeCommandName(c.name).toLowerCase() === cmdName
-    );
-    if (acpRegistered) {
-      return false;
-    }
-
-    switch (cmdName) {
-      case "help": {
-        setInput("");
-        setSendError(null);
-        appendLocalAssistantMessage(session.tab_id, buildHelpMarkdown(session));
-        return true;
-      }
-      case "clear": {
-        setInput("");
-        setSendError(null);
-        clearTimeline(session.tab_id);
-        return true;
-      }
-      case "stop":
-      case "cancel": {
-        setInput("");
-        setSendError(null);
-        await cancelSession(session.tab_id);
-        return true;
-      }
-      case "new": {
-        setInput("");
-        setSendError(null);
-        setNewModalOpen(true, pane, session.agent_id, "new");
-        return true;
-      }
-      case "history": {
-        setInput("");
-        setSendError(null);
-        setNewModalOpen(true, pane, session.agent_id, "history");
-        return true;
-      }
-      case "split": {
-        setInput("");
-        setSendError(null);
-        setSplitMode(!state.splitMode);
-        return true;
-      }
-      case "logs": {
-        setInput("");
-        setSendError(null);
-        setDrawerOpen(!state.drawerOpen);
-        return true;
-      }
-      case "agents": {
-        setInput("");
-        setSendError(null);
-        setAgentsModalOpen(true);
-        return true;
-      }
-      case "close": {
-        setInput("");
-        setSendError(null);
-        await closeSession(session.tab_id);
-        return true;
-      }
-      case "collab": {
-        const lowerArg = argText.toLowerCase();
-        if (lowerArg === "edit" || lowerArg === "config" || lowerArg === "settings") {
-          setInput("");
-          setSendError(null);
-          setSessionCollabModalTabId(session.tab_id);
-          return true;
-        }
-        if (argText) {
-          return false;
-        }
-        setInput("");
-        setSendError(null);
-        const stack =
-          session.call_stack.length > 0 ? session.call_stack.join(" -> ") : "-";
-        const collabCfg = session.collaboration;
-        const allowedDesc = collabCfg?.allowedSubAgents
-          ? collabCfg.allowedSubAgents.length > 0
-            ? collabCfg.allowedSubAgents.map((id) => `\`${id}\``).join(", ")
-            : "*(空名单 — 禁止全部)*"
-          : "全部合规 Agent";
-        const lines = [
-          "### 当前会话协作状态",
-          `- **Loopback MCP 进程注入**: ${
-            (session.mcp_injected ?? session.collaboration_enabled) ? "已注入" : "未注入（独立会话）"
-          }`,
-          `- **Sub-Agent 委派状态**: ${session.collaboration_enabled ? "已启用" : "未启用/已暂停"}`,
-          `- **层级 Depth**: \`${session.depth}\` (上限 \`${session.max_depth ?? 1}\`)`,
-          `- **调用链 Call Stack**: \`${stack}\``,
-          `- **逻辑 Sub-Agent 模式上限**: \`${
-            collabCfg?.subAgentMode ?? session.sub_agent_mode ?? "默认"
-          }\``,
-          `- **并发上限 / 空闲上限**: \`maxFanOut=${collabCfg?.maxFanOut ?? 3}\` · \`maxIdle=${
-            collabCfg?.maxIdleSubSessions ?? 6
-          }\``,
-          `- **允许的 Sub-Agent 白名单**: ${allowedDesc}`,
-          `- **已应用 ACP Mode**: \`${session.applied_session_mode ?? "默认/未设置"}\``,
-          `- **已应用模型**: \`${session.applied_model ?? "默认/未指定"}\``,
-        ];
-        if (collabCfg?.agentModels && Object.keys(collabCfg.agentModels).length > 0) {
-          const modelSummary = Object.entries(collabCfg.agentModels)
-            .map(([id, m]) => {
-              const parts: string[] = [];
-              if (m.defaultModel) parts.push(`default=${m.defaultModel}`);
-              if (m.allowedModels?.length) parts.push(`allow=[${m.allowedModels.join(", ")}]`);
-              return `\`${id}\`(${parts.join("; ")})`;
-            })
-            .join(", ");
-          lines.push(`- **模型策略覆盖**: ${modelSummary}`);
-        }
-        if (session.depth === 0) {
-          lines.push(
-            "",
-            "*提示：点击顶栏「协作状态」徽章或输入 `/collab edit` 即可直接编辑当前会话的 Sub-Agent 配置。*"
-          );
-        }
-        appendLocalAssistantMessage(session.tab_id, lines.join("\n"));
-        return true;
-      }
-      case "mode": {
-        const nativeModes = session.session_modes?.available_modes ?? [];
-        if (nativeModes.length > 0) {
-          if (!argText) {
-            setInput("/mode ");
-            setSlashDismissed(false);
-            textareaRef.current?.focus();
-            return true;
-          }
-          const matched = nativeModes.find(
-            (m) =>
-              m.id.toLowerCase() === argText.toLowerCase() ||
-              m.name.toLowerCase() === argText.toLowerCase()
-          );
-          if (!matched) {
-            setSendError(
-              `未找到会话 Mode "${argText}"，可选: ${nativeModes.map((m) => m.id).join(", ")}`
-            );
-            return true;
-          }
-          setInput("");
-          setSendError(null);
-          try {
-            await setSessionMode(session.tab_id, matched.id);
-          } catch (err) {
-            setSendError(err instanceof Error ? err.message : String(err));
-          }
-          return true;
-        }
-        const modeOpt = session.config_options?.find(
-          (o): o is Extract<typeof o, { type: "select" }> =>
-            o.type === "select" && (o.category === "mode" || o.id === "mode")
-        );
-        if (!modeOpt) {
-          setSendError("当前 Agent 会话未声明可用的 Mode 列表");
-          return true;
-        }
-        const modeChoices = flattenSelectOptions(modeOpt.options);
-        if (!argText) {
-          setInput("/mode ");
-          setSlashDismissed(false);
-          textareaRef.current?.focus();
-          return true;
-        }
-        const matched = modeChoices.find(
-          (c) =>
-            c.value.toLowerCase() === argText.toLowerCase() ||
-            c.name.toLowerCase() === argText.toLowerCase()
-        );
-        if (!matched) {
-          setSendError(
-            `未找到会话 Mode "${argText}"，可选: ${modeChoices.map((c) => c.value).join(", ")}`
-          );
-          return true;
-        }
-        setInput("");
-        setSendError(null);
-        try {
-          await setConfigOption(session.tab_id, modeOpt.id, matched.value);
-        } catch (err) {
-          setSendError(err instanceof Error ? err.message : String(err));
-        }
-        return true;
-      }
-      case "model": {
-        const modelOpt = findModelOption(session.config_options);
-        if (!modelOpt) return false;
-        const choices = flattenSelectOptions(modelOpt.options);
-        if (!argText) {
-          setInput("/model ");
-          setSlashDismissed(false);
-          textareaRef.current?.focus();
-          return true;
-        }
-        const matched = choices.find(
-          (c) =>
-            c.value.toLowerCase() === argText.toLowerCase() ||
-            c.name.toLowerCase() === argText.toLowerCase()
-        );
-        if (!matched) {
-          setSendError(
-            `未找到模型 "${argText}"，可选: ${choices.map((c) => c.value).join(", ")}`
-          );
-          return true;
-        }
-        setInput("");
-        setSendError(null);
-        try {
-          await setConfigOption(session.tab_id, modelOpt.id, matched.value);
-        } catch (err) {
-          setSendError(err instanceof Error ? err.message : String(err));
-        }
-        return true;
-      }
-      case "effort": {
-        const effortOpt = findEffortOption(session.config_options);
-        if (!effortOpt) return false;
-        const choices = flattenSelectOptions(effortOpt.options);
-        if (!argText) {
-          setInput("/effort ");
-          setSlashDismissed(false);
-          textareaRef.current?.focus();
-          return true;
-        }
-        const matched = choices.find(
-          (c) =>
-            c.value.toLowerCase() === argText.toLowerCase() ||
-            c.name.toLowerCase() === argText.toLowerCase()
-        );
-        if (!matched) {
-          setSendError(
-            `未找到 Effort 档位 "${argText}"，可选: ${choices.map((c) => c.value).join(", ")}`
-          );
-          return true;
-        }
-        setInput("");
-        setSendError(null);
-        try {
-          await setConfigOption(session.tab_id, effortOpt.id, matched.value);
-        } catch (err) {
-          setSendError(err instanceof Error ? err.message : String(err));
-        }
-        return true;
-      }
-      default:
-        return false;
-    }
-  };
-
-  const handleSelectSlashEntry = async (entry: SlashMenuEntry) => {
-    if (!session) return;
-    if (entry.mode === "fill_input") {
-      const nextVal = `${entry.commandText} `;
-      setInput(nextVal);
-      setSlashDismissed(false);
-      textareaRef.current?.focus();
-      return;
-    }
-    if (entry.mode === "local_action") {
-      await tryExecuteLocalSlashCommand(entry.commandText);
-      return;
-    }
-    // mode === "send_prompt"
-    setInput("");
-    setSlashDismissed(true);
-    await handleSend(entry.commandText);
-  };
-
-  const handleSend = async (overrideText?: string) => {
-    const textToSend = (overrideText ?? input).trim();
-    if (!session || !textToSend) {
-      return;
-    }
-    if (await tryExecuteLocalSlashCommand(textToSend)) {
-      return;
-    }
-    if (session.status !== "idle" && session.status !== "starting") {
-      return;
-    }
-    setSendError(null);
-    if (overrideText === undefined) {
-      setInput("");
-    }
-    try {
-      await sendPrompt(session.tab_id, textToSend);
-    } catch (err) {
-      setSendError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
   // Empty Pane State
   if (!session) {
-    const otherSessions = state.sessionOrder
-      .map((id) => state.sessions[id])
-      .filter(
-        (s): s is SessionSnapshot =>
-          Boolean(s) &&
-          (pane === "primary" ? true : s.tab_id !== state.activeTabId)
-      );
-
     return (
       <div
         onClick={() => setFocusedPane(pane)}
@@ -566,15 +900,7 @@ export const SessionPane: React.FC<{
     );
   }
 
-  const canSend =
-    (session.status === "idle" || session.status === "starting") &&
-    input.trim().length > 0;
-  const isBusy =
-    session.status === "running" ||
-    session.status === "waiting_permission" ||
-    session.status === "waiting_elicitation";
-
-  const agentDef = state.agents.find((a) => a.id === session.agent_id);
+  const agentDef = agents.find((a) => a.id === session.agent_id);
   const activeModelLabel = findOptionDisplayName(
     findModelOption(session.config_options)
   );
@@ -603,20 +929,18 @@ export const SessionPane: React.FC<{
   return (
     <section
       onMouseDownCapture={() => {
-        if (state.focusedPane !== pane) {
+        if (focusedPane !== pane) {
           setFocusedPane(pane);
         }
       }}
       className={`flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden transition-colors ${
-        state.splitMode && isFocused
-          ? "ring-1 ring-inset ring-indigo-500/30"
-          : ""
+        splitMode && isFocused ? "ring-1 ring-inset ring-indigo-500/30" : ""
       }`}
     >
       {/* Session Header Bar */}
       <div className="hmux-panel-alt relative z-20 flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-1.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          {state.splitMode && (
+          {splitMode && (
             <span
               className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
                 pane === "primary"
@@ -894,7 +1218,7 @@ export const SessionPane: React.FC<{
 
         {/* Right Pane Actions */}
         <div className="flex shrink-0 items-center gap-1.5">
-          {!state.splitMode && (
+          {!splitMode && (
             <button
               type="button"
               onClick={() => {
@@ -914,7 +1238,7 @@ export const SessionPane: React.FC<{
             </button>
           )}
 
-          {state.splitMode && pane === "secondary" && (
+          {splitMode && pane === "secondary" && (
             <>
               <button
                 type="button"
@@ -938,7 +1262,13 @@ export const SessionPane: React.FC<{
           <button
             type="button"
             onClick={() => void cancelSession(session.tab_id)}
-            disabled={!isBusy}
+            disabled={
+              !(
+                session.status === "running" ||
+                session.status === "waiting_permission" ||
+                session.status === "waiting_elicitation"
+              )
+            }
             className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-600 transition-colors hover:bg-amber-500/20 disabled:opacity-35 dark:text-amber-300"
             title="发送 session/cancel (级联停止所有子会话)"
           >
@@ -1000,14 +1330,12 @@ export const SessionPane: React.FC<{
 
           <div className="flex items-center gap-1.5">
             {childSessions.map((child) => {
-              const childPending =
-                (state.pendingPermissions[child.tab_id] ?? []).length +
-                (state.pendingElicitations[child.tab_id] ?? []).length;
+              const childPending = childPendingMap[child.tab_id] ?? 0;
               const isOpenInOtherPane =
                 (pane === "primary" &&
-                  state.splitMode &&
-                  state.secondaryTabId === child.tab_id) ||
-                (pane === "secondary" && state.activeTabId === child.tab_id);
+                  splitMode &&
+                  secondaryTabId === child.tab_id) ||
+                (pane === "secondary" && activeTabId === child.tab_id);
 
               return (
                 <div
@@ -1063,210 +1391,16 @@ export const SessionPane: React.FC<{
       <ChatStream
         items={timeline}
         session={session}
-        onQuickPrompt={(text) => void handleSend(text)}
+        onQuickPrompt={handleQuickPrompt}
       />
 
       {/* Floating Permission & Elicitation Bars */}
       <ElicitationBar tabId={session.tab_id} />
       <PermissionBar tabId={session.tab_id} />
 
-      {/* Prompt Input Composer */}
-      <div className="hmux-panel relative z-20 shrink-0 border-t px-4 py-3">
-        <SessionConfigBar session={session} onError={setSendError} />
-
-        {sendError && (
-          <div className="mb-2 flex items-center justify-between rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-500">
-            <span>{sendError}</span>
-            <button
-              type="button"
-              onClick={() => setSendError(null)}
-              className="ml-2 hover:opacity-75"
-            >
-              ✕
-            </button>
-          </div>
-        )}
-
-        <div
-          className={`relative flex items-end gap-2 rounded-2xl border bg-[var(--bg-input)] px-2.5 py-1.5 shadow-2xs transition-all ${
-            slashMenuOpen
-              ? "border-indigo-500/70 ring-3 ring-indigo-500/15"
-              : "border-[var(--border-default)] focus-within:border-[var(--border-accent)] focus-within:ring-3 focus-within:ring-[var(--accent-soft-bg)]"
-          } ${
-            session.status !== "idle" && session.status !== "starting"
-              ? "opacity-75"
-              : ""
-          }`}
-        >
-          {slashMenuOpen && (
-            <SlashCommandMenu
-              entries={slashEntries}
-              selectedIndex={slashSelectedIndex}
-              session={session}
-              onHighlight={setSlashSelectedIndex}
-              onSelect={(entry) => void handleSelectSlashEntry(entry)}
-              onClose={() => setSlashDismissed(true)}
-            />
-          )}
-
-          <button
-            type="button"
-            disabled={session.status !== "idle" && session.status !== "starting"}
-            onClick={() => {
-              if (input.trim().startsWith("/")) {
-                setSlashDismissed((v) => !v);
-              } else {
-                setInput("/");
-                setSlashDismissed(false);
-              }
-              textareaRef.current?.focus();
-            }}
-            title={
-              (session.available_commands?.length ?? 0) > 0
-                ? `斜杠命令菜单 (${session.available_commands?.length} 项 Agent 原生命令)`
-                : "打开 / 斜杠命令菜单"
-            }
-            className={`group relative inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-xs font-semibold transition-all duration-150 select-none disabled:cursor-not-allowed disabled:opacity-40 ${
-              slashMenuOpen || input.trim().startsWith("/")
-                ? "border-indigo-500/60 bg-gradient-to-b from-indigo-500/20 to-indigo-600/15 text-indigo-600 shadow-[0_1px_6px_-1px_rgba(99,102,241,0.3),inset_0_1px_0_rgba(255,255,255,0.12)] dark:border-indigo-400/50 dark:text-indigo-300"
-                : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] hover:border-indigo-500/45 hover:bg-indigo-500/10 hover:text-indigo-600 active:scale-95 dark:hover:text-indigo-300"
-            }`}
-          >
-            <IconSlashCommand
-              size={15}
-              className="transition-transform duration-150 group-hover:scale-105"
-            />
-            {(session.available_commands?.length ?? 0) > 0 && (
-              <span
-                className={`inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 font-mono text-[10px] leading-none font-bold transition-colors ${
-                  slashMenuOpen || input.trim().startsWith("/")
-                    ? "bg-indigo-500 text-white"
-                    : "bg-indigo-500/15 text-indigo-600 group-hover:bg-indigo-500/25 dark:bg-indigo-500/20 dark:text-indigo-300"
-                }`}
-              >
-                {session.available_commands?.length}
-              </span>
-            )}
-          </button>
-
-          <textarea
-            ref={textareaRef}
-            rows={1}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              const isCtrlOnly =
-                e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
-              if (slashMenuOpen && slashEntries.length > 0) {
-                if (
-                  e.key === "ArrowDown" ||
-                  (isCtrlOnly && e.key.toLowerCase() === "n")
-                ) {
-                  e.preventDefault();
-                  setSlashSelectedIndex((i) => (i + 1) % slashEntries.length);
-                  return;
-                }
-                if (
-                  e.key === "ArrowUp" ||
-                  (isCtrlOnly && e.key.toLowerCase() === "p")
-                ) {
-                  e.preventDefault();
-                  setSlashSelectedIndex(
-                    (i) => (i - 1 + slashEntries.length) % slashEntries.length
-                  );
-                  return;
-                }
-                if (
-                  e.key === "Escape" ||
-                  (isCtrlOnly && e.key.toLowerCase() === "g")
-                ) {
-                  e.preventDefault();
-                  setSlashDismissed(true);
-                  return;
-                }
-                if (e.key === "Tab") {
-                  e.preventDefault();
-                  const picked = slashEntries[slashSelectedIndex];
-                  if (picked) {
-                    setInput(`${picked.commandText} `);
-                    setSlashDismissed(false);
-                  }
-                  return;
-                }
-                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  const picked = slashEntries[slashSelectedIndex];
-                  if (picked && parsedSlash) {
-                    // When user hasn't typed custom free-form arguments for an ACP command yet,
-                    // or is selecting a specific sub-option / command from the menu:
-                    const exactWithArgs =
-                      parsedSlash.hasSpaceAfterCmd &&
-                      parsedSlash.argQuery.length > 0 &&
-                      !picked.argValue;
-                    if (!exactWithArgs) {
-                      e.preventDefault();
-                      void handleSelectSlashEntry(picked);
-                      return;
-                    }
-                  }
-                }
-              }
-
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                void handleSend();
-              }
-            }}
-            placeholder={
-              session.status === "idle"
-                ? `发送指令给 ${session.agent_name}，输入 / 唤起命令菜单 (Enter 发送，Shift+Enter / Ctrl+J 换行)...`
-                : session.status === "starting"
-                  ? `Agent 正在初始化中，可先输入指令或 /命令 给 ${session.agent_name} (Enter 入队自动发送)...`
-                  : session.status === "waiting_permission"
-                    ? "当前会话正在等待权限审批，请先在上方审批条或全局审批中心处理..."
-                    : session.status === "waiting_elicitation"
-                      ? "当前会话正在等待补充信息 (Elicitation)，请先在上方交互卡片中填写或处理..."
-                      : `Agent 正在执行中 (${session.status})...`
-            }
-            disabled={session.status !== "idle" && session.status !== "starting"}
-            className="block max-h-36 min-h-9 w-full flex-1 resize-none bg-transparent px-1.5 py-2 text-sm leading-5 text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none disabled:cursor-not-allowed"
-          />
-
-          {isBusy ? (
-            <button
-              type="button"
-              onClick={() => void cancelSession(session.tab_id)}
-              title="停止当前生成轮次 (session/cancel)"
-              className="group inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-amber-500/50 bg-gradient-to-b from-amber-500/20 to-amber-600/15 px-3.5 text-xs font-semibold text-amber-600 shadow-[0_2px_8px_-2px_rgba(245,158,11,0.25),inset_0_1px_0_rgba(255,255,255,0.1)] transition-all duration-150 select-none hover:border-amber-500/70 hover:from-amber-500/30 hover:to-amber-600/25 active:scale-95 dark:text-amber-300"
-            >
-              <IconStop
-                size={12}
-                className="transition-transform duration-150 group-hover:scale-105"
-              />
-              <span>停止生成</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={!canSend}
-              onClick={() => void handleSend()}
-              title={canSend ? "发送指令 (Enter)" : "请输入指令内容后发送"}
-              className={`group inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition-all duration-150 select-none ${
-                canSend
-                  ? "border-indigo-500/80 bg-gradient-to-b from-indigo-500 to-indigo-600 text-white shadow-[0_2px_10px_-2px_rgba(79,70,229,0.55),inset_0_1px_0_rgba(255,255,255,0.22)] hover:from-indigo-400 hover:to-indigo-500 hover:shadow-[0_4px_14px_-2px_rgba(79,70,229,0.65)] active:scale-95"
-                  : "cursor-not-allowed border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 text-[var(--text-muted)] opacity-75"
-              }`}
-            >
-              <IconSend
-                size={13}
-                className={`transition-transform duration-150 ${
-                  canSend ? "group-hover:translate-x-0.5" : "opacity-70"
-                }`}
-              />
-              <span>发送</span>
-            </button>
-          )}
-        </div>
-      </div>
+      {/* Prompt Input Composer (isolated so typing never re-renders the stream) */}
+      <SessionComposer ref={composerRef} session={session} pane={pane} />
     </section>
   );
-};
+});
+SessionPane.displayName = "SessionPane";

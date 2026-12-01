@@ -4,8 +4,8 @@ import React, {
   useContext,
   useEffect,
   useMemo,
-  useReducer,
   useRef,
+  useSyncExternalStore,
 } from "react";
 import type {
   ActiveUrlElicitation,
@@ -202,7 +202,8 @@ type Action =
       elicitationId: string;
     }
   | { type: "CLEAR_LOGS"; tabId: string }
-  | { type: "WS_EVENT"; envelope: WsEnvelope };
+  | { type: "WS_EVENT"; envelope: WsEnvelope }
+  | { type: "WS_EVENT_BATCH"; envelopes: WsEnvelope[] };
 
 let seqCounter = 0;
 function nextId(prefix: string): string {
@@ -277,6 +278,15 @@ function extractModelFromConfigOptions(opts: SessionConfigOption[]): string | un
     return opt.currentValue.trim();
   }
   return undefined;
+}
+
+function sameSessionCost(
+  a: SessionCost | null | undefined,
+  b: SessionCost | null | undefined
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.amount === b.amount && a.currency === b.currency;
 }
 
 function applyWsEnvelope(
@@ -518,8 +528,9 @@ function applyWsEnvelope(
       const update = notif?.update;
       let timelines = state.timelines;
       let sessions = state.sessions;
+      let logs = state.logs;
+
       if (update) {
-        const list = [...(state.timelines[tab_id] ?? [])];
         const kind = update.sessionUpdate;
 
         if (kind === "usage_update") {
@@ -530,39 +541,58 @@ function applyWsEnvelope(
           };
           const existing = state.sessions[tab_id];
           if (existing) {
-            sessions = {
-              ...state.sessions,
-              [tab_id]: {
-                ...existing,
-                context_used:
-                  typeof usageUpd.used === "number" ? usageUpd.used : existing.context_used,
-                context_window:
-                  typeof usageUpd.size === "number" && usageUpd.size > 0
-                    ? usageUpd.size
-                    : existing.context_window,
-                session_cost:
-                  usageUpd.cost !== undefined ? usageUpd.cost : existing.session_cost,
-              },
-            };
+            const nextUsed =
+              typeof usageUpd.used === "number" ? usageUpd.used : existing.context_used;
+            const nextWindow =
+              typeof usageUpd.size === "number" && usageUpd.size > 0
+                ? usageUpd.size
+                : existing.context_window;
+            const nextCost =
+              usageUpd.cost !== undefined ? usageUpd.cost : existing.session_cost;
+            if (
+              nextUsed !== existing.context_used ||
+              nextWindow !== existing.context_window ||
+              !sameSessionCost(nextCost, existing.session_cost)
+            ) {
+              sessions = {
+                ...state.sessions,
+                [tab_id]: {
+                  ...existing,
+                  context_used: nextUsed,
+                  context_window: nextWindow,
+                  session_cost: nextCost,
+                },
+              };
+            }
           }
         } else if (kind === "config_option_update") {
           const cfgUpd = update as { configOptions?: SessionConfigOption[] };
           const existing = state.sessions[tab_id];
           if (existing && Array.isArray(cfgUpd.configOptions)) {
             const nextModel = extractModelFromConfigOptions(cfgUpd.configOptions);
-            sessions = {
-              ...state.sessions,
-              [tab_id]: {
-                ...existing,
-                config_options: cfgUpd.configOptions,
-                applied_model: nextModel ?? existing.applied_model,
-              },
-            };
+            const nextAppliedModel = nextModel ?? existing.applied_model;
+            if (
+              cfgUpd.configOptions !== existing.config_options ||
+              nextAppliedModel !== existing.applied_model
+            ) {
+              sessions = {
+                ...state.sessions,
+                [tab_id]: {
+                  ...existing,
+                  config_options: cfgUpd.configOptions,
+                  applied_model: nextAppliedModel,
+                },
+              };
+            }
           }
         } else if (kind === "available_commands_update") {
           const cmdUpd = update as { availableCommands?: AvailableCommand[] };
           const existing = state.sessions[tab_id];
-          if (existing && Array.isArray(cmdUpd.availableCommands)) {
+          if (
+            existing &&
+            Array.isArray(cmdUpd.availableCommands) &&
+            cmdUpd.availableCommands !== existing.available_commands
+          ) {
             sessions = {
               ...state.sessions,
               [tab_id]: {
@@ -576,16 +606,23 @@ function applyWsEnvelope(
           const existing = state.sessions[tab_id];
           if (existing && typeof modeUpd.currentModeId === "string") {
             const modeId = modeUpd.currentModeId;
-            sessions = {
-              ...state.sessions,
-              [tab_id]: {
-                ...existing,
-                applied_session_mode: existing.depth > 0 ? modeId : existing.applied_session_mode,
-                session_modes: existing.session_modes
-                  ? { ...existing.session_modes, current_mode_id: modeId }
-                  : existing.session_modes,
-              },
-            };
+            const nextAppliedMode =
+              existing.depth > 0 ? modeId : existing.applied_session_mode;
+            const modesChanged =
+              !existing.session_modes ||
+              existing.session_modes.current_mode_id !== modeId;
+            if (nextAppliedMode !== existing.applied_session_mode || modesChanged) {
+              sessions = {
+                ...state.sessions,
+                [tab_id]: {
+                  ...existing,
+                  applied_session_mode: nextAppliedMode,
+                  session_modes: existing.session_modes
+                    ? { ...existing.session_modes, current_mode_id: modeId }
+                    : existing.session_modes,
+                },
+              };
+            }
           }
         } else if (kind === "session_info_update") {
           const infoUpd = update as {
@@ -602,243 +639,285 @@ function applyWsEnvelope(
                   : infoUpd.title.trim();
             const nextUpdatedAt =
               infoUpd.updatedAt === undefined ? existing.updated_at : infoUpd.updatedAt;
-            sessions = {
-              ...state.sessions,
-              [tab_id]: {
-                ...existing,
-                title: nextTitle,
-                updated_at: nextUpdatedAt,
-              },
-            };
+            if (nextTitle !== existing.title || nextUpdatedAt !== existing.updated_at) {
+              sessions = {
+                ...state.sessions,
+                [tab_id]: {
+                  ...existing,
+                  title: nextTitle,
+                  updated_at: nextUpdatedAt,
+                },
+              };
+            }
           }
-        } else if (kind === "agent_message_chunk") {
-          const upd = update as {
-            messageId?: string;
-            content?: { text?: string };
+        } else {
+          const baseList = state.timelines[tab_id] ?? [];
+          let list: TimelineItem[] | null = null;
+          const ensureList = (): TimelineItem[] => {
+            if (list === null) {
+              list = baseList.slice();
+              return list;
+            }
+            return list;
           };
-          const text = upd.content?.text ?? "";
-          const msgId = typeof upd.messageId === "string" ? upd.messageId : undefined;
-          if (text) {
-            const last = list[list.length - 1];
+
+          if (kind === "agent_message_chunk") {
+            const upd = update as {
+              messageId?: string;
+              content?: { text?: string };
+            };
+            const text = upd.content?.text ?? "";
+            const msgId = typeof upd.messageId === "string" ? upd.messageId : undefined;
+            if (text) {
+              const l = ensureList();
+              const last = l[l.length - 1];
+              if (last && last.kind === "thought" && last.endedAt === undefined) {
+                l[l.length - 1] = {
+                  ...last,
+                  endedAt: Math.max(timestamp, last.updatedAt ?? last.timestamp),
+                };
+              }
+              const currentLast = l[l.length - 1];
+              const canMerge =
+                currentLast &&
+                currentLast.kind === "assistant" &&
+                (!currentLast.messageId || !msgId || currentLast.messageId === msgId);
+              if (canMerge) {
+                l[l.length - 1] = {
+                  ...currentLast,
+                  text: currentLast.text + text,
+                  messageId: currentLast.messageId ?? msgId,
+                };
+              } else {
+                l.push({
+                  id: nextId("msg"),
+                  kind: "assistant",
+                  text,
+                  timestamp,
+                  messageId: msgId,
+                });
+              }
+            }
+          } else if (kind === "agent_thought_chunk") {
+            const upd = update as {
+              messageId?: string;
+              content?: { text?: string };
+            };
+            const text = upd.content?.text ?? "";
+            const msgId = typeof upd.messageId === "string" ? upd.messageId : undefined;
+            if (text) {
+              const l = ensureList();
+              const last = l[l.length - 1];
+              const canMerge =
+                last &&
+                last.kind === "thought" &&
+                (!last.messageId || !msgId || last.messageId === msgId);
+              if (canMerge) {
+                l[l.length - 1] = {
+                  ...last,
+                  text: last.text + text,
+                  updatedAt: timestamp,
+                  messageId: last.messageId ?? msgId,
+                };
+              } else {
+                l.push({
+                  id: nextId("thought"),
+                  kind: "thought",
+                  text,
+                  timestamp,
+                  updatedAt: timestamp,
+                  messageId: msgId,
+                });
+              }
+            }
+          } else if (kind === "user_message_chunk") {
+            const upd = update as {
+              messageId?: string;
+              _hmuxLocalPrompt?: boolean;
+              content?: { text?: string };
+            };
+            const text = upd.content?.text ?? "";
+            const msgId = typeof upd.messageId === "string" ? upd.messageId : undefined;
+            const isHmuxLocal = Boolean(upd._hmuxLocalPrompt);
+            if (text) {
+              const l = ensureList();
+              const prevLast = l[l.length - 1];
+              if (prevLast && prevLast.kind === "thought" && prevLast.endedAt === undefined) {
+                l[l.length - 1] = {
+                  ...prevLast,
+                  endedAt: Math.max(timestamp, prevLast.updatedAt ?? prevLast.timestamp),
+                };
+              }
+              const last = l[l.length - 1];
+              if (!isReplay && last && last.kind === "user" && last.local && last.text === text) {
+                // Deduplicate optimistic local prompt when echoed by Hmux or ACP agent
+                l[l.length - 1] = {
+                  ...last,
+                  local: false,
+                  messageId: msgId ?? last.messageId,
+                };
+              } else if (isHmuxLocal) {
+                l.push({
+                  id: nextId("user"),
+                  kind: "user",
+                  text,
+                  timestamp,
+                  messageId: msgId,
+                });
+              } else if (
+                last &&
+                last.kind === "user" &&
+                !last.local &&
+                ((last.messageId && msgId && last.messageId === msgId) ||
+                  (!last.messageId && !msgId))
+              ) {
+                l[l.length - 1] = {
+                  ...last,
+                  text: last.text + text,
+                  messageId: last.messageId ?? msgId,
+                };
+              } else {
+                l.push({
+                  id: nextId("user"),
+                  kind: "user",
+                  text,
+                  timestamp,
+                  messageId: msgId,
+                });
+              }
+            }
+          } else if (kind === "tool_call") {
+            const tc = update as unknown as ToolCallData;
+            const l = ensureList();
+            const last = l[l.length - 1];
             if (last && last.kind === "thought" && last.endedAt === undefined) {
-              list[list.length - 1] = {
+              l[l.length - 1] = {
                 ...last,
                 endedAt: Math.max(timestamp, last.updatedAt ?? last.timestamp),
               };
             }
-            const currentLast = list[list.length - 1];
-            const canMerge =
-              currentLast &&
-              currentLast.kind === "assistant" &&
-              (!currentLast.messageId || !msgId || currentLast.messageId === msgId);
-            if (canMerge) {
-              list[list.length - 1] = {
-                ...currentLast,
-                text: currentLast.text + text,
-                messageId: currentLast.messageId ?? msgId,
-              };
+            const idx = l.findIndex(
+              (item) => item.kind === "tool" && item.tool.toolCallId === tc.toolCallId
+            );
+            if (idx >= 0) {
+              const prev = l[idx] as Extract<TimelineItem, { kind: "tool" }>;
+              l[idx] = { ...prev, tool: { ...prev.tool, ...tc } };
             } else {
-              list.push({
-                id: nextId("msg"),
-                kind: "assistant",
-                text,
-                timestamp,
-                messageId: msgId,
-              });
+              l.push({ id: nextId("tool"), kind: "tool", tool: tc, timestamp });
             }
-          }
-        } else if (kind === "agent_thought_chunk") {
-          const upd = update as {
-            messageId?: string;
-            content?: { text?: string };
-          };
-          const text = upd.content?.text ?? "";
-          const msgId = typeof upd.messageId === "string" ? upd.messageId : undefined;
-          if (text) {
-            const last = list[list.length - 1];
-            const canMerge =
-              last &&
-              last.kind === "thought" &&
-              (!last.messageId || !msgId || last.messageId === msgId);
-            if (canMerge) {
-              list[list.length - 1] = {
-                ...last,
-                text: last.text + text,
-                updatedAt: timestamp,
-                messageId: last.messageId ?? msgId,
-              };
-            } else {
-              list.push({
-                id: nextId("thought"),
-                kind: "thought",
-                text,
-                timestamp,
-                updatedAt: timestamp,
-                messageId: msgId,
-              });
-            }
-          }
-        } else if (kind === "user_message_chunk") {
-          const upd = update as {
-            messageId?: string;
-            _hmuxLocalPrompt?: boolean;
-            content?: { text?: string };
-          };
-          const text = upd.content?.text ?? "";
-          const msgId = typeof upd.messageId === "string" ? upd.messageId : undefined;
-          const isHmuxLocal = Boolean(upd._hmuxLocalPrompt);
-          if (text) {
-            const prevLast = list[list.length - 1];
-            if (prevLast && prevLast.kind === "thought" && prevLast.endedAt === undefined) {
-              list[list.length - 1] = {
-                ...prevLast,
-                endedAt: Math.max(timestamp, prevLast.updatedAt ?? prevLast.timestamp),
-              };
-            }
-            const last = list[list.length - 1];
-            if (!isReplay && last && last.kind === "user" && last.local && last.text === text) {
-              // Deduplicate optimistic local prompt when echoed by Hmux or ACP agent
-              list[list.length - 1] = {
-                ...last,
-                local: false,
-                messageId: msgId ?? last.messageId,
-              };
-            } else if (isHmuxLocal) {
-              list.push({
-                id: nextId("user"),
-                kind: "user",
-                text,
-                timestamp,
-                messageId: msgId,
-              });
-            } else if (
-              last &&
-              last.kind === "user" &&
-              !last.local &&
-              ((last.messageId && msgId && last.messageId === msgId) ||
-                (!last.messageId && !msgId))
-            ) {
-              list[list.length - 1] = {
-                ...last,
-                text: last.text + text,
-                messageId: last.messageId ?? msgId,
-              };
-            } else {
-              list.push({
-                id: nextId("user"),
-                kind: "user",
-                text,
-                timestamp,
-                messageId: msgId,
-              });
-            }
-          }
-        } else if (kind === "tool_call") {
-          const tc = update as unknown as ToolCallData;
-          const last = list[list.length - 1];
-          if (last && last.kind === "thought" && last.endedAt === undefined) {
-            list[list.length - 1] = {
-              ...last,
-              endedAt: Math.max(timestamp, last.updatedAt ?? last.timestamp),
-            };
-          }
-          const idx = list.findIndex(
-            (item) => item.kind === "tool" && item.tool.toolCallId === tc.toolCallId
-          );
-          if (idx >= 0) {
-            const prev = list[idx] as Extract<TimelineItem, { kind: "tool" }>;
-            list[idx] = { ...prev, tool: { ...prev.tool, ...tc } };
-          } else {
-            list.push({ id: nextId("tool"), kind: "tool", tool: tc, timestamp });
-          }
-        } else if (kind === "tool_call_update") {
-          const upd = update as unknown as Partial<ToolCallData> & { toolCallId: string };
-          const last = list[list.length - 1];
-          if (last && last.kind === "thought" && last.endedAt === undefined) {
-            list[list.length - 1] = {
-              ...last,
-              endedAt: Math.max(timestamp, last.updatedAt ?? last.timestamp),
-            };
-          }
-          const idx = list.findIndex(
-            (item) => item.kind === "tool" && item.tool.toolCallId === upd.toolCallId
-          );
-          if (idx >= 0) {
-            const prev = list[idx] as Extract<TimelineItem, { kind: "tool" }>;
-            list[idx] = {
-              ...prev,
-              tool: {
-                ...prev.tool,
-                ...upd,
-                content: upd.content ?? prev.tool.content,
-                locations: upd.locations ?? prev.tool.locations,
-              },
-            };
-          } else {
-            list.push({
-              id: nextId("tool"),
-              kind: "tool",
-              tool: {
-                ...upd,
-                title: upd.title ?? upd.name ?? "Tool call",
-              },
-              timestamp,
-            });
-          }
-        } else if (kind === "plan") {
-          const last = list[list.length - 1];
-          if (last && last.kind === "thought" && last.endedAt === undefined) {
-            list[list.length - 1] = {
-              ...last,
-              endedAt: Math.max(timestamp, last.updatedAt ?? last.timestamp),
-            };
-          }
-          const entries = (update as { entries?: [] }).entries ?? [];
-          const idx = list.findIndex((item) => item.kind === "plan");
-          if (idx >= 0) {
-            list[idx] = { id: list[idx].id, kind: "plan", entries, timestamp };
-          } else {
-            list.push({ id: nextId("plan"), kind: "plan", entries, timestamp });
-          }
-        } else if (kind === "plan_update") {
-          const plan = (update as {
-            plan?: { type?: string; entries?: []; content?: string };
-          }).plan;
-          if (plan) {
-            const last = list[list.length - 1];
+          } else if (kind === "tool_call_update") {
+            const upd = update as unknown as Partial<ToolCallData> & { toolCallId: string };
+            const l = ensureList();
+            const last = l[l.length - 1];
             if (last && last.kind === "thought" && last.endedAt === undefined) {
-              list[list.length - 1] = {
+              l[l.length - 1] = {
                 ...last,
                 endedAt: Math.max(timestamp, last.updatedAt ?? last.timestamp),
               };
             }
-            const idx = list.findIndex((item) => item.kind === "plan");
-            const item: TimelineItem = {
-              id: idx >= 0 ? list[idx].id : nextId("plan"),
-              kind: "plan",
-              entries: plan.entries ?? [],
-              markdown: plan.content,
-              timestamp,
-            };
-            if (idx >= 0) list[idx] = item;
-            else list.push(item);
+            const idx = l.findIndex(
+              (item) => item.kind === "tool" && item.tool.toolCallId === upd.toolCallId
+            );
+            if (idx >= 0) {
+              const prev = l[idx] as Extract<TimelineItem, { kind: "tool" }>;
+              l[idx] = {
+                ...prev,
+                tool: {
+                  ...prev.tool,
+                  ...upd,
+                  content: upd.content ?? prev.tool.content,
+                  locations: upd.locations ?? prev.tool.locations,
+                },
+              };
+            } else {
+              l.push({
+                id: nextId("tool"),
+                kind: "tool",
+                tool: {
+                  ...upd,
+                  title: upd.title ?? upd.name ?? "Tool call",
+                },
+                timestamp,
+              });
+            }
+          } else if (kind === "plan") {
+            const l = ensureList();
+            const last = l[l.length - 1];
+            if (last && last.kind === "thought" && last.endedAt === undefined) {
+              l[l.length - 1] = {
+                ...last,
+                endedAt: Math.max(timestamp, last.updatedAt ?? last.timestamp),
+              };
+            }
+            const entries = (update as { entries?: [] }).entries ?? [];
+            const idx = l.findIndex((item) => item.kind === "plan");
+            if (idx >= 0) {
+              l[idx] = { id: l[idx].id, kind: "plan", entries, timestamp };
+            } else {
+              l.push({ id: nextId("plan"), kind: "plan", entries, timestamp });
+            }
+          } else if (kind === "plan_update") {
+            const plan = (update as {
+              plan?: { type?: string; entries?: []; content?: string };
+            }).plan;
+            if (plan) {
+              const l = ensureList();
+              const last = l[l.length - 1];
+              if (last && last.kind === "thought" && last.endedAt === undefined) {
+                l[l.length - 1] = {
+                  ...last,
+                  endedAt: Math.max(timestamp, last.updatedAt ?? last.timestamp),
+                };
+              }
+              const idx = l.findIndex((item) => item.kind === "plan");
+              const item: TimelineItem = {
+                id: idx >= 0 ? l[idx].id : nextId("plan"),
+                kind: "plan",
+                entries: plan.entries ?? [],
+                markdown: plan.content,
+                timestamp,
+              };
+              if (idx >= 0) l[idx] = item;
+              else l.push(item);
+            }
+          }
+
+          if (list !== null) {
+            timelines = { ...state.timelines, [tab_id]: list };
           }
         }
 
-        timelines = { ...state.timelines, [tab_id]: list };
+        const highFrequency =
+          kind === "agent_message_chunk" ||
+          kind === "agent_thought_chunk" ||
+          kind === "user_message_chunk" ||
+          kind === "usage_update";
+        if (!highFrequency) {
+          logs = appendLog(state.logs, tab_id, {
+            id: nextId("log"),
+            category: "acp",
+            timestamp,
+            summary: `session/update: ${kind}`,
+            raw: payload,
+          });
+        }
+      } else {
+        logs = appendLog(state.logs, tab_id, {
+          id: nextId("log"),
+          category: "acp",
+          timestamp,
+          summary: "session/update",
+          raw: payload,
+        });
       }
 
-      const summary = update?.sessionUpdate
-        ? `session/update: ${update.sessionUpdate}`
-        : "session/update";
-      const logs = appendLog(state.logs, tab_id, {
-        id: nextId("log"),
-        category: "acp",
-        timestamp,
-        summary,
-        raw: payload,
-      });
-
+      if (
+        sessions === state.sessions &&
+        timelines === state.timelines &&
+        logs === state.logs
+      ) {
+        return state;
+      }
       return { ...state, sessions, timelines, logs };
     }
 
@@ -1009,6 +1088,10 @@ function applyWsEnvelope(
       delete pendingElicitations[tab_id];
       const activeUrlElicitations = { ...state.activeUrlElicitations };
       delete activeUrlElicitations[tab_id];
+      const timelines = { ...state.timelines };
+      delete timelines[tab_id];
+      const logs = { ...state.logs };
+      delete logs[tab_id];
       return {
         ...state,
         sessions,
@@ -1018,6 +1101,8 @@ function applyWsEnvelope(
         pendingPermissions,
         pendingElicitations,
         activeUrlElicitations,
+        timelines,
+        logs,
       };
     }
 
@@ -1330,15 +1415,20 @@ function reducer(state: HubState, action: Action): HubState {
     case "WS_EVENT":
       return applyWsEnvelope(state, action.envelope, false);
 
+    case "WS_EVENT_BATCH": {
+      let next = state;
+      for (const envelope of action.envelopes) {
+        next = applyWsEnvelope(next, envelope, false);
+      }
+      return next;
+    }
+
     default:
       return state;
   }
 }
 
-export interface HubContextValue {
-  state: HubState;
-  allPendingPermissions: PendingPermissionItem[];
-  allPendingElicitations: PendingElicitationItem[];
+export interface HubActions {
   selectTab: (tabId: string, pane?: PaneTarget) => void;
   openInSplit: (tabId: string) => void;
   setSplitMode: (enabled: boolean) => void;
@@ -1415,13 +1505,166 @@ export interface HubContextValue {
   appendLocalAssistantMessage: (tabId: string, text: string) => void;
 }
 
-const HubContext = createContext<HubContextValue | null>(null);
+export interface HubContextValue extends HubActions {
+  state: HubState;
+  allPendingPermissions: PendingPermissionItem[];
+  allPendingElicitations: PendingElicitationItem[];
+}
 
-export function HubProvider({ children }: { children: React.ReactNode }) {
-  const [state, dispatch] = useReducer(reducer, initialState);
-  const hydratedTabsRef = useRef<Set<string>>(new Set());
+export interface HubStoreApi {
+  getState: () => HubState;
+  subscribe: (listener: () => void) => () => void;
+  dispatch: (action: Action) => void;
+}
 
-  // Sync theme classes on <html>
+interface HubStoreContextValue {
+  store: HubStoreApi;
+  actions: HubActions;
+}
+
+const HubStoreContext = createContext<HubStoreContextValue | null>(null);
+
+export function useHubStore(): HubStoreApi {
+  const ctx = useContext(HubStoreContext);
+  if (!ctx) throw new Error("useHubStore must be used inside HubProvider");
+  return ctx.store;
+}
+
+export function useHubActions(): HubActions {
+  const ctx = useContext(HubStoreContext);
+  if (!ctx) throw new Error("useHubActions must be used inside HubProvider");
+  return ctx.actions;
+}
+
+export function shallowEqual<T>(a: T, b: T): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!Object.is(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const aObj = a as Record<string, unknown>;
+  const bObj = b as Record<string, unknown>;
+  const aKeys = Object.keys(aObj);
+  const bKeys = Object.keys(bObj);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (
+      !Object.prototype.hasOwnProperty.call(bObj, key) ||
+      !Object.is(aObj[key], bObj[key])
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function useHubSelector<T>(
+  selector: (state: HubState) => T,
+  isEqual?: (a: T, b: T) => boolean
+): T {
+  const store = useHubStore();
+  const lastStateRef = useRef<HubState | null>(null);
+  const lastSelectorRef = useRef<((state: HubState) => T) | null>(null);
+  const lastSelectedRef = useRef<T | null>(null);
+  const hasValueRef = useRef(false);
+
+  const getSnapshot = useCallback((): T => {
+    const state = store.getState();
+    if (
+      hasValueRef.current &&
+      lastStateRef.current === state &&
+      lastSelectorRef.current === selector
+    ) {
+      return lastSelectedRef.current as T;
+    }
+    const next = selector(state);
+    lastStateRef.current = state;
+    lastSelectorRef.current = selector;
+    if (
+      hasValueRef.current &&
+      (isEqual
+        ? isEqual(lastSelectedRef.current as T, next)
+        : Object.is(lastSelectedRef.current, next))
+    ) {
+      return lastSelectedRef.current as T;
+    }
+    hasValueRef.current = true;
+    lastSelectedRef.current = next;
+    return next;
+  }, [store, selector, isEqual]);
+
+  return useSyncExternalStore(store.subscribe, getSnapshot, getSnapshot);
+}
+
+const pendingPermissionsCache = new WeakMap<
+  Record<string, PermissionRequestPayload[]>,
+  { sessions: Record<string, SessionSnapshot>; result: PendingPermissionItem[] }
+>();
+
+export function selectAllPendingPermissions(state: HubState): PendingPermissionItem[] {
+  const cached = pendingPermissionsCache.get(state.pendingPermissions);
+  if (cached && cached.sessions === state.sessions) {
+    return cached.result;
+  }
+  const items: PendingPermissionItem[] = [];
+  for (const [tabId, list] of Object.entries(state.pendingPermissions)) {
+    if (!list || list.length === 0) continue;
+    const session = state.sessions[tabId];
+    const parentSession = session?.parent_tab_id
+      ? state.sessions[session.parent_tab_id]
+      : undefined;
+    for (const request of list) {
+      items.push({ tabId, session, parentSession, request });
+    }
+  }
+  pendingPermissionsCache.set(state.pendingPermissions, {
+    sessions: state.sessions,
+    result: items,
+  });
+  return items;
+}
+
+const pendingElicitationsCache = new WeakMap<
+  Record<string, ElicitationRequestPayload[]>,
+  { sessions: Record<string, SessionSnapshot>; result: PendingElicitationItem[] }
+>();
+
+export function selectAllPendingElicitations(
+  state: HubState
+): PendingElicitationItem[] {
+  const cached = pendingElicitationsCache.get(state.pendingElicitations);
+  if (cached && cached.sessions === state.sessions) {
+    return cached.result;
+  }
+  const items: PendingElicitationItem[] = [];
+  for (const [tabId, list] of Object.entries(state.pendingElicitations)) {
+    if (!list || list.length === 0) continue;
+    const session = state.sessions[tabId];
+    const parentSession = session?.parent_tab_id
+      ? state.sessions[session.parent_tab_id]
+      : undefined;
+    for (const request of list) {
+      items.push({ tabId, session, parentSession, request });
+    }
+  }
+  pendingElicitationsCache.set(state.pendingElicitations, {
+    sessions: state.sessions,
+    result: items,
+  });
+  return items;
+}
+
+function ThemeSynchronizer() {
+  const store = useHubStore();
+  const themeMode = useHubSelector((s) => s.themeMode);
+  const resolvedTheme = useHubSelector((s) => s.resolvedTheme);
+
   useEffect(() => {
     const apply = (mode: ThemeMode) => {
       const resolved = resolveTheme(mode);
@@ -1435,34 +1678,68 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         root.classList.remove("dark");
         root.style.colorScheme = "light";
       }
-      if (resolved !== state.resolvedTheme) {
-        dispatch({ type: "SET_THEME_MODE", mode, resolved });
+      if (resolved !== store.getState().resolvedTheme) {
+        store.dispatch({ type: "SET_THEME_MODE", mode, resolved });
       }
     };
 
-    apply(state.themeMode);
+    apply(themeMode);
 
-    if (state.themeMode === "system" && typeof window !== "undefined" && window.matchMedia) {
+    if (themeMode === "system" && typeof window !== "undefined" && window.matchMedia) {
       const mql = window.matchMedia("(prefers-color-scheme: dark)");
       const handler = () => apply("system");
       mql.addEventListener("change", handler);
       return () => mql.removeEventListener("change", handler);
     }
-  }, [state.themeMode, state.resolvedTheme]);
+  }, [themeMode, resolvedTheme, store]);
 
-  const hydrateTabEvents = useCallback(async (tabId: string) => {
-    if (hydratedTabsRef.current.has(tabId)) return;
-    hydratedTabsRef.current.add(tabId);
-    try {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(tabId)}/events`);
-      if (res.ok) {
-        const events = (await res.json()) as WsEnvelope[];
-        dispatch({ type: "HYDRATE_TAB_EVENTS", tabId, events });
+  return null;
+}
+
+export function HubProvider({ children }: { children: React.ReactNode }) {
+  const storeRef = useRef<HubStoreApi | null>(null);
+  if (storeRef.current === null) {
+    let currentState = initialState;
+    const listeners = new Set<() => void>();
+    const store: HubStoreApi = {
+      getState: () => currentState,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      dispatch: (action) => {
+        const prev = currentState;
+        const next = reducer(prev, action);
+        if (next !== prev) {
+          currentState = next;
+          for (const listener of listeners) listener();
+        }
+      },
+    };
+    storeRef.current = store;
+  }
+  const store = storeRef.current as HubStoreApi;
+  const dispatch = store.dispatch;
+  const hydratedTabsRef = useRef<Set<string>>(new Set());
+
+  const hydrateTabEvents = useCallback(
+    async (tabId: string) => {
+      if (hydratedTabsRef.current.has(tabId)) return;
+      hydratedTabsRef.current.add(tabId);
+      try {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(tabId)}/events`);
+        if (res.ok) {
+          const events = (await res.json()) as WsEnvelope[];
+          dispatch({ type: "HYDRATE_TAB_EVENTS", tabId, events });
+        }
+      } catch {
+        hydratedTabsRef.current.delete(tabId);
       }
-    } catch {
-      hydratedTabsRef.current.delete(tabId);
-    }
-  }, []);
+    },
+    [dispatch]
+  );
 
   useEffect(() => {
     let active = true;
@@ -1492,13 +1769,50 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     return () => {
       active = false;
     };
-  }, [hydrateTabEvents]);
+  }, [hydrateTabEvents, dispatch]);
 
   useEffect(() => {
     let closedByCleanup = false;
     let ws: WebSocket | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let retryMs = 500;
+
+    let pending: WsEnvelope[] = [];
+    let rafId: number | null = null;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cancelScheduledFlush = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+    };
+
+    const flush = () => {
+      cancelScheduledFlush();
+      if (pending.length === 0) return;
+      const batch = pending;
+      pending = [];
+      dispatch({ type: "WS_EVENT_BATCH", envelopes: batch });
+    };
+
+    const scheduleFlush = () => {
+      if (rafId !== null || flushTimer !== null) return;
+      if (typeof requestAnimationFrame === "function") {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          flush();
+        });
+      }
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        flush();
+      }, 32);
+    };
 
     const connect = () => {
       if (closedByCleanup) return;
@@ -1515,14 +1829,27 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
           const envelope = JSON.parse(evt.data as string) as WsEnvelope;
           if (envelope.type === "session_created") {
             hydratedTabsRef.current.add(envelope.tab_id);
+          } else if (envelope.type === "session_closed") {
+            hydratedTabsRef.current.delete(envelope.tab_id);
           }
-          dispatch({ type: "WS_EVENT", envelope });
+
+          if (
+            envelope.type === "session_update" ||
+            envelope.type === "agent_stderr"
+          ) {
+            pending.push(envelope);
+            scheduleFlush();
+          } else {
+            if (pending.length > 0) flush();
+            dispatch({ type: "WS_EVENT", envelope });
+          }
         } catch {
           // Ignore malformed frame
         }
       };
 
       ws.onclose = () => {
+        flush();
         dispatch({ type: "SET_WS_CONNECTED", connected: false });
         if (!closedByCleanup) {
           retryTimer = setTimeout(connect, retryMs);
@@ -1539,10 +1866,12 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
 
     return () => {
       closedByCleanup = true;
+      cancelScheduledFlush();
+      pending = [];
       if (retryTimer) clearTimeout(retryTimer);
       ws?.close();
     };
-  }, []);
+  }, [dispatch]);
 
   const selectTab = useCallback(
     (tabId: string, pane: PaneTarget = "primary") => {
@@ -1647,15 +1976,17 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const cycleThemeMode = useCallback(() => {
-    const next: ThemeMode = state.resolvedTheme === "dark" ? "light" : "dark";
+    const next: ThemeMode =
+      store.getState().resolvedTheme === "dark" ? "light" : "dark";
     setThemeMode(next);
-  }, [state.resolvedTheme, setThemeMode]);
+  }, [store, setThemeMode]);
 
   const addRecentCwd = useCallback(
     (cwd: string) => {
       const trimmed = cwd.trim();
       if (!trimmed) return;
-      const next = [trimmed, ...state.recentCwds.filter((p) => p !== trimmed)].slice(0, 8);
+      const current = store.getState().recentCwds;
+      const next = [trimmed, ...current.filter((p) => p !== trimmed)].slice(0, 8);
       try {
         window.localStorage.setItem(STORAGE_KEYS.RECENT_CWDS, JSON.stringify(next));
       } catch {
@@ -1663,12 +1994,12 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       }
       dispatch({ type: "SET_RECENT_CWDS", cwds: next });
     },
-    [state.recentCwds]
+    [store, dispatch]
   );
 
   const removeRecentCwd = useCallback(
     (cwd: string) => {
-      const next = state.recentCwds.filter((p) => p !== cwd);
+      const next = store.getState().recentCwds.filter((p) => p !== cwd);
       try {
         window.localStorage.setItem(STORAGE_KEYS.RECENT_CWDS, JSON.stringify(next));
       } catch {
@@ -1676,7 +2007,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       }
       dispatch({ type: "SET_RECENT_CWDS", cwds: next });
     },
-    [state.recentCwds]
+    [store, dispatch]
   );
 
   const refreshAgents = useCallback(async () => {
@@ -2025,101 +2356,119 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     dispatch({ type: "APPEND_ASSISTANT_MESSAGE", tabId, text });
   }, []);
 
-  const allPendingPermissions = useMemo<PendingPermissionItem[]>(() => {
-    const items: PendingPermissionItem[] = [];
-    for (const [tabId, list] of Object.entries(state.pendingPermissions)) {
-      if (!list || list.length === 0) continue;
-      const session = state.sessions[tabId];
-      const parentSession = session?.parent_tab_id
-        ? state.sessions[session.parent_tab_id]
-        : undefined;
-      for (const request of list) {
-        items.push({
-          tabId,
-          session,
-          parentSession,
-          request,
-        });
-      }
-    }
-    return items;
-  }, [state.pendingPermissions, state.sessions]);
+  const actions = useMemo<HubActions>(
+    () => ({
+      selectTab,
+      openInSplit,
+      setSplitMode,
+      swapPanes,
+      setFocusedPane,
+      setDrawerOpen,
+      setDrawerHeight,
+      setSidebarWidth,
+      setSidebarCollapsed,
+      setNewModalOpen,
+      setAgentsModalOpen,
+      setSessionCollabModalTabId,
+      setApprovalCenterOpen,
+      setCommandPaletteOpen,
+      setThemeMode,
+      cycleThemeMode,
+      addRecentCwd,
+      removeRecentCwd,
+      refreshAgents,
+      addAgent,
+      updateAgent,
+      deleteAgent,
+      fetchAgentHistory,
+      loadHistoricalSession,
+      deleteHistoricalSession,
+      createSession,
+      saveProjectCollaboration,
+      updateSessionCollaboration,
+      probeAgentModes,
+      sendPrompt,
+      setConfigOption,
+      setSessionMode,
+      cancelSession,
+      closeSession,
+      resolvePermission,
+      resolveElicitation,
+      dismissUrlElicitation,
+      clearLogs,
+      clearTimeline,
+      appendLocalAssistantMessage,
+    }),
+    [
+      selectTab,
+      openInSplit,
+      setSplitMode,
+      swapPanes,
+      setFocusedPane,
+      setDrawerOpen,
+      setDrawerHeight,
+      setSidebarWidth,
+      setSidebarCollapsed,
+      setNewModalOpen,
+      setAgentsModalOpen,
+      setSessionCollabModalTabId,
+      setApprovalCenterOpen,
+      setCommandPaletteOpen,
+      setThemeMode,
+      cycleThemeMode,
+      addRecentCwd,
+      removeRecentCwd,
+      refreshAgents,
+      addAgent,
+      updateAgent,
+      deleteAgent,
+      fetchAgentHistory,
+      loadHistoricalSession,
+      deleteHistoricalSession,
+      createSession,
+      saveProjectCollaboration,
+      updateSessionCollaboration,
+      probeAgentModes,
+      sendPrompt,
+      setConfigOption,
+      setSessionMode,
+      cancelSession,
+      closeSession,
+      resolvePermission,
+      resolveElicitation,
+      dismissUrlElicitation,
+      clearLogs,
+      clearTimeline,
+      appendLocalAssistantMessage,
+    ]
+  );
 
-  const allPendingElicitations = useMemo<PendingElicitationItem[]>(() => {
-    const items: PendingElicitationItem[] = [];
-    for (const [tabId, list] of Object.entries(state.pendingElicitations)) {
-      if (!list || list.length === 0) continue;
-      const session = state.sessions[tabId];
-      const parentSession = session?.parent_tab_id
-        ? state.sessions[session.parent_tab_id]
-        : undefined;
-      for (const request of list) {
-        items.push({
-          tabId,
-          session,
-          parentSession,
-          request,
-        });
-      }
-    }
-    return items;
-  }, [state.pendingElicitations, state.sessions]);
+  const contextValue = useMemo<HubStoreContextValue>(
+    () => ({ store, actions }),
+    [store, actions]
+  );
 
   return (
-    <HubContext.Provider
-      value={{
-        state,
-        allPendingPermissions,
-        allPendingElicitations,
-        selectTab,
-        openInSplit,
-        setSplitMode,
-        swapPanes,
-        setFocusedPane,
-        setDrawerOpen,
-        setDrawerHeight,
-        setSidebarWidth,
-        setSidebarCollapsed,
-        setNewModalOpen,
-        setAgentsModalOpen,
-        setSessionCollabModalTabId,
-        setApprovalCenterOpen,
-        setCommandPaletteOpen,
-        setThemeMode,
-        cycleThemeMode,
-        addRecentCwd,
-        removeRecentCwd,
-        refreshAgents,
-        addAgent,
-        updateAgent,
-        deleteAgent,
-        fetchAgentHistory,
-        loadHistoricalSession,
-        deleteHistoricalSession,
-        createSession,
-        saveProjectCollaboration,
-        updateSessionCollaboration,
-        probeAgentModes,
-        sendPrompt,
-        setConfigOption,
-        setSessionMode,
-        cancelSession,
-        closeSession,
-        resolvePermission,
-        resolveElicitation,
-        dismissUrlElicitation,
-        clearLogs,
-        clearTimeline,
-        appendLocalAssistantMessage,
-      }}
-    >
+    <HubStoreContext.Provider value={contextValue}>
+      <ThemeSynchronizer />
       {children}
-    </HubContext.Provider>
+    </HubStoreContext.Provider>
   );
 }
 
 export function useHub(): HubContextValue {
-  const ctx = useContext(HubContext);
-  if (!ctx) throw new Error("useHub must be used inside HubProvider");
-  return ctx;
+  const store = useHubStore();
+  const actions = useHubActions();
+  const state = useSyncExternalStore(store.subscribe, store.getState, store.getState);
+  const allPendingPermissions = selectAllPendingPermissions(state);
+  const allPendingElicitations = selectAllPendingElicitations(state);
+  return useMemo<HubContextValue>(
+    () => ({
+      ...actions,
+      state,
+      allPendingPermissions,
+      allPendingElicitations,
+    }),
+    [actions, state, allPendingPermissions, allPendingElicitations]
+  );
 }
