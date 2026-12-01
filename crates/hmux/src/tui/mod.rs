@@ -24,8 +24,8 @@ use crate::tui::state::{
     ActiveModal, ActiveUrlElicitation, AgentModalFocus, AgentsConfigModalState,
     ApprovalCenterState, CommandPaletteState, ConfigSelectModalState, DirPickerFocus,
     DirectoryPickerState, ElicitationFieldValue, FocusZone, InteractionMode,
-    NewModalFocus, NewModalTab, NewSessionModalState, PaneTarget, TimelineItem,
-    TuiState,
+    NewModalFocus, NewModalTab, NewSessionModalState, PaneTarget, SessionCollabModalState,
+    TimelineItem, TuiState,
 };
 use crate::tui::ui::modals::filtered_command_palette_items;
 use crate::tui::ui::{UiRenderOutcome, render_app};
@@ -103,6 +103,7 @@ enum AsyncEvent {
         agent_id: String,
         result: Result<(), String>,
     },
+    SessionCollabUpdated(Result<SessionSnapshot, String>),
     ActionError(String),
 }
 
@@ -635,6 +636,18 @@ fn handle_async_event(
                         ns.collab_notice = Some(format!("保存协作配置失败: {err}"));
                     }
                 }
+            } else if let ActiveModal::SessionCollab(sc) = &mut state.modal {
+                sc.saving = false;
+                match res {
+                    Ok(_) => {
+                        sc.error = None;
+                        sc.notice = Some("已写入项目 .agents/hub.json".to_string());
+                    }
+                    Err(err) => {
+                        sc.notice = None;
+                        sc.error = Some(err);
+                    }
+                }
             } else {
                 match res {
                     Ok(_) => state.set_toast("已写入 .agents/hub.json 协作配置"),
@@ -642,6 +655,42 @@ fn handle_async_event(
                 }
             }
         }
+        AsyncEvent::SessionCollabUpdated(res) => match res {
+            Ok(snap) => {
+                let tid = snap.tab_id.clone();
+                let enabled_lbl = if snap.collaboration_enabled {
+                    "已启用"
+                } else {
+                    "已暂停"
+                };
+                let mode_lbl = snap
+                    .collaboration
+                    .as_ref()
+                    .map(|c| c.sub_agent_mode.clone())
+                    .unwrap_or_else(|| "read-only".to_string());
+                let max_depth = snap.max_depth;
+                state.sessions.insert(tid.clone(), snap);
+                if matches!(state.modal, ActiveModal::SessionCollab(_)) {
+                    state.modal = ActiveModal::None;
+                }
+                state.append_local_assistant_message(
+                    &tid,
+                    &format!(
+                        "已更新当前会话 Sub-Agent 协作配置：**{enabled_lbl}** · 模式 `{mode_lbl}` · maxDepth={max_depth}"
+                    ),
+                );
+                state.set_toast("已应用当前会话 Sub-Agent 协作配置");
+            }
+            Err(err) => {
+                if let ActiveModal::SessionCollab(sc) = &mut state.modal {
+                    sc.saving = false;
+                    sc.notice = None;
+                    sc.error = Some(err);
+                } else {
+                    state.set_toast(format!("更新协作配置失败: {err}"));
+                }
+            }
+        },
     }
 }
 
@@ -1619,7 +1668,113 @@ fn handle_modal_key(
         ActiveModal::AgentsConfig(_) => {
             handle_agents_config_key(key, state, api, tx);
         }
+        ActiveModal::SessionCollab(_) => {
+            handle_session_collab_key(key, state, api, tx);
+        }
         ActiveModal::None => {}
+    }
+}
+
+fn open_session_collab_modal(state: &mut TuiState, tab_id: &str) {
+    if let Some(s) = state.sessions.get(tab_id) {
+        state.modal = ActiveModal::SessionCollab(SessionCollabModalState::from_session(s));
+    }
+}
+
+fn spawn_apply_session_collab(
+    sc: &mut SessionCollabModalState,
+    api: &Arc<HubApiClient>,
+    tx: &mpsc::UnboundedSender<AsyncEvent>,
+) {
+    if !sc.can_apply_live() || sc.saving {
+        sc.error = Some("当前会话未注入 Loopback MCP 或不支持热启用，请保存到 .agents/hub.json 后新建会话".to_string());
+        return;
+    }
+    sc.saving = true;
+    sc.error = None;
+    sc.notice = None;
+    let tid = sc.tab_id.clone();
+    let cfg = sc.build_collaboration_config();
+    let api_c = Arc::clone(api);
+    let tx_c = tx.clone();
+    tokio::spawn(async move {
+        let res = api_c
+            .update_session_collaboration(&tid, &cfg)
+            .await
+            .map_err(|e| e.to_string());
+        let _ = tx_c.send(AsyncEvent::SessionCollabUpdated(res));
+    });
+}
+
+fn spawn_save_session_collab_project(
+    sc: &mut SessionCollabModalState,
+    api: &Arc<HubApiClient>,
+    tx: &mpsc::UnboundedSender<AsyncEvent>,
+) {
+    if sc.is_child_session || sc.saving {
+        return;
+    }
+    sc.saving = true;
+    sc.error = None;
+    sc.notice = None;
+    let cwd = sc.cwd.clone();
+    let cfg = sc.build_collaboration_config();
+    let api_c = Arc::clone(api);
+    let tx_c = tx.clone();
+    tokio::spawn(async move {
+        let res = api_c
+            .save_project_collaboration(&cwd, &cfg)
+            .await
+            .map_err(|e| e.to_string());
+        let _ = tx_c.send(AsyncEvent::ProjectCollabSaved(res));
+    });
+}
+
+fn toggle_session_collab_agent(
+    sc: &mut SessionCollabModalState,
+    agents: &[AgentInfo],
+    target_id: &str,
+) {
+    let eligible: Vec<String> = agents
+        .iter()
+        .filter(|a| a.allow_as_sub_agent)
+        .map(|a| a.id.clone())
+        .collect();
+    let mut current = sc.allowed_sub_agents.clone().unwrap_or(eligible);
+    if let Some(pos) = current.iter().position(|id| id == target_id) {
+        current.remove(pos);
+    } else {
+        current.push(target_id.to_string());
+    }
+    sc.allowed_sub_agents = Some(current);
+    sc.error = None;
+}
+
+fn handle_session_collab_key(
+    key: KeyEvent,
+    state: &mut TuiState,
+    api: &Arc<HubApiClient>,
+    tx: &mpsc::UnboundedSender<AsyncEvent>,
+) {
+    if key.code == KeyCode::Esc {
+        state.modal = ActiveModal::None;
+        return;
+    }
+    let ActiveModal::SessionCollab(sc) = &mut state.modal else {
+        return;
+    };
+    if sc.is_child_session {
+        return;
+    }
+    match key.code {
+        KeyCode::Char('e') | KeyCode::Char(' ') => sc.toggle_enabled(),
+        KeyCode::Char('m') => sc.cycle_mode(),
+        KeyCode::Char('d') => sc.cycle_depth(),
+        KeyCode::Char('f') => sc.cycle_fan_out(),
+        KeyCode::Char('i') => sc.cycle_idle(),
+        KeyCode::Char('s') => spawn_save_session_collab_project(sc, api, tx),
+        KeyCode::Enter => spawn_apply_session_collab(sc, api, tx),
+        _ => {}
     }
 }
 
@@ -2037,7 +2192,9 @@ fn handle_agents_config_key(
             AgentModalFocus::Args => AgentModalFocus::ContextWindow,
             AgentModalFocus::ContextWindow => AgentModalFocus::ReadOnlyMode,
             AgentModalFocus::ReadOnlyMode => AgentModalFocus::ReadWriteMode,
-            AgentModalFocus::ReadWriteMode => AgentModalFocus::AllowAsSubAgent,
+            AgentModalFocus::ReadWriteMode => AgentModalFocus::SubDefaultModel,
+            AgentModalFocus::SubDefaultModel => AgentModalFocus::SubAllowedModels,
+            AgentModalFocus::SubAllowedModels => AgentModalFocus::AllowAsSubAgent,
             AgentModalFocus::AllowAsSubAgent => AgentModalFocus::EnvText,
             AgentModalFocus::EnvText => AgentModalFocus::List,
         };
@@ -2083,6 +2240,12 @@ fn handle_agents_config_key(
         }
         AgentModalFocus::ReadWriteMode => {
             ag.read_write_mode.handle_key(key);
+        }
+        AgentModalFocus::SubDefaultModel => {
+            ag.sub_default_model.handle_key(key);
+        }
+        AgentModalFocus::SubAllowedModels => {
+            ag.sub_allowed_models.handle_key(key);
         }
         AgentModalFocus::AllowAsSubAgent => {
             if key.code == KeyCode::Char(' ') || key.code == KeyCode::Enter {
@@ -2167,14 +2330,32 @@ fn submit_agent_config_form(
 
     let ro_mode = ag.read_only_mode.as_str().trim().to_string();
     let rw_mode = ag.read_write_mode.as_str().trim().to_string();
-    let sub_agent_modes = if ro_mode.is_empty() && rw_mode.is_empty() {
-        None
-    } else {
-        Some(crate::config::SubAgentModeMapping {
-            read_only: (!ro_mode.is_empty()).then_some(ro_mode),
-            read_write: (!rw_mode.is_empty()).then_some(rw_mode),
-        })
-    };
+    let sub_agent_modes = Some(crate::config::SubAgentModeMapping {
+        read_only: (!ro_mode.is_empty()).then_some(ro_mode),
+        read_write: (!rw_mode.is_empty()).then_some(rw_mode),
+    });
+
+    let def_model = ag.sub_default_model.as_str().trim().to_string();
+    let mut allowed_models: Vec<String> = Vec::new();
+    for part in ag.sub_allowed_models.as_str().split([',', ';', '\n']) {
+        let trimmed = part.trim();
+        if !trimmed.is_empty()
+            && !allowed_models
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(trimmed))
+        {
+            allowed_models.push(trimmed.to_string());
+        }
+    }
+    let sub_agent_models = crate::config::SubAgentModelConfig {
+        default_model: (!def_model.is_empty()).then_some(def_model),
+        allowed_models: (!allowed_models.is_empty()).then_some(allowed_models),
+    }
+    .normalized();
+    if let Err(err) = sub_agent_models.validate(&format!("Agent '{id}'")) {
+        ag.error = Some(err.to_string());
+        return;
+    }
 
     let req = AgentUpsertRequest {
         id: id.clone(),
@@ -2186,6 +2367,7 @@ fn submit_agent_config_form(
         context_window,
         allow_as_sub_agent: Some(ag.allow_as_sub_agent),
         sub_agent_modes,
+        sub_agent_models: Some(sub_agent_models),
     };
 
     let created = ag.creating;
@@ -2541,6 +2723,15 @@ fn dispatch_hit_target(
                     "mode",
                     "切换会话模式",
                 );
+            }
+        }
+        HitTarget::PaneEditCollab(p) => {
+            let tid = match p {
+                PaneTarget::Primary => state.active_tab_id.clone(),
+                PaneTarget::Secondary => state.secondary_tab_id.clone(),
+            };
+            if let Some(tid) = tid {
+                open_session_collab_modal(state, &tid);
             }
         }
         HitTarget::PaneToggleSplit(_) => state.split_mode = !state.split_mode,
@@ -3191,6 +3382,57 @@ fn dispatch_hit_target(
                 });
             }
         }
+        HitTarget::ModalSessionCollabToggle => {
+            if let ActiveModal::SessionCollab(sc) = &mut state.modal {
+                sc.toggle_enabled();
+            }
+        }
+        HitTarget::ModalSessionCollabMode => {
+            if let ActiveModal::SessionCollab(sc) = &mut state.modal {
+                sc.cycle_mode();
+            }
+        }
+        HitTarget::ModalSessionCollabDepth => {
+            if let ActiveModal::SessionCollab(sc) = &mut state.modal {
+                sc.cycle_depth();
+            }
+        }
+        HitTarget::ModalSessionCollabFanOut => {
+            if let ActiveModal::SessionCollab(sc) = &mut state.modal {
+                sc.cycle_fan_out();
+            }
+        }
+        HitTarget::ModalSessionCollabIdle => {
+            if let ActiveModal::SessionCollab(sc) = &mut state.modal {
+                sc.cycle_idle();
+            }
+        }
+        HitTarget::ModalSessionCollabAgentToggle(agent_id) => {
+            let agents = state.agents.clone();
+            if let ActiveModal::SessionCollab(sc) = &mut state.modal
+                && !sc.is_child_session
+            {
+                toggle_session_collab_agent(sc, &agents, &agent_id);
+            }
+        }
+        HitTarget::ModalSessionCollabAgentReset => {
+            if let ActiveModal::SessionCollab(sc) = &mut state.modal
+                && !sc.is_child_session
+            {
+                sc.allowed_sub_agents = None;
+                sc.error = None;
+            }
+        }
+        HitTarget::ModalSessionCollabSaveProject => {
+            if let ActiveModal::SessionCollab(sc) = &mut state.modal {
+                spawn_save_session_collab_project(sc, api, tx);
+            }
+        }
+        HitTarget::ModalSessionCollabApply => {
+            if let ActiveModal::SessionCollab(sc) = &mut state.modal {
+                spawn_apply_session_collab(sc, api, tx);
+            }
+        }
         HitTarget::ModalCard
         | HitTarget::SidebarResizeHandle
         | HitTarget::SplitResizeHandle
@@ -3279,6 +3521,8 @@ fn execute_palette_item(
         state.mouse_capture = !state.mouse_capture;
     } else if id == "detach-tui" {
         state.should_quit = true;
+    } else if let Some(tid) = id.strip_prefix("edit-session-collab:") {
+        open_session_collab_modal(state, tid);
     } else if let Some(tid) = id.strip_prefix("clear:") {
         state.clear_timeline(tid);
     } else if let Some(tid) = id.strip_prefix("stop:") {
@@ -3595,25 +3839,80 @@ fn submit_prompt_or_local_slash(
                     }
                 }
                 "collab" => {
-                    if let Some(s) = state.sessions.get(tab_id).cloned() {
+                    let arg_lower = arg_text.to_ascii_lowercase();
+                    if matches!(arg_lower.as_str(), "edit" | "config" | "settings") {
+                        state.pane_state_mut(pane).composer.clear();
+                        open_session_collab_modal(state, tab_id);
+                        return;
+                    }
+                    if !arg_text.is_empty() {
+                        // Fall through and send to agent if unexpected args
+                    } else if let Some(s) = state.sessions.get(tab_id).cloned() {
                         let stack = if s.call_stack.is_empty() {
                             "-".to_string()
                         } else {
                             s.call_stack.join(" -> ")
                         };
+                        let allowed_desc = s
+                            .collaboration
+                            .as_ref()
+                            .and_then(|c| c.allowed_sub_agents.as_ref())
+                            .map(|list| {
+                                if list.is_empty() {
+                                    "*(空名单 — 禁止全部)*".to_string()
+                                } else {
+                                    list.iter()
+                                        .map(|id| format!("`{id}`"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                }
+                            })
+                            .unwrap_or_else(|| "全部合规 Agent".to_string());
+                        let mode_ceiling = s
+                            .collaboration
+                            .as_ref()
+                            .map(|c| c.sub_agent_mode.as_str())
+                            .or(s.sub_agent_mode.as_deref())
+                            .unwrap_or("默认");
+                        let fan_out = s
+                            .collaboration
+                            .as_ref()
+                            .map(|c| c.max_fan_out)
+                            .unwrap_or(3);
+                        let max_idle = s
+                            .collaboration
+                            .as_ref()
+                            .map(|c| c.max_idle_sub_sessions)
+                            .unwrap_or(6);
                         let md = format!(
-                            "### 当前会话协作状态\n- **MCP Sub-Agent 注入**: {}\n- **层级 Depth**: `{}` (上限 `{}`)\n- **调用链 Call Stack**: `{}`\n- **逻辑 Sub-Agent 模式**: `{}`\n- **已应用 ACP Mode**: `{}`",
-                            if s.collaboration_enabled { "已启用" } else { "未启用" },
+                            "### 当前会话协作状态\n- **Loopback MCP 进程注入**: {}\n- **Sub-Agent 委派状态**: {}\n- **层级 Depth**: `{}` (上限 `{}`)\n- **调用链 Call Stack**: `{}`\n- **逻辑 Sub-Agent 模式上限**: `{}`\n- **并发 / 空闲上限**: `maxFanOut={fan_out}` · `maxIdle={max_idle}`\n- **允许白名单**: {}\n- **已应用 ACP Mode**: `{}`\n- **已应用模型**: `{}`{}",
+                            if s.mcp_injected || s.collaboration_enabled {
+                                "已注入"
+                            } else {
+                                "未注入（独立会话）"
+                            },
+                            if s.collaboration_enabled {
+                                "已启用"
+                            } else {
+                                "未启用/已暂停"
+                            },
                             s.depth,
                             s.max_depth,
                             stack,
-                            s.sub_agent_mode.as_deref().unwrap_or("默认"),
+                            mode_ceiling,
+                            allowed_desc,
                             s.applied_session_mode.as_deref().unwrap_or("默认/未设置"),
+                            s.applied_model.as_deref().unwrap_or("默认/未指定"),
+                            if s.depth == 0 {
+                                "\n\n*提示：点击标题栏「⚙协作」或输入 `/collab edit` 可直接编辑当前会话的协作配置。*"
+                            } else {
+                                ""
+                            }
                         );
                         state.pane_state_mut(pane).composer.clear();
                         state.append_local_assistant_message(tab_id, &md);
+                        return;
                     }
-                    return;
                 }
                 _ => {}
             }
@@ -3675,6 +3974,7 @@ mod tests {
             allow_as_sub_agent: true,
             is_antigravity: false,
             sub_agent_modes: crate::config::SubAgentModeMapping::default(),
+            sub_agent_models: crate::config::SubAgentModelConfig::default(),
             installed: true,
             resolved_path: Some("/usr/local/bin/claude".to_string()),
         }];
@@ -3695,8 +3995,11 @@ mod tests {
             max_depth: 1,
             call_stack: vec!["claude".to_string()],
             collaboration_enabled: true,
+            mcp_injected: true,
+            collaboration: Some(crate::config::CollaborationConfig::default()),
             sub_agent_mode: None,
             applied_session_mode: None,
+            applied_model: None,
             session_modes: None,
             status: TabStatus::Running,
             error_message: None,
@@ -3724,8 +4027,11 @@ mod tests {
             max_depth: 1,
             call_stack: vec!["claude".to_string(), "codex".to_string()],
             collaboration_enabled: false,
+            mcp_injected: false,
+            collaboration: None,
             sub_agent_mode: Some("read-only".to_string()),
             applied_session_mode: Some("read-only".to_string()),
+            applied_model: Some("gpt-5-codex".to_string()),
             session_modes: None,
             status: TabStatus::WaitingPermission,
             error_message: None,

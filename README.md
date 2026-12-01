@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.2.1-indigo" alt="Version 0.2.1" />
+  <img src="https://img.shields.io/badge/version-0.2.2-indigo" alt="Version 0.2.2" />
   <img src="https://img.shields.io/badge/rust-edition%202024-orange" alt="Rust Edition 2024" />
   <img src="https://img.shields.io/badge/ACP-v1%20native-emerald" alt="ACP v1 Native" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License Apache-2.0" />
@@ -239,6 +239,10 @@ Loaded on startup (and editable live from the Web Console via the **Agents** con
       "sub_agent_modes": {
         "readOnly": "plan",
         "readWrite": "acceptEdits"
+      },
+      "sub_agent_models": {
+        "defaultModel": "claude-sonnet-4",
+        "allowedModels": ["claude-sonnet-4", "claude-haiku-4"]
       }
     },
     {
@@ -270,6 +274,7 @@ Loaded on startup (and editable live from the Web Console via the **Agents** con
 - **`context_window`** *(optional)*: Fallback context window size (in tokens) used to render the context utilization gauge before the agent reports its own limit.
 - **`allow_as_sub_agent`** *(boolean)*: Whether this agent can appear in `list_agents` and accept `delegate_task` / `start_sub_agent` calls (`depth > 0`). Defaults to **`false` for Antigravity (`agy`)** to avoid violating user agreements, and **`true` for all other agents**. Root sessions (`depth == 0`) initiated directly by a user are always allowed regardless of this setting.
 - **`sub_agent_modes`** *(optional)*: Maps logical Sub-Agent modes (`readOnly`, `readWrite`) to native ACP Session Mode IDs (for example `claude`: `plan`/`acceptEdits`, `codex`: `read-only`/`auto`, `opencode`: `plan`/`build`).
+- **`sub_agent_models`** *(optional)*: Configures the Sub-Agent model policy (`defaultModel` and `allowedModels` whitelist). When set, Sub-Agents (`depth > 0`) default to `defaultModel`, reject models outside `allowedModels` (both in MCP delegation and REST config updates), and hide non-whitelisted model options; root sessions (`depth == 0`) remain unrestricted.
 
 ### 2. Project-Level Collaboration Config (`<project_cwd>/.agents/hub.json`)
 
@@ -286,6 +291,9 @@ Read on demand when creating a root session in `<project_cwd>` (or persisted fro
     "subAgentMode": "read-only",
     "agentSessionModes": {
       "codex": { "readOnly": "read-only", "readWrite": "auto" }
+    },
+    "agentModels": {
+      "codex": { "defaultModel": "gpt-5-codex", "allowedModels": ["gpt-5-codex"] }
     }
   }
 }
@@ -300,6 +308,7 @@ Read on demand when creating a root session in `<project_cwd>` (or persisted fro
 | `maxIdleSubSessions` | `usize` | `6` | Maximum number of idle child sub-agent processes kept warm per parent for follow-ups. Oldest idle child processes beyond this cap are evicted via LRU while preserving parent `SubAgentSummary` cards. |
 | `subAgentMode` | `string` | `"read-only"` | Default logical Sub-Agent permission mode ceiling (`"read-only"` \| `"read-write"`). Tries native ACP `session/set_mode` first (when configured) and falls back to strict `read-only` prompt instructions + human permission approval badges. |
 | `agentSessionModes` | `object` | `{}` | Optional project-level overrides mapping `<agent_id>` -> `{ readOnly, readWrite }` ACP Session Mode IDs (takes precedence over `agents.json` `sub_agent_modes`). |
+| `agentModels` | `object` | `{}` | Optional project-level Sub-Agent model policy (`<agent_id>` -> `{ defaultModel, allowedModels }`). Whitelists are intersected with global `sub_agent_models.allowedModels` (never relaxing global restrictions). |
 
 ---
 
@@ -307,9 +316,9 @@ Read on demand when creating a root session in `<project_cwd>` (or persisted fro
 
 When collaboration is enabled for a session (`depth < maxDepth`), Hmux injects the `hmux` stdio MCP server exposing 8 tools:
 
-1. **`list_agents`** — Returns `{ id, name, description, max_mode, configured_session_modes }` for all eligible sub-agents permitted by config, call stack, and `allow_as_sub_agent`.
-2. **`delegate_task`** — Synchronous blocking delegation (`agent_id`, `prompt`, optional `title`, `mode`, `sub_session_id`, `auto_close`). Streams ACP progress via MCP `notifications/progress`, supports follow-ups via `sub_session_id`, and propagates MCP `notifications/cancelled` / stdin EOF directly to child `session/cancel`.
-3. **`start_sub_agent`** — Starts (or reuses via `sub_session_id`) a child sub-agent asynchronously and immediately returns `{ sub_session_id, status, ... }` for parallel fan-out workflows.
+1. **`list_agents`** — Returns `{ id, name, description, max_mode, configured_session_modes, default_model, allowed_models }` for all eligible sub-agents permitted by config, call stack, model whitelist, and `allow_as_sub_agent`.
+2. **`delegate_task`** — Synchronous blocking delegation (`agent_id`, `prompt`, optional `title`, `mode`, `model`, `sub_session_id`, `auto_close`). Validates `model` against `allowed_models` (or applies `default_model`), streams ACP progress via MCP `notifications/progress`, returns `applied_model`, supports follow-ups via `sub_session_id`, and propagates MCP `notifications/cancelled` / stdin EOF directly to child `session/cancel`.
+3. **`start_sub_agent`** — Starts (or reuses via `sub_session_id`) a child sub-agent asynchronously with optional `model` selection and immediately returns `{ sub_session_id, status, applied_model, ... }` for parallel fan-out workflows.
 4. **`wait_sub_agents`** — Waits (`sub_session_ids`, `timeout_ms`) for any/all tracked sub-agents to settle or require approval, grouping results into `settled`, `waiting_approval`, and `running`.
 5. **`get_sub_agent`** — Inspects a single sub-agent's live or preserved `SubAgentSummary` (status, `process_alive`, `applied_session_mode`, `latest_activity`, `final_response`, tokens, timestamps).
 6. **`list_sub_sessions`** — Lists all `SubAgentSummary` records (active, idle reusable, and released/closed summaries) scoped to the calling parent session.
@@ -384,6 +393,7 @@ All `<input>` and `<textarea>` elements in Hmux natively support Emacs Readline 
 | `POST /api/sessions/{tab_id}/prompt` | Send a user prompt (`{ "text": "..." }`) to an idle session. |
 | `POST /api/sessions/{tab_id}/config` | Update an ACP session configuration option (`{ "config_id": "model", "value": "..." }`). |
 | `POST /api/sessions/{tab_id}/mode` | Switch an active session's native ACP Session Mode (`{ "mode_id": "..." }`) via `session/set_mode` (or `mode` config option fallback). |
+| `PUT /api/sessions/{tab_id}/collaboration` | Update Sub-Agent collaboration policy (`{ "collaboration": { ... } }`) on an already-created root (`depth == 0`) session. |
 | `POST /api/sessions/{tab_id}/cancel` | Send `session/cancel` to a session and cascade cancellation to all active child sessions. |
 | `DELETE /api/sessions/{tab_id}` | Close a session and terminate its entire process tree (cascading to children). |
 | `POST /api/permissions/{request_id}` | Resolve a pending ACP tool permission request (`{ "outcome": "selected", "option_id": "..." }` or `{ "outcome": "cancelled" }`). |

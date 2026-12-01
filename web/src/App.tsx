@@ -4,6 +4,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { GlobalApprovalCenter } from "./components/GlobalApprovalCenter";
 import { LogDrawer } from "./components/LogDrawer";
 import { NewSessionModal } from "./components/NewSessionModal";
+import { SessionCollaborationModal } from "./components/SessionCollaborationModal";
 import { SessionPane } from "./components/SessionPane";
 import { SidebarTree } from "./components/SidebarTree";
 import { TopWorkspaceBar } from "./components/TopWorkspaceBar";
@@ -185,6 +186,7 @@ export default function App() {
       <GlobalApprovalCenter />
       <CommandPalette />
       <NewSessionModal />
+      <SessionCollaborationModal />
       <AgentsConfigModal />
     </div>
   );

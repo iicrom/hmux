@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.2.1-indigo" alt="Version 0.2.1" />
+  <img src="https://img.shields.io/badge/version-0.2.2-indigo" alt="Version 0.2.2" />
   <img src="https://img.shields.io/badge/rust-edition%202024-orange" alt="Rust Edition 2024" />
   <img src="https://img.shields.io/badge/ACP-v1%20native-emerald" alt="ACP v1 Native" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License Apache-2.0" />
@@ -241,6 +241,10 @@ npm run dev
       "sub_agent_modes": {
         "readOnly": "plan",
         "readWrite": "acceptEdits"
+      },
+      "sub_agent_models": {
+        "defaultModel": "claude-sonnet-4",
+        "allowedModels": ["claude-sonnet-4", "claude-haiku-4"]
       }
     },
     {
@@ -272,6 +276,7 @@ npm run dev
 - **`context_window`** *(可选)*：预设的上下文窗口大小（Token 数），用于展示会话上下文容量百分比进度条。
 - **`allow_as_sub_agent`** *(boolean)*：是否允许该 Agent 出现在 `list_agents` 中并作为子代理接受委派（`depth > 0`）。**Antigravity (`agy`) 默认为 `false`** 以防止违反用户协议；其他 Agent 默认为 `true`。用户手动开启的主会话（`depth == 0`）不受此字段影响。
 - **`sub_agent_modes`** *(可选)*：配置逻辑模式（`readOnly` / `readWrite`）到目标 Agent 原生 ACP Session Mode ID 的映射（例如 `claude`: `plan`/`acceptEdits`，`codex`: `read-only`/`auto`）。
+- **`sub_agent_models`** *(可选)*：配置该 Agent 作为 Sub-Agent 时的默认模型（`defaultModel`）与可用模型白名单（`allowedModels`）。启用后，子代理（`depth > 0`）将自动应用默认模型、拦截白名单外模型切换并过滤不可选模型列表；用户直接启动的主会话（`depth == 0`）不受限制。
 
 ### 2. 项目级协作配置（`<project_cwd>/.agents/hub.json`）
 
@@ -288,6 +293,9 @@ npm run dev
     "subAgentMode": "read-only",
     "agentSessionModes": {
       "codex": { "readOnly": "read-only", "readWrite": "auto" }
+    },
+    "agentModels": {
+      "codex": { "defaultModel": "gpt-5-codex", "allowedModels": ["gpt-5-codex"] }
     }
   }
 }
@@ -302,6 +310,7 @@ npm run dev
 | `maxIdleSubSessions` | `usize` | `6` | 每个父会话保留可复用空闲子代理进程的最大数量，超出后按 LRU 自动回收进程组，并在父会话面板保留 `SubAgentSummary` 归档摘要。 |
 | `subAgentMode` | `string` | `"read-only"` | 默认子代理逻辑权限上限（`"read-only"` \| `"read-write"`）。启动子代理时优先映射为原生 `session/set_mode`；若 Agent 未声明支持则自动注入只读边界提示词并触发人工审批流。 |
 | `agentSessionModes` | `object` | `{}` | 可选项目级覆盖映射（`<agent_id>` -> `{ readOnly, readWrite }`），优先级高于全局 `agents.json` 中的 `sub_agent_modes`。 |
+| `agentModels` | `object` | `{}` | 可选项目级 Sub-Agent 模型策略覆盖（`<agent_id>` -> `{ defaultModel, allowedModels }`）。项目白名单与全局 `sub_agent_models.allowedModels` 取交集，绝不放宽全局限制。 |
 
 ---
 
@@ -309,9 +318,9 @@ npm run dev
 
 当会话开启协作且 `depth < maxDepth` 时，Hmux 会自动挂载名为 `hmux` 的 stdio MCP 服务，暴露以下 8 项工具：
 
-1. **`list_agents`**：返回允许委派且已过滤调用栈及 `allow_as_sub_agent: false` 的可用 Agent 列表（含 `max_mode` 与 `configured_session_modes`）。
-2. **`delegate_task`**：同步阻塞委派（支持 `agent_id`、`prompt`、可选 `title`/`mode`/`sub_session_id`/`auto_close`）。支持 NDJSON 实时心跳保活、通过 `sub_session_id` 多轮复用，并在父端发送 MCP `notifications/cancelled` 或关闭通道时实时传播 `session/cancel` 至子会话。
-3. **`start_sub_agent`**：异步启动（或复用）子 Agent 任务并立即返回 `sub_session_id`，适合多子代理并行分析或流水线编排。
+1. **`list_agents`**：返回允许委派且已过滤调用栈、模型白名单及 `allow_as_sub_agent: false` 的可用 Agent 列表（含 `max_mode`、`configured_session_modes`、`default_model` 与 `allowed_models`）。
+2. **`delegate_task`**：同步阻塞委派（支持 `agent_id`、`prompt`、可选 `title`/`mode`/`model`/`sub_session_id`/`auto_close`）。支持校验 `model` 白名单与自动应用 `default_model`、返回 `applied_model`、NDJSON 实时心跳保活、通过 `sub_session_id` 多轮复用，并在父端发送 MCP `notifications/cancelled` 或关闭通道时实时传播 `session/cancel` 至子会话。
+3. **`start_sub_agent`**：异步启动（或复用）子 Agent 任务（可选 `model` 参数）并立即返回含 `sub_session_id` 与 `applied_model` 的摘要，适合多子代理并行分析或流水线编排。
 4. **`wait_sub_agents`**：等待指定 `sub_session_ids`（或当前全部子代理）结算或挂起审批，返回分类后的 `settled`、`waiting_approval`、`running` 摘要。
 5. **`get_sub_agent`**：按 `sub_session_id` 查询单个子代理（含已释放进程的保留记录）的完整 `SubAgentSummary`。
 6. **`list_sub_sessions`**：列出当前父会话下的全部子代理概要列表（运行中、空闲可复用及已关闭/LRU 回收摘要）。
@@ -386,6 +395,7 @@ npm run dev
 | `POST /api/sessions/{tab_id}/prompt` | 向空闲会话发送提示词（Body：`{ "text": "..." }`）。 |
 | `POST /api/sessions/{tab_id}/config` | 动态修改会话的 ACP 配置项（Body：`{ "config_id": "model", "value": "..." }`）。 |
 | `POST /api/sessions/{tab_id}/mode` | 切换活跃会话的原生 ACP Session Mode（Body：`{ "mode_id": "..." }`，优先 `session/set_mode` 并自动兼容 `mode` 配置项）。 |
+| `PUT /api/sessions/{tab_id}/collaboration` | 在线修改已创建的根会话（`depth == 0`）的 Sub-Agent 协作策略（Body：`{ "collaboration": { ... } }`，含白名单、模式上限、并发/驻留与模型策略）。 |
 | `POST /api/sessions/{tab_id}/cancel` | 触发 `session/cancel` 并自动递归级联取消所有活跃子会话。 |
 | `DELETE /api/sessions/{tab_id}` | 关闭会话并终止对应进程组（自动级联清理子会话进程树）。 |
 | `POST /api/permissions/{request_id}` | 提交工具权限人工审批结果（`{ "outcome": "selected", "option_id": "..." }` 或 `{ "outcome": "cancelled" }`）。 |

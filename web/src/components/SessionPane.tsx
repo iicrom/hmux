@@ -52,6 +52,7 @@ export const SessionPane: React.FC<{
     setDrawerOpen,
     setNewModalOpen,
     setAgentsModalOpen,
+    setSessionCollabModalTabId,
     setApprovalCenterOpen,
     sendPrompt,
     setConfigOption,
@@ -242,6 +243,13 @@ export const SessionPane: React.FC<{
         return true;
       }
       case "collab": {
+        const lowerArg = argText.toLowerCase();
+        if (lowerArg === "edit" || lowerArg === "config" || lowerArg === "settings") {
+          setInput("");
+          setSendError(null);
+          setSessionCollabModalTabId(session.tab_id);
+          return true;
+        }
         if (argText) {
           return false;
         }
@@ -249,17 +257,48 @@ export const SessionPane: React.FC<{
         setSendError(null);
         const stack =
           session.call_stack.length > 0 ? session.call_stack.join(" -> ") : "-";
-        appendLocalAssistantMessage(
-          session.tab_id,
-          [
-            "### 当前会话协作状态",
-            `- **MCP Sub-Agent 注入**: ${session.collaboration_enabled ? "已启用" : "未启用"}`,
-            `- **层级 Depth**: \`${session.depth}\` (上限 \`${session.max_depth ?? 1}\`)`,
-            `- **调用链 Call Stack**: \`${stack}\``,
-            `- **逻辑 Sub-Agent 模式**: \`${session.sub_agent_mode ?? "默认"}\``,
-            `- **已应用 ACP Mode**: \`${session.applied_session_mode ?? "默认/未设置"}\``,
-          ].join("\n")
-        );
+        const collabCfg = session.collaboration;
+        const allowedDesc = collabCfg?.allowedSubAgents
+          ? collabCfg.allowedSubAgents.length > 0
+            ? collabCfg.allowedSubAgents.map((id) => `\`${id}\``).join(", ")
+            : "*(空名单 — 禁止全部)*"
+          : "全部合规 Agent";
+        const lines = [
+          "### 当前会话协作状态",
+          `- **Loopback MCP 进程注入**: ${
+            (session.mcp_injected ?? session.collaboration_enabled) ? "已注入" : "未注入（独立会话）"
+          }`,
+          `- **Sub-Agent 委派状态**: ${session.collaboration_enabled ? "已启用" : "未启用/已暂停"}`,
+          `- **层级 Depth**: \`${session.depth}\` (上限 \`${session.max_depth ?? 1}\`)`,
+          `- **调用链 Call Stack**: \`${stack}\``,
+          `- **逻辑 Sub-Agent 模式上限**: \`${
+            collabCfg?.subAgentMode ?? session.sub_agent_mode ?? "默认"
+          }\``,
+          `- **并发上限 / 空闲上限**: \`maxFanOut=${collabCfg?.maxFanOut ?? 3}\` · \`maxIdle=${
+            collabCfg?.maxIdleSubSessions ?? 6
+          }\``,
+          `- **允许的 Sub-Agent 白名单**: ${allowedDesc}`,
+          `- **已应用 ACP Mode**: \`${session.applied_session_mode ?? "默认/未设置"}\``,
+          `- **已应用模型**: \`${session.applied_model ?? "默认/未指定"}\``,
+        ];
+        if (collabCfg?.agentModels && Object.keys(collabCfg.agentModels).length > 0) {
+          const modelSummary = Object.entries(collabCfg.agentModels)
+            .map(([id, m]) => {
+              const parts: string[] = [];
+              if (m.defaultModel) parts.push(`default=${m.defaultModel}`);
+              if (m.allowedModels?.length) parts.push(`allow=[${m.allowedModels.join(", ")}]`);
+              return `\`${id}\`(${parts.join("; ")})`;
+            })
+            .join(", ");
+          lines.push(`- **模型策略覆盖**: ${modelSummary}`);
+        }
+        if (session.depth === 0) {
+          lines.push(
+            "",
+            "*提示：点击顶栏「协作状态」徽章或输入 `/collab edit` 即可直接编辑当前会话的 Sub-Agent 配置。*"
+          );
+        }
+        appendLocalAssistantMessage(session.tab_id, lines.join("\n"));
         return true;
       }
       case "mode": {
@@ -662,25 +701,34 @@ export const SessionPane: React.FC<{
               )}
             </div>
           ) : (
-            <span
-              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+            <button
+              type="button"
+              onClick={() => setSessionCollabModalTabId(session.tab_id)}
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
                 session.collaboration_enabled
-                  ? "border-indigo-500/30 bg-indigo-500/10 text-indigo-600 dark:text-indigo-300"
-                  : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-muted)]"
+                  ? "border-indigo-500/30 bg-indigo-500/10 text-indigo-600 hover:bg-indigo-500/20 dark:text-indigo-300"
+                  : (session.mcp_injected ?? false)
+                    ? "border-amber-500/30 bg-amber-500/10 text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
+                    : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
               }`}
               title={
                 session.collaboration_enabled
-                  ? `已注入 Loopback MCP Sub-Agent 工具 (maxDepth=${session.max_depth ?? 1})`
-                  : "独立 ACP 会话（无额外 MCP 注入）"
+                  ? `点击编辑当前会话 Sub-Agent 协作配置 (maxDepth=${session.max_depth ?? 1})`
+                  : (session.mcp_injected ?? false)
+                    ? "Loopback MCP 已注入但当前已暂停委派 — 点击编辑恢复或调整"
+                    : "独立 ACP 会话（未注入 MCP）— 点击查看或配置项目协作策略"
               }
             >
               <IconNetwork size={11} />
               <span>
                 {session.collaboration_enabled
-                  ? `协作已启用 (D0..${session.max_depth ?? 1})`
-                  : "独立会话"}
+                  ? `协作 · D0..${session.max_depth ?? 1}`
+                  : (session.mcp_injected ?? false)
+                    ? "协作已暂停"
+                    : "独立会话"}
               </span>
-            </span>
+              <IconSliders size={10} className="opacity-70" />
+            </button>
           )}
 
           {/* Copyable Working Directory Pill */}

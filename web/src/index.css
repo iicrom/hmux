@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 :root,
 html.light {
@@ -8,11 +9,12 @@ html.light {
   --bg-elevated: #ffffff;
   --bg-surface: #f1f5f9;
   --bg-surface-hover: #e2e8f0;
+  --bg-hover: #e2e8f0;
   --bg-active: #eef2ff;
   --bg-code: #0f172a;
   --bg-code-inline: #e2e8f0;
   --bg-input: #ffffff;
-  --bg-backdrop: rgba(15, 23, 42, 0.45);
+  --bg-backdrop: rgba(15, 23, 42, 0.48);
 
   --border-subtle: #e2e8f0;
   --border-default: #cbd5e1;
@@ -20,8 +22,8 @@ html.light {
   --border-accent: #6366f1;
 
   --text-primary: #0f172a;
-  --text-secondary: #334155;
-  --text-muted: #64748b;
+  --text-secondary: #1e293b;
+  --text-muted: #475569;
   --text-code-inline: #4338ca;
 
   --accent-primary: #4f46e5;
@@ -60,26 +62,27 @@ html.light {
 
 html.dark {
   --bg-app: #070a12;
-  --bg-panel: #0c111d;
-  --bg-panel-alt: #0f1626;
-  --bg-elevated: #131c2e;
-  --bg-surface: #172033;
-  --bg-surface-hover: #1e293b;
-  --bg-active: rgba(99, 102, 241, 0.16);
+  --bg-panel: #0d1322;
+  --bg-panel-alt: #161f33;
+  --bg-elevated: #121a2d;
+  --bg-surface: #1d2942;
+  --bg-surface-hover: #283757;
+  --bg-hover: #283757;
+  --bg-active: rgba(99, 102, 241, 0.22);
   --bg-code: #080c14;
-  --bg-code-inline: rgba(30, 41, 59, 0.9);
-  --bg-input: #0e1525;
-  --bg-backdrop: rgba(2, 6, 23, 0.72);
+  --bg-code-inline: rgba(30, 41, 59, 0.92);
+  --bg-input: #0a101d;
+  --bg-backdrop: rgba(2, 6, 23, 0.78);
 
-  --border-subtle: #1a2438;
-  --border-default: #25324d;
-  --border-strong: #38496b;
-  --border-accent: #6366f1;
+  --border-subtle: #23304b;
+  --border-default: #334569;
+  --border-strong: #4a6291;
+  --border-accent: #818cf8;
 
-  --text-primary: #f1f5f9;
-  --text-secondary: #cbd5e1;
-  --text-muted: #64748b;
-  --text-code-inline: #a5b4fc;
+  --text-primary: #f8fafc;
+  --text-secondary: #e2e8f0;
+  --text-muted: #94a3b8;
+  --text-code-inline: #c7d2fe;
 
   --accent-primary: #6366f1;
   --accent-primary-hover: #4f46e5;
@@ -190,7 +193,21 @@ html.dark {
 .hmux-float {
   background-color: var(--bg-elevated);
   border-color: var(--border-default);
+  color: var(--text-primary);
   box-shadow: var(--shadow-float);
+}
+
+.hmux-card {
+  background-color: var(--bg-elevated);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-float);
+}
+
+.hmux-card-subtle {
+  background-color: var(--bg-panel-alt);
+  border-color: var(--border-default);
+  color: var(--text-primary);
 }
 
 .hmux-surface {
@@ -201,6 +218,11 @@ html.dark {
   background-color: var(--bg-input);
   border-color: var(--border-default);
   color: var(--text-primary);
+}
+
+.hmux-input::placeholder {
+  color: var(--text-muted);
+  opacity: 0.78;
 }
 
 .hmux-input:focus {

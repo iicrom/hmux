@@ -7,8 +7,14 @@ import type {
   NewModalTab,
   ProjectCheckResponse,
   SessionRestoreMode,
+  SubAgentModelConfig,
 } from "../types/protocol";
 import { formatContextSize } from "./AgentsConfigModal";
+import {
+  CollaborationConfigFields,
+  buildCleanCollaborationConfig,
+  initAllowedModelInputs,
+} from "./CollaborationConfigFields";
 import { DirectoryPickerModal } from "./DirectoryPickerModal";
 import {
   IconColumns,
@@ -20,7 +26,6 @@ import {
   IconPlus,
   IconRefresh,
   IconSearch,
-  IconShieldAlert,
   IconSliders,
   IconTrash,
   IconX,
@@ -74,6 +79,8 @@ export const NewSessionModal: React.FC = () => {
   const [collabMaxIdle, setCollabMaxIdle] = useState(6);
   const [collabMode, setCollabMode] = useState<"read-only" | "read-write">("read-only");
   const [collabAllowedAgents, setCollabAllowedAgents] = useState<string[] | null>(null);
+  const [collabAgentModels, setCollabAgentModels] = useState<Record<string, SubAgentModelConfig>>({});
+  const [collabAllowedModelInputs, setCollabAllowedModelInputs] = useState<Record<string, string>>({});
   const [collabDirty, setCollabDirty] = useState(false);
   const [collabSaving, setCollabSaving] = useState(false);
   const [collabNotice, setCollabNotice] = useState<string | null>(null);
@@ -137,6 +144,9 @@ export const NewSessionModal: React.FC = () => {
     setCollabMaxIdle(Math.max(1, Math.min(32, data.max_idle_sub_sessions || 6)));
     setCollabMode(data.sub_agent_mode === "read-write" ? "read-write" : "read-only");
     setCollabAllowedAgents(data.allowed_sub_agents ?? null);
+    const nextModels = data.agent_models ?? {};
+    setCollabAgentModels(nextModels);
+    setCollabAllowedModelInputs(initAllowedModelInputs(nextModels));
     setCollabDirty(false);
     setCollabError(null);
     setCollabNotice(null);
@@ -228,18 +238,17 @@ export const NewSessionModal: React.FC = () => {
     }
   };
 
-  const buildCollaborationConfig = (): CollaborationConfig => ({
-    enabled: collabEnabled,
-    allowedSubAgents: collabAllowedAgents,
-    maxDepth: collabMaxDepth,
-    maxFanOut: collabMaxFanOut,
-    maxIdleSubSessions: collabMaxIdle,
-    subAgentMode: collabMode,
-    ...(projectCheck?.agent_session_modes &&
-    Object.keys(projectCheck.agent_session_modes).length > 0
-      ? { agentSessionModes: projectCheck.agent_session_modes }
-      : {}),
-  });
+  const buildCollaborationConfig = (): CollaborationConfig =>
+    buildCleanCollaborationConfig({
+      enabled: collabEnabled,
+      allowedSubAgents: collabAllowedAgents,
+      maxDepth: collabMaxDepth,
+      maxFanOut: collabMaxFanOut,
+      maxIdleSubSessions: collabMaxIdle,
+      subAgentMode: collabMode,
+      agentSessionModes: projectCheck?.agent_session_modes,
+      agentModels: collabAgentModels,
+    });
 
   const handleSaveProjectCollab = async () => {
     if (!cwd.trim()) return;
@@ -682,167 +691,40 @@ export const NewSessionModal: React.FC = () => {
 
                       {collabExpanded && (
                         <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-2.5">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <label className="inline-flex cursor-pointer items-center gap-2">
-                              <input
-                                type="checkbox"
-                                checked={collabEnabled}
-                                onChange={(e) => {
-                                  setCollabEnabled(e.target.checked);
-                                  setCollabDirty(true);
-                                }}
-                                className="h-3.5 w-3.5 rounded accent-indigo-600"
-                              />
-                              <span className="font-medium text-[var(--text-primary)]">
-                                为本次主会话注入 Sub-Agent MCP 工具
-                              </span>
-                            </label>
-
-                            <div className="flex items-center gap-1.5">
-                              {(["read-only", "read-write"] as const).map((m) => (
-                                <button
-                                  key={m}
-                                  type="button"
-                                  onClick={() => {
-                                    setCollabMode(m);
-                                    setCollabDirty(true);
-                                  }}
-                                  className={`rounded-md border px-2 py-0.5 font-mono text-[11px] ${
-                                    collabMode === m
-                                      ? "border-indigo-500 bg-indigo-600 text-white"
-                                      : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
-                                  }`}
-                                >
-                                  {m}
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-
-                          <div className="grid grid-cols-3 gap-2">
-                            <label className="block">
-                              <span className="mb-0.5 block text-[10px] text-[var(--text-muted)]">
-                                最大深度 maxDepth (1-3)
-                              </span>
-                              <input
-                                type="number"
-                                min={1}
-                                max={3}
-                                value={collabMaxDepth}
-                                onChange={(e) => {
-                                  const v = Number(e.target.value);
-                                  if (Number.isFinite(v)) {
-                                    setCollabMaxDepth(Math.max(1, Math.min(3, Math.trunc(v))));
-                                    setCollabDirty(true);
-                                  }
-                                }}
-                                className="hmux-input w-full rounded-lg border px-2 py-1 font-mono text-xs"
-                              />
-                            </label>
-                            <label className="block">
-                              <span className="mb-0.5 block text-[10px] text-[var(--text-muted)]">
-                                活跃并发上限 maxFanOut
-                              </span>
-                              <input
-                                type="number"
-                                min={1}
-                                max={16}
-                                value={collabMaxFanOut}
-                                onChange={(e) => {
-                                  const v = Number(e.target.value);
-                                  if (Number.isFinite(v)) {
-                                    setCollabMaxFanOut(Math.max(1, Math.min(16, Math.trunc(v))));
-                                    setCollabDirty(true);
-                                  }
-                                }}
-                                className="hmux-input w-full rounded-lg border px-2 py-1 font-mono text-xs"
-                              />
-                            </label>
-                            <label className="block">
-                              <span className="mb-0.5 block text-[10px] text-[var(--text-muted)]">
-                                空闲驻留上限 maxIdle
-                              </span>
-                              <input
-                                type="number"
-                                min={1}
-                                max={32}
-                                value={collabMaxIdle}
-                                onChange={(e) => {
-                                  const v = Number(e.target.value);
-                                  if (Number.isFinite(v)) {
-                                    setCollabMaxIdle(Math.max(1, Math.min(32, Math.trunc(v))));
-                                    setCollabDirty(true);
-                                  }
-                                }}
-                                className="hmux-input w-full rounded-lg border px-2 py-1 font-mono text-xs"
-                              />
-                            </label>
-                          </div>
-
-                          <div>
-                            <div className="mb-1 flex items-center justify-between text-[10px] text-[var(--text-muted)]">
-                              <span>允许作为 Sub-Agent 的 Agent 白名单（未固定则允许全部合规 Agent）</span>
-                              {collabAllowedAgents !== null && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setCollabAllowedAgents(null);
-                                    setCollabDirty(true);
-                                  }}
-                                  className="text-indigo-500 hover:underline"
-                                >
-                                  重置为全部合规
-                                </button>
-                              )}
-                            </div>
-                            <div className="flex flex-wrap gap-1.5">
-                              {state.agents
-                                .filter((a) => a.allow_as_sub_agent !== false)
-                                .map((a) => {
-                                  const selected =
-                                    collabAllowedAgents === null ||
-                                    collabAllowedAgents.includes(a.id);
-                                  return (
-                                    <button
-                                      key={a.id}
-                                      type="button"
-                                      onClick={() => {
-                                        const eligibleIds = state.agents
-                                          .filter((x) => x.allow_as_sub_agent !== false)
-                                          .map((x) => x.id);
-                                        const base =
-                                          collabAllowedAgents ?? eligibleIds;
-                                        const next = base.includes(a.id)
-                                          ? base.filter((id) => id !== a.id)
-                                          : [...base, a.id];
-                                        setCollabAllowedAgents(next);
-                                        setCollabDirty(true);
-                                      }}
-                                      className={`rounded-md border px-2 py-0.5 font-mono text-[11px] ${
-                                        selected
-                                          ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
-                                          : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-muted)] line-through"
-                                      }`}
-                                    >
-                                      {a.id}
-                                    </button>
-                                  );
-                                })}
-                            </div>
-                            {state.agents.some((a) => a.allow_as_sub_agent === false) && (
-                              <div className="mt-1 flex items-center gap-1 text-[10px] text-amber-600 dark:text-amber-300">
-                                <IconShieldAlert size={11} />
-                                <span>
-                                  已自动排除禁止作为子代理的 Agent (
-                                  {state.agents
-                                    .filter((a) => a.allow_as_sub_agent === false)
-                                    .map((a) => a.id)
-                                    .join(", ")}
-                                  )
-                                </span>
-                              </div>
-                            )}
-                          </div>
+                          <CollaborationConfigFields
+                            value={{
+                              enabled: collabEnabled,
+                              allowedSubAgents: collabAllowedAgents,
+                              maxDepth: collabMaxDepth,
+                              maxFanOut: collabMaxFanOut,
+                              maxIdleSubSessions: collabMaxIdle,
+                              subAgentMode: collabMode,
+                              agentModels: collabAgentModels,
+                            }}
+                            onChange={(next) => {
+                              setCollabEnabled(Boolean(next.enabled));
+                              setCollabMaxDepth(next.maxDepth);
+                              setCollabMaxFanOut(next.maxFanOut);
+                              setCollabMaxIdle(next.maxIdleSubSessions ?? 6);
+                              setCollabMode(
+                                next.subAgentMode === "read-write"
+                                  ? "read-write"
+                                  : "read-only"
+                              );
+                              setCollabAllowedAgents(next.allowedSubAgents ?? null);
+                              setCollabAgentModels(next.agentModels ?? {});
+                              setCollabDirty(true);
+                            }}
+                            agents={state.agents}
+                            allowedModelInputs={collabAllowedModelInputs}
+                            onAllowedModelInputChange={(id, raw) =>
+                              setCollabAllowedModelInputs((prev) => ({
+                                ...prev,
+                                [id]: raw,
+                              }))
+                            }
+                            enableLabel="为本次主会话注入 Sub-Agent MCP 工具"
+                          />
 
                           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
                             <span className="text-[10px] text-[var(--text-muted)]">

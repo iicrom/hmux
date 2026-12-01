@@ -1,9 +1,10 @@
-use crate::config::{CollaborationConfig, SubAgentModeMapping};
+use crate::config::{CollaborationConfig, SubAgentModeMapping, SubAgentModelConfig};
 use crate::protocol::{
     AgentUpsertRequest, CreateSessionRequest, ElicitationDecisionRequest, FsBrowseResponse,
     FsMkdirRequest, ListHistoricalSessionsResponse, LoadHistoricalSessionRequest,
     PermissionDecisionRequest, ProjectCheckResponse, SaveProjectCollaborationRequest,
-    SendPromptRequest, SessionSnapshot, SetConfigOptionRequest, SetSessionModePayload, WsEnvelope,
+    SendPromptRequest, SessionSnapshot, SetConfigOptionRequest, SetSessionModePayload,
+    UpdateSessionCollaborationRequest, WsEnvelope,
 };
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
@@ -35,6 +36,8 @@ pub struct AgentInfo {
     pub is_antigravity: bool,
     #[serde(default)]
     pub sub_agent_modes: SubAgentModeMapping,
+    #[serde(default)]
+    pub sub_agent_models: SubAgentModelConfig,
     #[serde(default = "default_installed")]
     pub installed: bool,
     #[serde(default)]
@@ -236,6 +239,26 @@ impl HubApiClient {
         let resp = self
             .http
             .post(format!("{}/api/sessions/{tab_id}/mode", self.base_url))
+            .json(&body)
+            .send()
+            .await?;
+        Self::parse_json_or_error(resp).await
+    }
+
+    pub async fn update_session_collaboration(
+        &self,
+        tab_id: &str,
+        collaboration: &CollaborationConfig,
+    ) -> Result<SessionSnapshot> {
+        let body = UpdateSessionCollaborationRequest {
+            collaboration: collaboration.clone(),
+        };
+        let resp = self
+            .http
+            .put(format!(
+                "{}/api/sessions/{tab_id}/collaboration",
+                self.base_url
+            ))
             .json(&body)
             .send()
             .await?;

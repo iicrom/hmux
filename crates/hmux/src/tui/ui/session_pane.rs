@@ -643,10 +643,21 @@ fn render_pane_header(
                 Style::default().fg(state.theme.accent_secondary),
             ));
         }
+        if let Some(m) = &session.applied_model {
+            left_spans.push(Span::styled(
+                format!(" [模型:{m}]"),
+                Style::default().fg(state.theme.accent),
+            ));
+        }
     } else if session.collaboration_enabled {
         left_spans.push(Span::styled(
             format!(" [协作MCP D0..{}]", session.max_depth),
             Style::default().fg(state.theme.accent),
+        ));
+    } else if session.mcp_injected {
+        left_spans.push(Span::styled(
+            " [协作MCP:暂停]",
+            Style::default().fg(state.theme.status_warn),
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(left_spans)), row1);
@@ -725,6 +736,24 @@ fn render_pane_header(
                 .fg(state.theme.accent)
                 .bg(state.theme.bg_surface),
             Some(HitTarget::PaneJumpParent(pid.clone())),
+        );
+    }
+
+    if session.depth == 0 {
+        let (lbl, fg) = if session.collaboration_enabled {
+            (
+                format!(" ⚙协作:D0..{} ", session.max_depth),
+                state.theme.accent,
+            )
+        } else if session.mcp_injected {
+            (" ⚙协作:暂停 ".to_string(), state.theme.status_warn)
+        } else {
+            (" ⚙独立/协作 ".to_string(), state.theme.text_secondary)
+        };
+        push_chip(
+            lbl,
+            Style::default().fg(fg).bg(state.theme.bg_surface),
+            Some(HitTarget::PaneEditCollab(pane)),
         );
     }
 
@@ -1268,6 +1297,12 @@ fn render_chat_stream(
                     .or_else(|| child.and_then(|c| c.applied_session_mode.as_deref()))
                     .map(|m| format!(" [ACP:{m}]"))
                     .unwrap_or_default();
+                let acp_model_tag = summary
+                    .as_ref()
+                    .and_then(|s| s.applied_model.as_deref())
+                    .or_else(|| child.and_then(|c| c.applied_model.as_deref()))
+                    .map(|m| format!(" [模型:{m}]"))
+                    .unwrap_or_default();
                 let process_alive = summary
                     .as_ref()
                     .map(|s| s.process_alive)
@@ -1280,7 +1315,7 @@ fn render_chat_stream(
                     .unwrap_or_default();
                 let mut hdr_spans = vec![
                     Span::styled(
-                        format!("{focus_marker}↳ 协作子代理 · {cname}{mode_tag}{acp_mode_tag}{title_suffix} "),
+                        format!("{focus_marker}↳ 协作子代理 · {cname}{mode_tag}{acp_mode_tag}{acp_model_tag}{title_suffix} "),
                         Style::default()
                             .fg(state.theme.accent)
                             .add_modifier(Modifier::BOLD),

@@ -250,7 +250,7 @@ pub fn build_slash_entries(
                 builtins.push(("mode", "切换 ACP 会话模式 (/mode <id>)", SlashActionMode::FillInput));
             }
             builtins.extend([
-                ("collab", "查看当前会话的 Sub-Agent 协作策略", SlashActionMode::LocalAction),
+                ("collab", "查看或编辑当前会话 Sub-Agent 协作策略 (/collab edit)", SlashActionMode::LocalAction),
                 ("clear", "清空当前会话本地消息时间线", SlashActionMode::LocalAction),
                 ("stop", "停止当前正在执行的轮次 (session/cancel)", SlashActionMode::LocalAction),
                 ("new", "打开新建 ACP 会话弹窗", SlashActionMode::LocalAction),

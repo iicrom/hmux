@@ -1,4 +1,7 @@
-use crate::config::{CollaborationConfig, is_antigravity_agent, tui_state_path};
+use crate::config::{
+    CollaborationConfig, SubAgentModeMapping, SubAgentModelConfig, is_antigravity_agent,
+    tui_state_path,
+};
 use crate::protocol::{
     AgentSessionCapabilities, FsBrowseResponse, HistoricalSessionItem, ProjectCheckResponse,
     SessionCost, SessionModesSnapshot, SessionOrigin, SessionRestoreMode, SessionSnapshot,
@@ -8,7 +11,8 @@ use crate::tui::client::AgentInfo;
 use crate::tui::readline::TextBuffer;
 use crate::tui::theme::{ColorProfile, Theme, ThemeMode};
 use agent_client_protocol::v1::schema::{
-    AvailableCommand, ElicitationContentValue, SessionConfigOption,
+    AvailableCommand, ElicitationContentValue, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -856,14 +860,26 @@ impl NewSessionModalState {
     }
 
     pub fn build_collaboration_config(&self) -> CollaborationConfig {
-        CollaborationConfig {
+        let mut cfg = CollaborationConfig {
             enabled: self.collab_enabled,
             allowed_sub_agents: self.collab_allowed.clone(),
             max_depth: self.collab_max_depth,
             max_fan_out: self.collab_max_fan_out,
             sub_agent_mode: self.collab_mode.clone(),
             ..Default::default()
+        };
+        if let Some(chk) = &self.project_check {
+            if chk.max_idle_sub_sessions > 0 {
+                cfg.max_idle_sub_sessions = chk.max_idle_sub_sessions;
+            }
+            if !chk.agent_session_modes.is_empty() {
+                cfg.agent_session_modes = chk.agent_session_modes.clone();
+            }
+            if !chk.agent_models.is_empty() {
+                cfg.agent_models = chk.agent_models.clone();
+            }
         }
+        cfg
     }
 
     pub fn collaboration_override_if_dirty(&self) -> Option<CollaborationConfig> {
@@ -944,6 +960,8 @@ pub enum AgentModalFocus {
     AllowAsSubAgent,
     ReadOnlyMode,
     ReadWriteMode,
+    SubDefaultModel,
+    SubAllowedModels,
     EnvText,
 }
 
@@ -962,6 +980,8 @@ pub struct AgentsConfigModalState {
     pub allow_sub_touched: bool,
     pub read_only_mode: TextBuffer,
     pub read_write_mode: TextBuffer,
+    pub sub_default_model: TextBuffer,
+    pub sub_allowed_models: TextBuffer,
     pub env_lines: TextBuffer,
     pub focus: AgentModalFocus,
     pub confirm_delete: bool,
@@ -986,6 +1006,8 @@ impl AgentsConfigModalState {
             allow_sub_touched: false,
             read_only_mode: TextBuffer::new(false),
             read_write_mode: TextBuffer::new(false),
+            sub_default_model: TextBuffer::new(false),
+            sub_allowed_models: TextBuffer::new(false),
             env_lines: TextBuffer::new(true),
             focus: AgentModalFocus::List,
             confirm_delete: false,
@@ -1040,6 +1062,16 @@ impl AgentsConfigModalState {
             .set_text(agent.sub_agent_modes.read_only.as_deref().unwrap_or(""));
         self.read_write_mode
             .set_text(agent.sub_agent_modes.read_write.as_deref().unwrap_or(""));
+        self.sub_default_model
+            .set_text(agent.sub_agent_models.default_model.as_deref().unwrap_or(""));
+        self.sub_allowed_models.set_text(
+            agent
+                .sub_agent_models
+                .allowed_models
+                .as_deref()
+                .unwrap_or(&[])
+                .join(", "),
+        );
         let mut env_pairs: Vec<String> = agent
             .env
             .iter()
@@ -1065,6 +1097,8 @@ impl AgentsConfigModalState {
         self.allow_sub_touched = false;
         self.read_only_mode.clear();
         self.read_write_mode.clear();
+        self.sub_default_model.clear();
+        self.sub_allowed_models.clear();
         self.env_lines.clear();
         self.confirm_delete = false;
         self.error = None;
@@ -1084,6 +1118,140 @@ pub struct ConfigSelectModalState {
 }
 
 #[derive(Debug, Clone)]
+pub struct SessionCollabModalState {
+    pub tab_id: String,
+    pub cwd: PathBuf,
+    pub agent_name: String,
+    pub mcp_injected: bool,
+    pub is_child_session: bool,
+    pub depth: u8,
+    pub enabled: bool,
+    pub sub_agent_mode: String,
+    pub max_depth: u8,
+    pub max_fan_out: usize,
+    pub max_idle_sub_sessions: usize,
+    pub allowed_sub_agents: Option<Vec<String>>,
+    pub agent_session_modes: HashMap<String, SubAgentModeMapping>,
+    pub agent_models: HashMap<String, SubAgentModelConfig>,
+    pub saving: bool,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+}
+
+impl SessionCollabModalState {
+    pub fn from_session(s: &SessionSnapshot) -> Self {
+        let base = s.collaboration.clone().unwrap_or_else(|| CollaborationConfig {
+            enabled: s.collaboration_enabled,
+            allowed_sub_agents: None,
+            max_depth: s.max_depth.clamp(1, 3),
+            max_fan_out: 3,
+            max_idle_sub_sessions: 6,
+            sub_agent_mode: s
+                .sub_agent_mode
+                .clone()
+                .filter(|m| m == "read-write")
+                .unwrap_or_else(|| "read-only".to_string()),
+            agent_session_modes: HashMap::new(),
+            agent_models: HashMap::new(),
+        });
+        Self {
+            tab_id: s.tab_id.clone(),
+            cwd: s.cwd.clone(),
+            agent_name: s.agent_name.clone(),
+            mcp_injected: s.mcp_injected,
+            is_child_session: s.depth > 0,
+            depth: s.depth,
+            enabled: base.enabled,
+            sub_agent_mode: if base.sub_agent_mode == "read-write" {
+                "read-write".to_string()
+            } else {
+                "read-only".to_string()
+            },
+            max_depth: base.max_depth.clamp(1, 3),
+            max_fan_out: base.max_fan_out.clamp(1, 16),
+            max_idle_sub_sessions: base.max_idle_sub_sessions.clamp(1, 32),
+            allowed_sub_agents: base.allowed_sub_agents,
+            agent_session_modes: base.agent_session_modes,
+            agent_models: base.agent_models,
+            saving: false,
+            error: None,
+            notice: None,
+        }
+    }
+
+    pub fn build_collaboration_config(&self) -> CollaborationConfig {
+        CollaborationConfig {
+            enabled: self.enabled,
+            allowed_sub_agents: self.allowed_sub_agents.clone(),
+            max_depth: self.max_depth.clamp(1, 3),
+            max_fan_out: self.max_fan_out.clamp(1, 16),
+            max_idle_sub_sessions: self.max_idle_sub_sessions.clamp(1, 32),
+            sub_agent_mode: if self.sub_agent_mode == "read-write" {
+                "read-write".to_string()
+            } else {
+                "read-only".to_string()
+            },
+            agent_session_modes: self.agent_session_modes.clone(),
+            agent_models: self.agent_models.clone(),
+        }
+    }
+
+    pub fn can_apply_live(&self) -> bool {
+        !self.is_child_session && (self.mcp_injected || !self.enabled)
+    }
+
+    pub fn toggle_enabled(&mut self) {
+        if !self.is_child_session {
+            self.enabled = !self.enabled;
+            self.error = None;
+        }
+    }
+
+    pub fn cycle_mode(&mut self) {
+        if !self.is_child_session {
+            self.sub_agent_mode = if self.sub_agent_mode == "read-write" {
+                "read-only".to_string()
+            } else {
+                "read-write".to_string()
+            };
+            self.error = None;
+        }
+    }
+
+    pub fn cycle_depth(&mut self) {
+        if !self.is_child_session {
+            self.max_depth = match self.max_depth {
+                1 => 2,
+                2 => 3,
+                _ => 1,
+            };
+        }
+    }
+
+    pub fn cycle_fan_out(&mut self) {
+        if !self.is_child_session {
+            self.max_fan_out = if self.max_fan_out >= 8 {
+                1
+            } else {
+                self.max_fan_out + 1
+            };
+        }
+    }
+
+    pub fn cycle_idle(&mut self) {
+        if !self.is_child_session {
+            self.max_idle_sub_sessions = match self.max_idle_sub_sessions {
+                0..=2 => 4,
+                3..=4 => 6,
+                5..=6 => 8,
+                7..=8 => 12,
+                _ => 2,
+            };
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum ActiveModal {
     None,
     CommandPalette(CommandPaletteState),
@@ -1092,6 +1260,7 @@ pub enum ActiveModal {
     ApprovalCenter(ApprovalCenterState),
     AgentsConfig(AgentsConfigModalState),
     ConfigSelect(ConfigSelectModalState),
+    SessionCollab(SessionCollabModalState),
 }
 
 pub struct TuiState {
@@ -1562,6 +1731,12 @@ impl TuiState {
                     if snap.config_options.is_empty() {
                         snap.config_options = existing.config_options.clone();
                     }
+                    if snap.applied_session_mode.is_none() {
+                        snap.applied_session_mode = existing.applied_session_mode.clone();
+                    }
+                    if snap.applied_model.is_none() {
+                        snap.applied_model = existing.applied_model.clone();
+                    }
                     if snap.available_commands.is_empty() {
                         snap.available_commands = existing.available_commands.clone();
                     }
@@ -1647,8 +1822,23 @@ impl TuiState {
                     if let Some(am) = payload.get("applied_session_mode").and_then(|v| v.as_str()) {
                         existing.applied_session_mode = Some(am.to_string());
                     }
+                    if let Some(amod) = payload.get("applied_model").and_then(|v| v.as_str()) {
+                        existing.applied_model = Some(amod.to_string());
+                    }
+                    if let Some(ce) = payload.get("collaboration_enabled").and_then(|v| v.as_bool()) {
+                        existing.collaboration_enabled = ce;
+                    }
+                    if let Some(mi) = payload.get("mcp_injected").and_then(|v| v.as_bool()) {
+                        existing.mcp_injected = mi;
+                    }
                     if let Some(md) = payload.get("max_depth").and_then(|v| v.as_u64()) {
                         existing.max_depth = md as u8;
+                    }
+                    if let Some(collab_val) = payload.get("collaboration")
+                        && !collab_val.is_null()
+                        && let Ok(parsed) = serde_json::from_value::<CollaborationConfig>(collab_val.clone())
+                    {
+                        existing.collaboration = Some(parsed);
                     }
                     if let Some(used) = payload.get("context_used").and_then(|v| v.as_u64()) {
                         existing.context_used = Some(used);
@@ -1748,6 +1938,23 @@ impl TuiState {
                                 && let Ok(opts) = serde_json::from_value::<Vec<SessionConfigOption>>(opts_v.clone())
                                 && let Some(existing) = self.sessions.get_mut(&tab_id)
                             {
+                                if let Some(model_val) = opts.iter().find_map(|o| {
+                                    if o.category == Some(SessionConfigOptionCategory::Model)
+                                        || o.id.to_string().eq_ignore_ascii_case("model")
+                                    {
+                                        match &o.kind {
+                                            SessionConfigKind::Select(sel) => {
+                                                let s = sel.current_value.to_string();
+                                                (!s.trim().is_empty()).then_some(s)
+                                            }
+                                            _ => None,
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                }) {
+                                    existing.applied_model = Some(model_val);
+                                }
                                 existing.config_options = opts;
                             }
                         }

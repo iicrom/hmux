@@ -1,4 +1,4 @@
-use hmux::config::{AgentDefinition, HubConfig, SubAgentModeMapping};
+use hmux::config::{AgentDefinition, HubConfig, SubAgentModeMapping, SubAgentModelConfig};
 use hmux::manager::SessionManager;
 use hmux::protocol::WsEnvelope;
 use hmux::server::build_router;
@@ -31,7 +31,11 @@ write_lock = threading.Lock()
 cancelled_sessions = set()
 pending_permissions = {}
 mcp_servers_seen = []
-mock_config_state = {"model": "model-alpha", "effort": "medium"}
+configured_models = [m.strip() for m in os.environ.get("MOCK_MODELS", "").split(",") if m.strip()] or [
+    "model-alpha",
+    "model-beta",
+]
+mock_config_state = {"model": configured_models[0], "effort": "medium"}
 
 def build_mock_config_options():
     return [
@@ -42,8 +46,8 @@ def build_mock_config_options():
             "type": "select",
             "currentValue": mock_config_state["model"],
             "options": [
-                {"value": "model-alpha", "name": "Model Alpha"},
-                {"value": "model-beta", "name": "Model Beta", "description": "Faster reasoning model"},
+                {"value": m, "name": m.replace("-", " ").title()}
+                for m in configured_models
             ],
         },
         {
@@ -378,6 +382,11 @@ def handle_prompt(req_id, params):
 
     cur_mode = mock_mode_state.get("current")
     mode_prefix = f"|mode={cur_mode}" if cur_mode else ""
+    model_prefix = (
+        f"|model={mock_config_state['model']}"
+        if os.environ.get("MOCK_REPORT_MODEL") == "1"
+        else ""
+    )
     send({
         "jsonrpc": "2.0",
         "method": "session/update",
@@ -385,7 +394,7 @@ def handle_prompt(req_id, params):
             "sessionId": session_id,
             "update": {
                 "sessionUpdate": "agent_message_chunk",
-                "content": {"type": "text", "text": f"[{agent_tag}{mode_prefix}] echo: {text}"}
+                "content": {"type": "text", "text": f"[{agent_tag}{mode_prefix}{model_prefix}] echo: {text}"}
             }
         }
     })
@@ -563,7 +572,7 @@ for raw_line in sys.stdin:
                     ],
                 }
         if os.environ.get("MOCK_CONFIG_OPTIONS") == "1":
-            mock_config_state["model"] = "model-alpha"
+            mock_config_state["model"] = configured_models[0]
             mock_config_state["effort"] = "medium"
             result["configOptions"] = build_mock_config_options()
         send({
@@ -597,7 +606,7 @@ for raw_line in sys.stdin:
         log_event("session/set_config_option", params)
         cid = params.get("configId")
         val = params.get("value")
-        if cid == "model" and val in ("model-alpha", "model-beta"):
+        if cid == "model" and val in configured_models:
             mock_config_state["model"] = val
             send({
                 "jsonrpc": "2.0",
@@ -1013,6 +1022,7 @@ async fn phase4_collaboration_mcp_relay_and_anti_recursion() {
             context_window: None,
             allow_as_sub_agent: false,
             sub_agent_modes: SubAgentModeMapping::default(),
+            sub_agent_models: SubAgentModelConfig::default(),
         },
     ];
 
@@ -2717,6 +2727,7 @@ async fn antigravity_agy_disabled_as_sub_agent_by_default_but_allowed_as_root() 
             context_window: None,
             allow_as_sub_agent: false,
             sub_agent_modes: SubAgentModeMapping::default(),
+            sub_agent_models: SubAgentModelConfig::default(),
         },
     ];
 
@@ -2842,6 +2853,7 @@ async fn antigravity_agy_disabled_as_sub_agent_by_default_but_allowed_as_root() 
     server_handle.abort();
 }
 
+
 #[tokio::test]
 async fn native_acp_session_modes_probe_switch_subagent_apply_and_fallback() {
     let temp = TempDir::new().unwrap();
@@ -2895,6 +2907,7 @@ async fn native_acp_session_modes_probe_switch_subagent_apply_and_fallback() {
                 read_only: Some("plan".to_string()),
                 read_write: Some("acceptEdits".to_string()),
             },
+            sub_agent_models: SubAgentModelConfig::default(),
         },
         AgentDefinition {
             id: "plain_agent".to_string(),
@@ -3050,6 +3063,7 @@ async fn native_acp_session_modes_probe_switch_subagent_apply_and_fallback() {
     }
     server_handle.abort();
 }
+
 
 #[tokio::test]
 async fn async_sub_agents_parallel_wait_lru_idle_eviction_and_mcp_cancel_propagation() {
@@ -3344,6 +3358,7 @@ async fn async_sub_agents_parallel_wait_lru_idle_eviction_and_mcp_cancel_propaga
     server_handle.abort();
 }
 
+
 #[tokio::test]
 async fn project_collab_put_api_and_multi_depth_delegation_guardrails() {
     let temp = TempDir::new().unwrap();
@@ -3516,6 +3531,818 @@ async fn project_collab_put_api_and_multi_depth_delegation_guardrails() {
         .unwrap();
     assert_eq!(leaf_delegate.status(), reqwest::StatusCode::FORBIDDEN);
     let _ = root_a;
+
+    manager.shutdown_all().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for pid in read_recorded_pids(&log_dir) {
+        assert!(!is_pid_alive(pid), "Orphan PID {pid} left behind!");
+    }
+    server_handle.abort();
+}
+
+
+#[tokio::test]
+async fn sub_agent_model_whitelist_and_default_model_e2e() {
+    let temp = TempDir::new().unwrap();
+    let log_dir = temp.path().join("logs");
+    let project_dir = temp.path().join("model_policy_proj");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let script = write_mock_agent_script(temp.path());
+
+    let agents = vec![
+        AgentDefinition {
+            id: "claude".to_string(),
+            name: "Root Coordinator".to_string(),
+            description: "Root".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: HashMap::from([
+                ("MOCK_LOG_DIR".to_string(), log_dir.display().to_string()),
+                ("MOCK_AGENT_TAG".to_string(), "claude".to_string()),
+            ]),
+            context_window: None,
+            ..Default::default()
+        },
+        AgentDefinition {
+            id: "worker".to_string(),
+            name: "Model Worker".to_string(),
+            description: "Worker with multiple models".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: HashMap::from([
+                ("MOCK_LOG_DIR".to_string(), log_dir.display().to_string()),
+                ("MOCK_AGENT_TAG".to_string(), "worker".to_string()),
+                ("MOCK_CONFIG_OPTIONS".to_string(), "1".to_string()),
+                (
+                    "MOCK_MODELS".to_string(),
+                    "model-alpha,model-beta,model-gamma".to_string(),
+                ),
+                ("MOCK_REPORT_MODEL".to_string(), "1".to_string()),
+            ]),
+            context_window: None,
+            allow_as_sub_agent: true,
+            sub_agent_modes: SubAgentModeMapping::default(),
+            sub_agent_models: SubAgentModelConfig {
+                default_model: Some("model-beta".to_string()),
+                allowed_models: Some(vec![
+                    "model-beta".to_string(),
+                    "model-gamma".to_string(),
+                ]),
+            },
+        },
+    ];
+
+    let (base_url, manager, server_handle) = start_test_server(agents).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. PUT /api/agents rejects defaultModel outside allowedModels with 400
+    let bad_put = client
+        .put(format!("{base_url}/api/agents/worker"))
+        .json(&json!({
+            "id": "worker",
+            "name": "Model Worker",
+            "description": "Worker",
+            "command": script.display().to_string(),
+            "args": [],
+            "env": {
+                "MOCK_LOG_DIR": log_dir.display().to_string(),
+                "MOCK_AGENT_TAG": "worker",
+                "MOCK_CONFIG_OPTIONS": "1",
+                "MOCK_MODELS": "model-alpha,model-beta,model-gamma",
+                "MOCK_REPORT_MODEL": "1"
+            },
+            "context_window": null,
+            "allow_as_sub_agent": true,
+            "sub_agent_models": {
+                "defaultModel": "model-alpha",
+                "allowedModels": ["model-beta", "model-gamma"]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_put.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Valid PUT round-trips sub_agent_models
+    let ok_put = client
+        .put(format!("{base_url}/api/agents/worker"))
+        .json(&json!({
+            "id": "worker",
+            "name": "Model Worker",
+            "description": "Worker",
+            "command": script.display().to_string(),
+            "args": [],
+            "env": {
+                "MOCK_LOG_DIR": log_dir.display().to_string(),
+                "MOCK_AGENT_TAG": "worker",
+                "MOCK_CONFIG_OPTIONS": "1",
+                "MOCK_MODELS": "model-alpha,model-beta,model-gamma",
+                "MOCK_REPORT_MODEL": "1"
+            },
+            "context_window": null,
+            "allow_as_sub_agent": true,
+            "sub_agent_models": {
+                "defaultModel": "model-beta",
+                "allowedModels": ["model-beta", "model-gamma"]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_put.status(), reqwest::StatusCode::OK);
+    let ok_put_body: Value = ok_put.json().await.unwrap();
+    assert_eq!(ok_put_body["sub_agent_models"]["defaultModel"], "model-beta");
+    assert_eq!(
+        ok_put_body["sub_agent_models"]["allowedModels"],
+        json!(["model-beta", "model-gamma"])
+    );
+
+    // 2. Root session of `worker` (depth == 0) is NOT restricted by sub-agent model policy
+    let root_worker: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({ "agent_id": "worker", "cwd": project_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let root_worker_tid = root_worker["tab_id"].as_str().unwrap().to_string();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let root_worker_snap = loop {
+        let sessions: Vec<Value> = client
+            .get(format!("{base_url}/api/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(s) = sessions.iter().find(|s| s["tab_id"] == root_worker_tid)
+            && s["status"] == "idle"
+        {
+            break s.clone();
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+    let root_model_opts = root_worker_snap["config_options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "model")
+        .unwrap();
+    assert_eq!(root_model_opts["currentValue"], "model-alpha");
+    assert_eq!(root_model_opts["options"].as_array().unwrap().len(), 3);
+    client
+        .delete(format!("{base_url}/api/sessions/{root_worker_tid}"))
+        .send()
+        .await
+        .unwrap();
+
+    // 3. Start root `claude` with collaboration enabled
+    let _root: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({
+            "agent_id": "claude",
+            "cwd": project_dir,
+            "collaboration_override": {
+                "enabled": true,
+                "maxDepth": 1,
+                "maxFanOut": 3,
+                "subAgentMode": "read-only"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let root_token = loop {
+        let evs = read_recorded_events(&log_dir, "claude");
+        if let Some(ev) = evs.iter().find(|e| e["event"] == "session/new")
+            && let Some(t) = ev["env"]["token"].as_str()
+        {
+            break t.to_string();
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+
+    // 4. list_agents exposes default_model and allowed_models
+    let mcp_agents: Vec<Value> = client
+        .get(format!("{base_url}/internal/mcp/agents"))
+        .header("X-Hub-Token", &root_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_agents.len(), 1);
+    assert_eq!(mcp_agents[0]["id"], "worker");
+    assert_eq!(mcp_agents[0]["default_model"], "model-beta");
+    assert_eq!(
+        mcp_agents[0]["allowed_models"],
+        json!(["model-beta", "model-gamma"])
+    );
+
+    // 5. Explicitly requesting a model outside whitelist fails immediately with 403 Forbidden
+    let rejected = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({
+            "agent_id": "worker",
+            "model": "model-alpha",
+            "prompt": "should be rejected"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 6. Omitting `model` automatically switches sub-agent from initial model-alpha -> defaultModel (model-beta)
+    let default_stream = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({
+            "agent_id": "worker",
+            "title": "Default Model Run",
+            "prompt": "run with default model"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        default_stream.contains(r#""applied_model":"model-beta""#),
+        "Expected applied_model=model-beta in stream: {default_stream}"
+    );
+    assert!(
+        default_stream.contains("|model=model-beta]"),
+        "Expected prompt reply to run on model-beta: {default_stream}"
+    );
+    let default_result = default_stream
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["type"] == "result")
+        .unwrap();
+    let child_sub_id = default_result["sub_session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Verify GET /api/sessions exposes filtered model options on depth > 0 sub-agent
+    let sessions: Vec<Value> = client
+        .get(format!("{base_url}/api/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let child_snap = sessions.iter().find(|s| s["tab_id"] == child_sub_id).unwrap();
+    assert_eq!(child_snap["applied_model"], "model-beta");
+    let child_model_opts = child_snap["config_options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "model")
+        .unwrap();
+    let child_opt_vals: Vec<&str> = child_model_opts["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(child_opt_vals, vec!["model-beta", "model-gamma"]);
+
+    // Direct REST POST /api/sessions/{child}/config attempting disallowed model returns 403 Forbidden
+    let rest_reject = client
+        .post(format!("{base_url}/api/sessions/{child_sub_id}/config"))
+        .json(&json!({ "config_id": "model", "value": "model-alpha" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rest_reject.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 7. Follow-up turn on same sub_session_id switching to whitelisted `model-gamma` succeeds
+    let followup_stream = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({
+            "agent_id": "worker",
+            "sub_session_id": child_sub_id,
+            "model": "model-gamma",
+            "prompt": "switch to gamma"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        followup_stream.contains(r#""applied_model":"model-gamma""#),
+        "{followup_stream}"
+    );
+    assert!(
+        followup_stream.contains("|model=model-gamma]"),
+        "{followup_stream}"
+    );
+
+    // 8. When only allowedModels is configured (no defaultModel) and agent boots on model-alpha
+    // (not in whitelist), sub-agent automatically switches to first whitelisted model.
+    let project_wl_only = temp.path().join("wl_only_proj");
+    std::fs::create_dir_all(&project_wl_only).unwrap();
+    // Clear global defaultModel while keeping allowedModels = [model-beta, model-gamma]
+    let clear_default_put = client
+        .put(format!("{base_url}/api/agents/worker"))
+        .json(&json!({
+            "id": "worker",
+            "name": "Model Worker",
+            "description": "Worker",
+            "command": script.display().to_string(),
+            "args": [],
+            "env": {
+                "MOCK_LOG_DIR": log_dir.display().to_string(),
+                "MOCK_AGENT_TAG": "worker",
+                "MOCK_CONFIG_OPTIONS": "1",
+                "MOCK_MODELS": "model-alpha,model-beta,model-gamma",
+                "MOCK_REPORT_MODEL": "1"
+            },
+            "context_window": null,
+            "allow_as_sub_agent": true,
+            "sub_agent_models": {
+                "defaultModel": null,
+                "allowedModels": ["model-beta", "model-gamma"]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_default_put.status(), reqwest::StatusCode::OK);
+
+    // Project overrides allowedModels to [model-gamma] (intersection with [model-beta, model-gamma] = [model-gamma])
+    // AND tries to add disallowed model-alpha (must be ignored by intersection!).
+    let _root2: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({
+            "agent_id": "claude",
+            "cwd": project_wl_only,
+            "collaboration_override": {
+                "enabled": true,
+                "maxDepth": 1,
+                "maxFanOut": 2,
+                "subAgentMode": "read-only",
+                "agentModels": {
+                    "worker": {
+                        "allowedModels": ["model-alpha", "model-gamma"]
+                    }
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    let root2_token = loop {
+        let evs = read_recorded_events(&log_dir, "claude");
+        let tokens: Vec<String> = evs
+            .iter()
+            .filter(|e| e["event"] == "session/new")
+            .filter_map(|e| e["env"]["token"].as_str().map(str::to_string))
+            .collect();
+        if tokens.len() >= 2 {
+            break tokens[1].clone();
+        }
+        assert!(tokio::time::Instant::now() < deadline2);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+
+    let wl_agents: Vec<Value> = client
+        .get(format!("{base_url}/internal/mcp/agents"))
+        .header("X-Hub-Token", &root2_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wl_agents[0]["allowed_models"], json!(["model-gamma"]));
+
+    // Start async sub-agent without specifying model -> automatically switched from model-alpha to model-gamma
+    let started: Value = client
+        .post(format!("{base_url}/internal/mcp/start"))
+        .header("X-Hub-Token", &root2_token)
+        .json(&json!({
+            "agent_id": "worker",
+            "prompt": "auto switch to whitelisted model"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(started["applied_model"], "model-gamma");
+    let started_id = started["sub_session_id"].as_str().unwrap().to_string();
+
+    let wait_text = client
+        .post(format!("{base_url}/internal/mcp/wait"))
+        .header("X-Hub-Token", &root2_token)
+        .json(&json!({ "sub_session_ids": [&started_id], "timeout_ms": 5000 }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(wait_text.contains("|model=model-gamma]"), "{wait_text}");
+
+    // 9. Disjoint project whitelist leaves 0 allowed models -> hidden from list_agents & rejected with 403
+    let project_disjoint = temp.path().join("disjoint_proj");
+    std::fs::create_dir_all(&project_disjoint).unwrap();
+    let _root3: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({
+            "agent_id": "claude",
+            "cwd": project_disjoint,
+            "collaboration_override": {
+                "enabled": true,
+                "maxDepth": 1,
+                "agentModels": {
+                    "worker": {
+                        "allowedModels": ["model-alpha"]
+                    }
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let deadline3 = tokio::time::Instant::now() + Duration::from_secs(5);
+    let root3_token = loop {
+        let evs = read_recorded_events(&log_dir, "claude");
+        let tokens: Vec<String> = evs
+            .iter()
+            .filter(|e| e["event"] == "session/new")
+            .filter_map(|e| e["env"]["token"].as_str().map(str::to_string))
+            .collect();
+        if tokens.len() >= 3 {
+            break tokens[2].clone();
+        }
+        assert!(tokio::time::Instant::now() < deadline3);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+    let disjoint_agents: Vec<Value> = client
+        .get(format!("{base_url}/internal/mcp/agents"))
+        .header("X-Hub-Token", &root3_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(disjoint_agents.is_empty());
+    let disjoint_delegate = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &root3_token)
+        .json(&json!({ "agent_id": "worker", "prompt": "blocked" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disjoint_delegate.status(), reqwest::StatusCode::FORBIDDEN);
+
+    manager.shutdown_all().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for pid in read_recorded_pids(&log_dir) {
+        assert!(!is_pid_alive(pid), "Orphan PID {pid} left behind!");
+    }
+    server_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_session_collaboration_update_e2e() {
+    let temp = tempfile::tempdir().unwrap();
+    let log_dir = temp.path().join("logs");
+    let project_dir = temp.path().join("project");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let script = write_mock_agent_script(temp.path());
+    let agents = vec![
+        AgentDefinition {
+            id: "claude".to_string(),
+            name: "Claude".to_string(),
+            description: "Root Coordinator".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: HashMap::from([
+                ("MOCK_LOG_DIR".to_string(), log_dir.display().to_string()),
+                ("MOCK_AGENT_TAG".to_string(), "claude".to_string()),
+            ]),
+            context_window: None,
+            allow_as_sub_agent: true,
+            sub_agent_modes: SubAgentModeMapping::default(),
+            sub_agent_models: SubAgentModelConfig::default(),
+        },
+        AgentDefinition {
+            id: "worker".to_string(),
+            name: "Worker".to_string(),
+            description: "Worker A".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: HashMap::from([
+                ("MOCK_LOG_DIR".to_string(), log_dir.display().to_string()),
+                ("MOCK_AGENT_TAG".to_string(), "worker".to_string()),
+            ]),
+            context_window: None,
+            allow_as_sub_agent: true,
+            sub_agent_modes: SubAgentModeMapping::default(),
+            sub_agent_models: SubAgentModelConfig::default(),
+        },
+        AgentDefinition {
+            id: "helper".to_string(),
+            name: "Helper".to_string(),
+            description: "Helper B".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: HashMap::from([
+                ("MOCK_LOG_DIR".to_string(), log_dir.display().to_string()),
+                ("MOCK_AGENT_TAG".to_string(), "helper".to_string()),
+                ("MOCK_CONFIG_OPTIONS".to_string(), "1".to_string()),
+                ("MOCK_MODELS".to_string(), "model-alpha,model-beta".to_string()),
+                ("MOCK_REPORT_MODEL".to_string(), "1".to_string()),
+            ]),
+            context_window: None,
+            allow_as_sub_agent: true,
+            sub_agent_modes: SubAgentModeMapping::default(),
+            sub_agent_models: SubAgentModelConfig::default(),
+        },
+    ];
+
+    let (base_url, manager, server_handle) = start_test_server(agents).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Standalone root session (mcp_injected=false) rejects live enabling of collaboration
+    let standalone: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({
+            "agent_id": "claude",
+            "cwd": project_dir,
+            "collaboration_override": { "enabled": false }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(standalone["mcp_injected"], false);
+    assert_eq!(standalone["collaboration_enabled"], false);
+    let standalone_tid = standalone["tab_id"].as_str().unwrap().to_string();
+
+    let enable_err = client
+        .put(format!("{base_url}/api/sessions/{standalone_tid}/collaboration"))
+        .json(&json!({
+            "collaboration": {
+                "enabled": true,
+                "maxDepth": 1
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enable_err.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    client
+        .delete(format!("{base_url}/api/sessions/{standalone_tid}"))
+        .send()
+        .await
+        .unwrap();
+
+    // 2. Collaboration-enabled root session starts restricted to ["worker"], read-only, maxDepth=1
+    let root: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({
+            "agent_id": "claude",
+            "cwd": project_dir,
+            "collaboration_override": {
+                "enabled": true,
+                "allowedSubAgents": ["worker"],
+                "maxDepth": 1,
+                "maxFanOut": 3,
+                "subAgentMode": "read-only"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(root["mcp_injected"], true);
+    assert_eq!(root["collaboration_enabled"], true);
+    let root_tid = root["tab_id"].as_str().unwrap().to_string();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let root_token = loop {
+        let evs = read_recorded_events(&log_dir, "claude");
+        let tokens: Vec<String> = evs
+            .iter()
+            .filter(|e| e["event"] == "session/new")
+            .filter_map(|e| e["env"]["token"].as_str().map(str::to_string))
+            .collect();
+        if tokens.len() >= 2 {
+            break tokens[1].clone();
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+
+    let initial_agents: Vec<Value> = client
+        .get(format!("{base_url}/internal/mcp/agents"))
+        .header("X-Hub-Token", &root_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial_agents.len(), 1);
+    assert_eq!(initial_agents[0]["id"], "worker");
+
+    let blocked_helper = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({ "agent_id": "helper", "prompt": "blocked initially" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_helper.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 3. Live update switches allowedSubAgents -> ["helper"], mode -> read-write, maxDepth -> 2, and agentModels
+    let updated_resp = client
+        .put(format!("{base_url}/api/sessions/{root_tid}/collaboration"))
+        .json(&json!({
+            "collaboration": {
+                "enabled": true,
+                "allowedSubAgents": ["helper"],
+                "maxDepth": 2,
+                "maxFanOut": 5,
+                "maxIdleSubSessions": 8,
+                "subAgentMode": "read-write",
+                "agentModels": {
+                    "helper": {
+                        "defaultModel": "model-beta",
+                        "allowedModels": ["model-beta"]
+                    }
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(updated_resp.status(), reqwest::StatusCode::OK);
+    let updated: Value = updated_resp.json().await.unwrap();
+    assert_eq!(updated["max_depth"], 2);
+    assert_eq!(updated["mcp_injected"], true);
+    assert_eq!(updated["collaboration"]["subAgentMode"], "read-write");
+    assert_eq!(updated["collaboration"]["maxFanOut"], 5);
+    assert_eq!(updated["collaboration"]["maxIdleSubSessions"], 8);
+    assert_eq!(updated["collaboration"]["allowedSubAgents"], json!(["helper"]));
+
+    // 4. Subsequent MCP calls see the updated policy immediately
+    let next_agents: Vec<Value> = client
+        .get(format!("{base_url}/internal/mcp/agents"))
+        .header("X-Hub-Token", &root_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(next_agents.len(), 1);
+    assert_eq!(next_agents[0]["id"], "helper");
+    assert_eq!(next_agents[0]["max_mode"], "read-write");
+    assert_eq!(next_agents[0]["default_model"], "model-beta");
+
+    let blocked_worker = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({ "agent_id": "worker", "prompt": "blocked after update" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_worker.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let ok_helper_stream = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({
+            "agent_id": "helper",
+            "mode": "read-write",
+            "prompt": "allowed after update"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(ok_helper_stream.contains(r#""applied_model":"model-beta""#), "{ok_helper_stream}");
+    let helper_result = ok_helper_stream
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["type"] == "result")
+        .unwrap();
+    let child_tid = helper_result["sub_session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 5. Child sub-agent session cannot modify collaboration policy (403)
+    let child_update_err = client
+        .put(format!("{base_url}/api/sessions/{child_tid}/collaboration"))
+        .json(&json!({
+            "collaboration": {
+                "enabled": true,
+                "maxDepth": 3
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(child_update_err.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 6. Pause and re-enable live on mcp_injected root session
+    let paused: Value = client
+        .put(format!("{base_url}/api/sessions/{root_tid}/collaboration"))
+        .json(&json!({
+            "collaboration": {
+                "enabled": false,
+                "allowedSubAgents": ["helper"],
+                "maxDepth": 2
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(paused["collaboration_enabled"], false);
+    assert_eq!(paused["mcp_injected"], true);
+
+    let paused_agents: Vec<Value> = client
+        .get(format!("{base_url}/internal/mcp/agents"))
+        .header("X-Hub-Token", &root_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(paused_agents.is_empty());
+
+    let resumed_resp = client
+        .put(format!("{base_url}/api/sessions/{root_tid}/collaboration"))
+        .json(&json!({
+            "collaboration": {
+                "enabled": true,
+                "allowedSubAgents": ["helper"],
+                "maxDepth": 2
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resumed_resp.status(), reqwest::StatusCode::OK);
+    let resumed_agents: Vec<Value> = client
+        .get(format!("{base_url}/internal/mcp/agents"))
+        .header("X-Hub-Token", &root_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resumed_agents.len(), 1);
+    assert_eq!(resumed_agents[0]["id"], "helper");
 
     manager.shutdown_all().await;
     tokio::time::sleep(Duration::from_millis(200)).await;

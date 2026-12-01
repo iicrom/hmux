@@ -91,6 +91,89 @@ impl SubAgentModeMapping {
     }
 }
 
+/// Per-agent sub-agent model policy: optional default model and allowed models whitelist.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubAgentModelConfig {
+    #[serde(default, alias = "default_model", skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, alias = "allowed_models", skip_serializing_if = "Option::is_none")]
+    pub allowed_models: Option<Vec<String>>,
+}
+
+impl SubAgentModelConfig {
+    pub fn normalized(mut self) -> Self {
+        self.default_model = self
+            .default_model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if let Some(list) = self.allowed_models.take() {
+            let mut deduped: Vec<String> = Vec::with_capacity(list.len());
+            for item in list {
+                let trimmed = item.trim().to_string();
+                if !trimmed.is_empty() && !deduped.iter().any(|x| x.eq_ignore_ascii_case(&trimmed)) {
+                    deduped.push(trimmed);
+                }
+            }
+            if !deduped.is_empty() {
+                self.allowed_models = Some(deduped);
+            }
+        }
+
+        if let (Some(dm), Some(wl)) = (self.default_model.as_mut(), self.allowed_models.as_ref())
+            && let Some(canonical) = wl.iter().find(|m| m.eq_ignore_ascii_case(dm))
+        {
+            *dm = canonical.clone();
+        }
+        self
+    }
+
+    pub fn validate(&self, context_label: &str) -> Result<()> {
+        if let (Some(dm), Some(wl)) = (self.default_model.as_deref(), self.allowed_models.as_deref())
+            && !wl.iter().any(|m| m.eq_ignore_ascii_case(dm))
+        {
+            bail!(
+                "{context_label}: defaultModel '{dm}' must be included in allowedModels whitelist ({})",
+                wl.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.default_model.is_none() && self.allowed_models.is_none()
+    }
+
+    pub fn resolve_allowed_entry(&self, candidate: &str) -> std::result::Result<String, String> {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return Err("Model cannot be empty".to_string());
+        }
+        match self.allowed_models.as_deref() {
+            None => Ok(trimmed.to_string()),
+            Some(wl) => {
+                if wl.is_empty() {
+                    return Err(
+                        "no allowed models remain after applying sub-agent model whitelist"
+                            .to_string(),
+                    );
+                }
+                if let Some(exact) = wl.iter().find(|m| m.as_str() == trimmed) {
+                    return Ok(exact.clone());
+                }
+                if let Some(ci) = wl.iter().find(|m| m.eq_ignore_ascii_case(trimmed)) {
+                    return Ok(ci.clone());
+                }
+                Err(format!(
+                    "Model '{trimmed}' is not in the allowed models whitelist (allowed: {})",
+                    wl.join(", ")
+                ))
+            }
+        }
+    }
+}
+
 /// Built-in preset ACP Session Mode mappings for common agents.
 pub fn default_sub_agent_modes_for(id: &str, command: &str) -> SubAgentModeMapping {
     if is_antigravity_agent(id, command) {
@@ -139,6 +222,8 @@ pub struct AgentDefinition {
     pub allow_as_sub_agent: bool,
     #[serde(default, skip_serializing_if = "SubAgentModeMapping::is_empty")]
     pub sub_agent_modes: SubAgentModeMapping,
+    #[serde(default, skip_serializing_if = "SubAgentModelConfig::is_empty")]
+    pub sub_agent_models: SubAgentModelConfig,
 }
 
 impl Default for AgentDefinition {
@@ -153,6 +238,7 @@ impl Default for AgentDefinition {
             context_window: None,
             allow_as_sub_agent: true,
             sub_agent_modes: SubAgentModeMapping::default(),
+            sub_agent_models: SubAgentModelConfig::default(),
         }
     }
 }
@@ -174,6 +260,12 @@ struct RawAgentDefinition {
     allow_as_sub_agent: Option<bool>,
     #[serde(default, alias = "subAgentModes")]
     sub_agent_modes: Option<SubAgentModeMapping>,
+    #[serde(default, alias = "subAgentModels")]
+    sub_agent_models: Option<SubAgentModelConfig>,
+    #[serde(default, alias = "subAgentDefaultModel")]
+    sub_agent_default_model: Option<String>,
+    #[serde(default, alias = "subAgentAllowedModels")]
+    sub_agent_allowed_models: Option<Vec<String>>,
 }
 
 impl<'de> Deserialize<'de> for AgentDefinition {
@@ -189,6 +281,14 @@ impl<'de> Deserialize<'de> for AgentDefinition {
             .sub_agent_modes
             .map(SubAgentModeMapping::normalized)
             .unwrap_or_else(|| default_sub_agent_modes_for(&raw.id, &raw.command));
+        let mut sub_agent_models = raw.sub_agent_models.unwrap_or_default();
+        if sub_agent_models.default_model.is_none() && raw.sub_agent_default_model.is_some() {
+            sub_agent_models.default_model = raw.sub_agent_default_model;
+        }
+        if sub_agent_models.allowed_models.is_none() && raw.sub_agent_allowed_models.is_some() {
+            sub_agent_models.allowed_models = raw.sub_agent_allowed_models;
+        }
+        let sub_agent_models = sub_agent_models.normalized();
         Ok(Self {
             id: raw.id,
             name: raw.name,
@@ -199,6 +299,7 @@ impl<'de> Deserialize<'de> for AgentDefinition {
             context_window: raw.context_window,
             allow_as_sub_agent,
             sub_agent_modes,
+            sub_agent_models,
         })
     }
 }
@@ -228,6 +329,7 @@ impl AgentDefinition {
             })
             .collect();
         self.sub_agent_modes = self.sub_agent_modes.normalized();
+        self.sub_agent_models = self.sub_agent_models.normalized();
 
         if self.id.is_empty() {
             bail!("Agent id cannot be empty");
@@ -248,6 +350,8 @@ impl AgentDefinition {
         if self.command.is_empty() {
             bail!("Agent command cannot be empty");
         }
+        self.sub_agent_models
+            .validate(&format!("Agent '{}'", self.id))?;
         if matches!(self.context_window, Some(0)) {
             self.context_window = None;
         }
@@ -285,6 +389,7 @@ impl Default for HubConfig {
                         "claude",
                         "/usr/local/bin/claude-agent-acp",
                     ),
+                    sub_agent_models: SubAgentModelConfig::default(),
                 },
                 AgentDefinition {
                     id: "agy".to_string(),
@@ -296,6 +401,7 @@ impl Default for HubConfig {
                     context_window: Some(1_000_000),
                     allow_as_sub_agent: false,
                     sub_agent_modes: SubAgentModeMapping::default(),
+                    sub_agent_models: SubAgentModelConfig::default(),
                 },
                 AgentDefinition {
                     id: "codex".to_string(),
@@ -310,6 +416,7 @@ impl Default for HubConfig {
                         "codex",
                         "/usr/local/bin/codex-acp",
                     ),
+                    sub_agent_models: SubAgentModelConfig::default(),
                 },
             ],
         }
@@ -410,6 +517,14 @@ pub struct CollaborationConfig {
     pub sub_agent_mode: String,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub agent_session_modes: HashMap<String, SubAgentModeMapping>,
+    #[serde(
+        default,
+        alias = "agent_models",
+        alias = "subAgentModels",
+        alias = "sub_agent_models",
+        skip_serializing_if = "HashMap::is_empty"
+    )]
+    pub agent_models: HashMap<String, SubAgentModelConfig>,
 }
 
 fn default_max_depth() -> u8 {
@@ -438,6 +553,7 @@ impl Default for CollaborationConfig {
             max_idle_sub_sessions: default_max_idle_sub_sessions(),
             sub_agent_mode: default_sub_agent_mode(),
             agent_session_modes: HashMap::new(),
+            agent_models: HashMap::new(),
         }
     }
 }
@@ -485,6 +601,20 @@ impl CollaborationConfig {
             }
         }
         self.agent_session_modes = clean_modes;
+
+        let mut clean_models = HashMap::new();
+        for (agent_id, policy) in std::mem::take(&mut self.agent_models) {
+            let key = agent_id.trim().to_string();
+            if key.is_empty() {
+                continue;
+            }
+            let norm = policy.normalized();
+            norm.validate(&format!("collaboration.agentModels.{key}"))?;
+            if !norm.is_empty() {
+                clean_models.insert(key, norm);
+            }
+        }
+        self.agent_models = clean_models;
         Ok(())
     }
 
@@ -541,6 +671,51 @@ impl CollaborationConfig {
             .and_then(|m| m.mode_for(logical_mode))
             .or_else(|| agent.sub_agent_modes.mode_for(logical_mode))
             .map(|s| s.to_string())
+    }
+
+    /// Resolve effective sub-agent model policy (`default_model` and `allowed_models`) by
+    /// intersecting global and project-level whitelists (never relaxing global restrictions).
+    pub fn resolve_sub_agent_model_policy(&self, agent: &AgentDefinition) -> SubAgentModelConfig {
+        let global = agent.sub_agent_models.clone().normalized();
+        let project = self
+            .agent_models
+            .get(&agent.id)
+            .cloned()
+            .map(SubAgentModelConfig::normalized);
+
+        let effective_allowed: Option<Vec<String>> = match (
+            global.allowed_models.as_ref(),
+            project.as_ref().and_then(|p| p.allowed_models.as_ref()),
+        ) {
+            (None, None) => None,
+            (Some(g), None) => Some(g.clone()),
+            (None, Some(p)) => Some(p.clone()),
+            (Some(g), Some(p)) => Some(
+                p.iter()
+                    .filter_map(|pm| g.iter().find(|gm| gm.eq_ignore_ascii_case(pm)).cloned())
+                    .collect(),
+            ),
+        };
+
+        let mut policy = SubAgentModelConfig {
+            default_model: None,
+            allowed_models: effective_allowed,
+        };
+
+        for candidate in [
+            project.as_ref().and_then(|p| p.default_model.as_deref()),
+            global.default_model.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Ok(canonical) = policy.resolve_allowed_entry(candidate) {
+                policy.default_model = Some(canonical);
+                break;
+            }
+        }
+
+        policy
     }
 }
 
@@ -818,11 +993,25 @@ mod tests {
                         read_write: Some("auto".to_string()),
                     },
                 )]),
+                agent_models: HashMap::from([(
+                    "codex".to_string(),
+                    SubAgentModelConfig {
+                        default_model: Some("model-beta".to_string()),
+                        allowed_models: Some(vec![
+                            "model-beta".to_string(),
+                            "model-gamma".to_string(),
+                        ]),
+                    },
+                )]),
             },
         )
         .unwrap();
         assert_eq!(saved.sub_agent_mode, "read-write");
         assert_eq!(saved.allowed_sub_agents, Some(vec!["codex".to_string()]));
+        assert_eq!(
+            saved.agent_models.get("codex").and_then(|m| m.default_model.as_deref()),
+            Some("model-beta")
+        );
 
         let raw = std::fs::read_to_string(agents_dir.join("hub.json")).unwrap();
         let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
@@ -867,6 +1056,15 @@ mod tests {
                 read_only: Some(" plan ".to_string()),
                 read_write: Some("   ".to_string()),
             },
+            sub_agent_models: SubAgentModelConfig {
+                default_model: Some(" model-beta ".to_string()),
+                allowed_models: Some(vec![
+                    " model-alpha ".to_string(),
+                    "model-beta".to_string(),
+                    "MODEL-BETA".to_string(),
+                    " ".to_string(),
+                ]),
+            },
         }
         .normalized_and_validated()
         .unwrap();
@@ -876,6 +1074,11 @@ mod tests {
         assert_eq!(valid.context_window, Some(128_000));
         assert_eq!(valid.sub_agent_modes.read_only.as_deref(), Some("plan"));
         assert_eq!(valid.sub_agent_modes.read_write, None);
+        assert_eq!(valid.sub_agent_models.default_model.as_deref(), Some("model-beta"));
+        assert_eq!(
+            valid.sub_agent_models.allowed_models.as_deref(),
+            Some(&["model-alpha".to_string(), "model-beta".to_string()][..])
+        );
 
         let invalid = AgentDefinition {
             id: "bad id!".to_string(),
@@ -887,6 +1090,7 @@ mod tests {
             context_window: None,
             allow_as_sub_agent: true,
             sub_agent_modes: SubAgentModeMapping::default(),
+            sub_agent_models: SubAgentModelConfig::default(),
         };
         assert!(invalid.normalized_and_validated().is_err());
 
@@ -899,5 +1103,118 @@ mod tests {
         save_global_config(&path, &cfg).unwrap();
         let reloaded = load_or_create_global_config(&path).unwrap();
         assert_eq!(cfg, reloaded);
+    }
+
+    #[test]
+    fn sub_agent_model_config_normalization_validation_and_policy_intersection() {
+        // Empty whitelist normalizes to None (unrestricted).
+        let empty_wl = SubAgentModelConfig {
+            default_model: Some("  ".to_string()),
+            allowed_models: Some(vec!["  ".to_string(), "".to_string()]),
+        }
+        .normalized();
+        assert!(empty_wl.is_empty());
+        assert_eq!(empty_wl.allowed_models, None);
+        assert_eq!(empty_wl.default_model, None);
+
+        // Case-insensitive canonicalization of defaultModel to whitelist entry.
+        let canon = SubAgentModelConfig {
+            default_model: Some("Model-Beta".to_string()),
+            allowed_models: Some(vec!["model-alpha".to_string(), "model-beta".to_string()]),
+        }
+        .normalized();
+        assert_eq!(canon.default_model.as_deref(), Some("model-beta"));
+        assert!(canon.validate("Agent 'x'").is_ok());
+
+        // defaultModel outside allowedModels fails validation.
+        let bad_default = SubAgentModelConfig {
+            default_model: Some("model-gamma".to_string()),
+            allowed_models: Some(vec!["model-alpha".to_string(), "model-beta".to_string()]),
+        }
+        .normalized();
+        assert!(bad_default.validate("Agent 'x'").is_err());
+
+        // Flat aliases & camelCase deserialization on AgentDefinition.
+        let parsed: AgentDefinition = serde_json::from_str(
+            r#"{
+                "id": "codex",
+                "name": "Codex",
+                "command": "codex-acp",
+                "subAgentDefaultModel": "model-b",
+                "subAgentAllowedModels": ["model-a", "model-b", "MODEL-A"]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.sub_agent_models.default_model.as_deref(), Some("model-b"));
+        assert_eq!(
+            parsed.sub_agent_models.allowed_models.as_deref(),
+            Some(&["model-a".to_string(), "model-b".to_string()][..])
+        );
+
+        // Project policy intersects with global whitelist and cannot widen it.
+        let agent = AgentDefinition {
+            id: "codex".to_string(),
+            name: "Codex".to_string(),
+            command: "codex-acp".to_string(),
+            sub_agent_models: SubAgentModelConfig {
+                default_model: Some("model-a".to_string()),
+                allowed_models: Some(vec!["model-a".to_string(), "model-b".to_string()]),
+            },
+            ..Default::default()
+        };
+
+        // Project requests [model-b, model-c] and default model-c -> intersection=[model-b],
+        // project default model-c rejected so falls back to global default? No, global default
+        // model-a is outside intersection [model-b], so default_model becomes None.
+        let collab_narrow = CollaborationConfig {
+            enabled: true,
+            agent_models: HashMap::from([(
+                "codex".to_string(),
+                SubAgentModelConfig {
+                    default_model: Some("model-c".to_string()),
+                    allowed_models: Some(vec!["model-b".to_string(), "model-c".to_string()]),
+                },
+            )]),
+            ..Default::default()
+        };
+        let resolved = collab_narrow.resolve_sub_agent_model_policy(&agent);
+        assert_eq!(resolved.allowed_models, Some(vec!["model-b".to_string()]));
+        assert_eq!(resolved.default_model, None);
+
+        // Empty intersection keeps Some(vec![]) so delegation is blocked rather than unrestricted!
+        let collab_disjoint = CollaborationConfig {
+            enabled: true,
+            agent_models: HashMap::from([(
+                "codex".to_string(),
+                SubAgentModelConfig {
+                    default_model: None,
+                    allowed_models: Some(vec!["model-c".to_string()]),
+                },
+            )]),
+            ..Default::default()
+        };
+        let disjoint = collab_disjoint.resolve_sub_agent_model_policy(&agent);
+        assert_eq!(disjoint.allowed_models, Some(vec![]));
+        assert_eq!(disjoint.default_model, None);
+        assert!(disjoint.resolve_allowed_entry("model-a").is_err());
+
+        // Project overrides defaultModel within global whitelist without re-specifying allowedModels.
+        let collab_override_default = CollaborationConfig {
+            enabled: true,
+            agent_models: HashMap::from([(
+                "codex".to_string(),
+                SubAgentModelConfig {
+                    default_model: Some("model-b".to_string()),
+                    allowed_models: None,
+                },
+            )]),
+            ..Default::default()
+        };
+        let resolved2 = collab_override_default.resolve_sub_agent_model_policy(&agent);
+        assert_eq!(resolved2.default_model.as_deref(), Some("model-b"));
+        assert_eq!(
+            resolved2.allowed_models,
+            Some(vec!["model-a".to_string(), "model-b".to_string()])
+        );
     }
 }

@@ -251,7 +251,7 @@ export function buildSlashEntries(
     {
       name: "collab",
       commandText: "/collab",
-      description: "在对话流中查看当前会话协作配置、深度与 Sub-Agent Mode",
+      description: "查看当前会话协作策略（输入 /collab edit 可直接弹窗修改配置）",
       mode: "local_action",
     },
     {

@@ -39,6 +39,7 @@ export const CommandPalette: React.FC = () => {
     swapPanes,
     setNewModalOpen,
     setAgentsModalOpen,
+    setSessionCollabModalTabId,
     setApprovalCenterOpen,
     setDrawerOpen,
     cycleThemeMode,
@@ -200,6 +201,17 @@ export const CommandPalette: React.FC = () => {
         });
       }
 
+      if (active.depth === 0) {
+        list.push({
+          id: "edit-active-collab",
+          category: "会话控制",
+          title: `/collab edit · 编辑当前会话 Sub-Agent 协作配置 (${active.agent_name})`,
+          subtitle: "调整允许委派的 Sub-Agent 白名单、权限上限、并发/深度及模型策略",
+          icon: <IconNetwork size={15} className="text-indigo-500" />,
+          action: () => setSessionCollabModalTabId(active.tab_id),
+        });
+      }
+
       list.push({
         id: "clear-active-timeline",
         category: "会话控制",
@@ -242,6 +254,7 @@ export const CommandPalette: React.FC = () => {
     openInSplit,
     setNewModalOpen,
     setAgentsModalOpen,
+    setSessionCollabModalTabId,
     setSplitMode,
     swapPanes,
     cycleThemeMode,

@@ -68,7 +68,7 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
         "tools": [
             {
                 "name": "list_agents",
-                "description": "List available sub-agents allowed for delegation in the current session, including mode ceiling and configured ACP session modes.",
+                "description": "List available sub-agents allowed for delegation in the current session, including mode ceiling, configured ACP session modes, and sub-agent default_model / allowed_models policy.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -97,6 +97,10 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
                             "type": "string",
                             "enum": ["read-only", "read-write"],
                             "description": "Optional permission mode within the session's allowed ceiling"
+                        },
+                        "model": {
+                            "type": "string",
+                            "description": "Optional model ID for the sub-agent (must satisfy allowed_models whitelist if configured; defaults to default_model when omitted)"
                         },
                         "sub_session_id": {
                             "type": "string",
@@ -133,6 +137,10 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
                             "type": "string",
                             "enum": ["read-only", "read-write"],
                             "description": "Optional permission mode within the session's allowed ceiling"
+                        },
+                        "model": {
+                            "type": "string",
+                            "description": "Optional model ID for the sub-agent (must satisfy allowed_models whitelist if configured; defaults to default_model when omitted)"
                         },
                         "sub_session_id": {
                             "type": "string",
@@ -556,6 +564,7 @@ async fn consume_bridge_ndjson_stream<B: Serialize>(
                     final_response,
                     status,
                     applied_session_mode,
+                    applied_model,
                     token_usage,
                 } => {
                     let mut payload = json!({
@@ -565,6 +574,9 @@ async fn consume_bridge_ndjson_stream<B: Serialize>(
                     });
                     if let Some(mode) = applied_session_mode {
                         payload["applied_session_mode"] = Value::String(mode);
+                    }
+                    if let Some(model) = applied_model {
+                        payload["applied_model"] = Value::String(model);
                     }
                     if let Some(usage) = token_usage
                         && let Ok(v) = serde_json::to_value(usage)
@@ -805,6 +817,17 @@ mod tests {
                 "close_sub_agent",
             ]
         );
+
+        let delegate_tool = tools
+            .iter()
+            .find(|t| t["name"] == "delegate_task")
+            .unwrap();
+        assert!(delegate_tool["inputSchema"]["properties"]["model"].is_object());
+        let start_tool = tools
+            .iter()
+            .find(|t| t["name"] == "start_sub_agent")
+            .unwrap();
+        assert!(start_tool["inputSchema"]["properties"]["model"].is_object());
 
         let nested_env = RelayEnv {
             depth: 1,

@@ -10,7 +10,7 @@ use crate::protocol::{
     InternalDelegateRequest, InternalDelegateStreamItem, InternalWaitSubAgentsRequest,
     LoadHistoricalSessionRequest, PermissionDecisionRequest, ProbeAgentModesRequest,
     ProjectCheckResponse, SaveProjectCollaborationRequest, SendPromptRequest, ServerInfoResponse,
-    SetConfigOptionRequest, SetSessionModePayload, now_millis,
+    SetConfigOptionRequest, SetSessionModePayload, UpdateSessionCollaborationRequest, now_millis,
 };
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket};
@@ -88,6 +88,7 @@ pub fn build_router_with_control(
         .route("/api/sessions/{tab_id}/prompt", post(send_prompt))
         .route("/api/sessions/{tab_id}/config", post(set_session_config))
         .route("/api/sessions/{tab_id}/mode", post(set_session_mode))
+        .route("/api/sessions/{tab_id}/collaboration", put(update_session_collab))
         .route("/api/sessions/{tab_id}/cancel", post(cancel_session))
         .route("/api/permissions/{request_id}", post(resolve_permission))
         .route("/api/elicitations/{request_id}", post(resolve_elicitation))
@@ -223,6 +224,7 @@ fn agent_to_json(a: &AgentDefinition) -> Value {
         "allow_as_sub_agent": a.allow_as_sub_agent,
         "is_antigravity": is_antigravity_agent(&a.id, &a.command),
         "sub_agent_modes": a.sub_agent_modes,
+        "sub_agent_models": a.sub_agent_models,
         "installed": resolved.is_some(),
         "resolved_path": resolved.map(|p| p.display().to_string()),
     })
@@ -249,6 +251,7 @@ async fn create_agent(
     let sub_agent_modes = req
         .sub_agent_modes
         .unwrap_or_else(|| default_sub_agent_modes_for(&req.id, &req.command));
+    let sub_agent_models = req.sub_agent_models.unwrap_or_default();
     let def = AgentDefinition {
         id: req.id,
         name: req.name,
@@ -259,6 +262,7 @@ async fn create_agent(
         context_window: req.context_window,
         allow_as_sub_agent,
         sub_agent_modes,
+        sub_agent_models,
     };
     match state.manager.add_agent(def).await {
         Ok(created) => Ok((StatusCode::CREATED, Json(agent_to_json(&created)))),
@@ -288,6 +292,10 @@ async fn update_agent(
         .sub_agent_modes
         .or_else(|| existing.as_ref().map(|e| e.sub_agent_modes.clone()))
         .unwrap_or_else(|| default_sub_agent_modes_for(&agent_id, &req.command));
+    let sub_agent_models = req
+        .sub_agent_models
+        .or_else(|| existing.as_ref().map(|e| e.sub_agent_models.clone()))
+        .unwrap_or_default();
     let def = AgentDefinition {
         id: agent_id.clone(),
         name: req.name,
@@ -298,6 +306,7 @@ async fn update_agent(
         context_window: req.context_window,
         allow_as_sub_agent,
         sub_agent_modes,
+        sub_agent_models,
     };
     match state.manager.update_agent(&agent_id, def).await {
         Ok(updated) => Ok(Json(agent_to_json(&updated))),
@@ -595,6 +604,7 @@ async fn check_project(Query(q): Query<CheckProjectQuery>) -> Json<ProjectCheckR
             max_idle_sub_sessions: DEFAULT_MAX_IDLE_SUB_SESSIONS,
             sub_agent_mode: "read-only".to_string(),
             agent_session_modes: HashMap::new(),
+            agent_models: HashMap::new(),
             error: Some("Path must be absolute".to_string()),
         });
     }
@@ -612,6 +622,7 @@ async fn check_project(Query(q): Query<CheckProjectQuery>) -> Json<ProjectCheckR
             max_idle_sub_sessions: DEFAULT_MAX_IDLE_SUB_SESSIONS,
             sub_agent_mode: "read-only".to_string(),
             agent_session_modes: HashMap::new(),
+            agent_models: HashMap::new(),
             error: Some("Directory does not exist".to_string()),
         });
     }
@@ -630,6 +641,7 @@ async fn check_project(Query(q): Query<CheckProjectQuery>) -> Json<ProjectCheckR
             max_idle_sub_sessions: cfg.max_idle_sub_sessions,
             sub_agent_mode: cfg.sub_agent_mode,
             agent_session_modes: cfg.agent_session_modes,
+            agent_models: cfg.agent_models,
             error: None,
         }),
         Err(err) => Json(ProjectCheckResponse {
@@ -644,6 +656,7 @@ async fn check_project(Query(q): Query<CheckProjectQuery>) -> Json<ProjectCheckR
             max_idle_sub_sessions: DEFAULT_MAX_IDLE_SUB_SESSIONS,
             sub_agent_mode: "read-only".to_string(),
             agent_session_modes: HashMap::new(),
+            agent_models: HashMap::new(),
             error: Some(err.to_string()),
         }),
     }
@@ -665,6 +678,7 @@ async fn save_project_collab(
             max_idle_sub_sessions: saved.max_idle_sub_sessions,
             sub_agent_mode: saved.sub_agent_mode,
             agent_session_modes: saved.agent_session_modes,
+            agent_models: saved.agent_models,
             error: None,
         })),
         Err(err) => {
@@ -672,6 +686,8 @@ async fn save_project_collab(
             let status = if msg.contains("must be an absolute path")
                 || msg.contains("does not exist")
                 || msg.contains("Invalid subAgentMode")
+                || msg.contains("defaultModel")
+                || msg.contains("allowedModels")
             {
                 StatusCode::BAD_REQUEST
             } else {
@@ -769,6 +785,8 @@ async fn load_historical_session(
                 || msg.contains("cannot be empty")
                 || msg.contains("does not advertise")
                 || msg.contains("does not support ACP historical")
+                || msg.contains("defaultModel")
+                || msg.contains("allowedModels")
             {
                 StatusCode::BAD_REQUEST
             } else {
@@ -808,6 +826,8 @@ async fn create_session(
                 || msg.contains("must be an absolute path")
                 || msg.contains("does not exist")
                 || msg.contains("Invalid subAgentMode")
+                || msg.contains("defaultModel")
+                || msg.contains("allowedModels")
             {
                 StatusCode::BAD_REQUEST
             } else {
@@ -864,6 +884,10 @@ async fn set_session_config(
             let msg = err.to_string();
             let status = if msg.contains("not found") {
                 StatusCode::NOT_FOUND
+            } else if msg.contains("Sub-agent model rejected")
+                || msg.contains("not in the allowed models whitelist")
+            {
+                StatusCode::FORBIDDEN
             } else if msg.contains("is not active") {
                 StatusCode::CONFLICT
             } else if msg.contains("Failed to set config option") {
@@ -900,6 +924,39 @@ async fn set_session_mode(
                 || msg.contains("cannot be empty")
                 || msg.contains("Failed to set session mode")
                 || msg.contains("Failed to set config option")
+            {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            Err(json_error(status, msg))
+        }
+    }
+}
+
+async fn update_session_collab(
+    State(state): State<AppState>,
+    Path(tab_id): Path<String>,
+    Json(req): Json<UpdateSessionCollaborationRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state
+        .manager
+        .update_session_collaboration(&tab_id, req.collaboration)
+        .await
+    {
+        Ok(snapshot) => Ok(Json(serde_json::to_value(snapshot).unwrap_or(Value::Null))),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else if msg.contains("Sub-agent sessions cannot") {
+                StatusCode::FORBIDDEN
+            } else if msg.contains("is not active") {
+                StatusCode::CONFLICT
+            } else if msg.contains("Cannot enable Sub-Agent collaboration")
+                || msg.contains("Invalid subAgentMode")
+                || msg.contains("defaultModel")
+                || msg.contains("allowedModels")
             {
                 StatusCode::BAD_REQUEST
             } else {

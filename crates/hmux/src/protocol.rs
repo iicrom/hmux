@@ -1,4 +1,4 @@
-use crate::config::{CollaborationConfig, SubAgentModeMapping};
+use crate::config::{CollaborationConfig, SubAgentModeMapping, SubAgentModelConfig};
 use agent_client_protocol::v1::schema::{
     AvailableCommand, ElicitationContentValue, SessionConfigOption, SessionConfigOptionValue,
 };
@@ -116,9 +116,15 @@ pub struct SessionSnapshot {
     pub max_depth: u8,
     pub call_stack: Vec<String>,
     pub collaboration_enabled: bool,
+    #[serde(default)]
+    pub mcp_injected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collaboration: Option<CollaborationConfig>,
     pub sub_agent_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_session_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_modes: Option<SessionModesSnapshot>,
     pub status: TabStatus,
@@ -288,12 +294,19 @@ pub struct ProjectCheckResponse {
     pub sub_agent_mode: String,
     #[serde(default)]
     pub agent_session_modes: HashMap<String, SubAgentModeMapping>,
+    #[serde(default)]
+    pub agent_models: HashMap<String, SubAgentModelConfig>,
     pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SaveProjectCollaborationRequest {
     pub cwd: PathBuf,
+    pub collaboration: CollaborationConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateSessionCollaborationRequest {
     pub collaboration: CollaborationConfig,
 }
 
@@ -305,6 +318,10 @@ pub struct InternalAgentSummary {
     pub max_mode: String,
     #[serde(default)]
     pub configured_session_modes: SubAgentModeMapping,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_models: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -315,6 +332,8 @@ pub struct InternalDelegateRequest {
     pub title: Option<String>,
     #[serde(default)]
     pub mode: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(default)]
     pub sub_session_id: Option<String>,
     #[serde(default)]
@@ -347,6 +366,8 @@ pub struct SubAgentSummary {
     pub sub_agent_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_session_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_model: Option<String>,
     pub depth: u8,
     pub status: TabStatus,
     pub process_alive: bool,
@@ -381,6 +402,8 @@ pub enum InternalDelegateStreamItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         applied_session_mode: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        applied_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         token_usage: Option<TokenUsageBreakdown>,
     },
     WaitCompleted {
@@ -412,6 +435,8 @@ pub struct AgentUpsertRequest {
     pub allow_as_sub_agent: Option<bool>,
     #[serde(default)]
     pub sub_agent_modes: Option<SubAgentModeMapping>,
+    #[serde(default)]
+    pub sub_agent_models: Option<SubAgentModelConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

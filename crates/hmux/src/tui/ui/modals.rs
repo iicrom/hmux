@@ -5,7 +5,7 @@ use crate::tui::slash::normalize_command_name;
 use crate::tui::state::{
     ActiveModal, AgentModalFocus, AgentsConfigModalState, ApprovalCenterState,
     CommandPaletteState, ConfigSelectModalState, DirPickerFocus, DirectoryPickerState,
-    NewModalFocus, NewModalTab, NewSessionModalState, TuiState,
+    NewModalFocus, NewModalTab, NewSessionModalState, SessionCollabModalState, TuiState,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -155,6 +155,14 @@ pub fn build_command_palette_items(state: &TuiState) -> Vec<PaletteItem> {
                 subtitle: cmd.description.clone(),
             });
         }
+        if active.depth == 0 {
+            list.push(PaletteItem {
+                id: format!("edit-session-collab:{}", active.tab_id),
+                category: "会话".to_string(),
+                title: format!("/collab edit · 编辑当前会话 Sub-Agent 协作配置 ({})", active.agent_name),
+                subtitle: "调整允许委派的 Sub-Agent 白名单、模式、深度与并发上限".to_string(),
+            });
+        }
         list.push(PaletteItem {
             id: format!("clear:{}", active.tab_id),
             category: "会话".to_string(),
@@ -240,6 +248,7 @@ pub fn render_active_modal(
         ActiveModal::ApprovalCenter(ac) => render_approval_center(frame, area, state, ac, hits),
         ActiveModal::AgentsConfig(ag) => render_agents_config(frame, area, state, ag, hits),
         ActiveModal::ConfigSelect(cs) => render_config_select(frame, area, state, cs, hits),
+        ActiveModal::SessionCollab(sc) => render_session_collab_modal(frame, area, state, sc, hits),
     }
 }
 
@@ -1412,7 +1421,7 @@ fn render_agents_config(
     ag: &AgentsConfigModalState,
     hits: &mut HitMap,
 ) -> Option<(u16, u16)> {
-    let rect = centered_rect(area, 86, 84, 96, 32);
+    let rect = centered_rect(area, 86, 86, 98, 35);
     clear_modal_rect(frame, rect, hits);
     let block = Block::default()
         .title(Line::from(Span::styled(
@@ -1477,7 +1486,7 @@ fn render_agents_config(
     // Right Form
     let form_r = cols[1];
     let mut cursor: Option<(u16, u16)> = None;
-    let fields: [(&str, AgentModalFocus, &crate::tui::readline::TextBuffer); 8] = [
+    let fields: [(&str, AgentModalFocus, &crate::tui::readline::TextBuffer); 10] = [
         ("Agent ID", AgentModalFocus::Id, &ag.id),
         ("显示名称", AgentModalFocus::Name, &ag.name),
         ("描述", AgentModalFocus::Description, &ag.description),
@@ -1486,6 +1495,8 @@ fn render_agents_config(
         ("Context", AgentModalFocus::ContextWindow, &ag.context_window),
         ("只读Mode", AgentModalFocus::ReadOnlyMode, &ag.read_only_mode),
         ("读写Mode", AgentModalFocus::ReadWriteMode, &ag.read_write_mode),
+        ("子默认模型", AgentModalFocus::SubDefaultModel, &ag.sub_default_model),
+        ("子模型白名单", AgentModalFocus::SubAllowedModels, &ag.sub_allowed_models),
     ];
 
     let mut cur_y = form_r.y;
@@ -1495,7 +1506,7 @@ fn render_agents_config(
         }
         let active = ag.focus == *fkind;
         let bg = if active { state.theme.bg_active } else { state.theme.bg_surface };
-        let lw = 11u16;
+        let lw = 13u16;
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 format!("{label}:"),
@@ -1699,6 +1710,310 @@ fn render_config_select(
             r,
         );
         hits.push_hit(r, HitTarget::ModalConfigOptionRow(idx));
+    }
+
+    None
+}
+
+fn render_session_collab_modal(
+    frame: &mut Frame,
+    area: Rect,
+    state: &TuiState,
+    sc: &SessionCollabModalState,
+    hits: &mut HitMap,
+) -> Option<(u16, u16)> {
+    let rect = centered_rect(area, 76, 68, 86, 22);
+    clear_modal_rect(frame, rect, hits);
+    let block = Block::default()
+        .title(Line::from(Span::styled(
+            format!(" 编辑会话 Sub-Agent 协作配置 · {} (Esc 关闭) ", sc.agent_name),
+            Style::default()
+                .fg(state.theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(state.theme.border_focus))
+        .style(Style::default().bg(state.theme.bg_panel));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.height < 8 || inner.width < 24 {
+        return None;
+    }
+
+    let mut y = inner.y;
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate_to_width(&format!("工作区: {}", sc.cwd.display()), inner.width as usize),
+            Style::default().fg(state.theme.text_muted),
+        ))),
+        Rect::new(inner.x, y, inner.width, 1),
+    );
+    y += 1;
+
+    let (mcp_msg, mcp_fg) = if sc.is_child_session {
+        (
+            format!("⚠ 当前为 Sub-Agent 子会话 (D{})，受安全策略保护只读，禁止修改。", sc.depth),
+            state.theme.status_error,
+        )
+    } else if sc.mcp_injected {
+        (
+            "✓ Loopback MCP 已挂载 · 修改授权/模式/并发/模型策略可即时热生效".to_string(),
+            state.theme.accent,
+        )
+    } else {
+        (
+            "⚠ 当前为独立会话 (启动时未注入 MCP)，仅可写入 .agents/hub.json 供新建会话生效".to_string(),
+            state.theme.status_warn,
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate_to_width(&mcp_msg, inner.width as usize),
+            Style::default().fg(mcp_fg),
+        ))),
+        Rect::new(inner.x, y, inner.width, 1),
+    );
+    y += 2;
+
+    if !sc.is_child_session && y < inner.bottom().saturating_sub(2) {
+        let mut cx = inner.x;
+        let chips = [
+            (
+                if sc.enabled {
+                    " [✓] e·委派:开启 ".to_string()
+                } else {
+                    " [ ] e·委派:关闭 ".to_string()
+                },
+                if sc.enabled {
+                    state.theme.accent
+                } else {
+                    state.theme.text_secondary
+                },
+                HitTarget::ModalSessionCollabToggle,
+            ),
+            (
+                format!(" m·模式:{} ", sc.sub_agent_mode),
+                state.theme.status_warn,
+                HitTarget::ModalSessionCollabMode,
+            ),
+            (
+                format!(" d·深度:{} ", sc.max_depth),
+                state.theme.text_primary,
+                HitTarget::ModalSessionCollabDepth,
+            ),
+            (
+                format!(" f·并发:{} ", sc.max_fan_out),
+                state.theme.text_primary,
+                HitTarget::ModalSessionCollabFanOut,
+            ),
+            (
+                format!(" i·驻留:{} ", sc.max_idle_sub_sessions),
+                state.theme.text_primary,
+                HitTarget::ModalSessionCollabIdle,
+            ),
+        ];
+        for (lbl, fg, target) in chips {
+            let w = UnicodeWidthStr::width(lbl.as_str()) as u16;
+            if cx + w > inner.right() {
+                break;
+            }
+            let r = Rect::new(cx, y, w, 1);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    lbl,
+                    Style::default().fg(fg).bg(state.theme.bg_surface),
+                ))),
+                r,
+            );
+            hits.push_hit(r, target);
+            cx += w + 1;
+        }
+        y += 2;
+
+        if y < inner.bottom().saturating_sub(2) {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "允许的 Sub-Agent 白名单 (点击 Agent 切换允许/禁用):",
+                    Style::default().fg(state.theme.text_secondary),
+                ))),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+            y += 1;
+        }
+
+        if y < inner.bottom().saturating_sub(2) {
+            let mut ax = inner.x;
+            for a in state.agents.iter().filter(|a| a.allow_as_sub_agent) {
+                let selected = sc
+                    .allowed_sub_agents
+                    .as_ref()
+                    .is_none_or(|list| list.iter().any(|id| id == &a.id));
+                let lbl = format!(" [{}] {} ", if selected { "✓" } else { " " }, a.id);
+                let w = UnicodeWidthStr::width(lbl.as_str()) as u16;
+                if ax + w > inner.right() {
+                    y += 1;
+                    ax = inner.x;
+                    if y >= inner.bottom().saturating_sub(2) {
+                        break;
+                    }
+                }
+                let r = Rect::new(ax, y, w, 1);
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        lbl,
+                        Style::default()
+                            .fg(if selected {
+                                state.theme.accent
+                            } else {
+                                state.theme.text_muted
+                            })
+                            .bg(state.theme.bg_surface),
+                    ))),
+                    r,
+                );
+                hits.push_hit(r, HitTarget::ModalSessionCollabAgentToggle(a.id.clone()));
+                ax += w + 1;
+            }
+            if sc.allowed_sub_agents.is_some() {
+                let reset_lbl = " [重置全部] ";
+                let rw = UnicodeWidthStr::width(reset_lbl) as u16;
+                if ax + rw <= inner.right() {
+                    let r = Rect::new(ax, y, rw, 1);
+                    frame.render_widget(
+                        Paragraph::new(Line::from(Span::styled(
+                            reset_lbl,
+                            Style::default()
+                                .fg(state.theme.accent_secondary)
+                                .bg(state.theme.bg_surface),
+                        ))),
+                        r,
+                    );
+                    hits.push_hit(r, HitTarget::ModalSessionCollabAgentReset);
+                }
+            }
+            y += 2;
+        }
+
+        if !sc.agent_models.is_empty() && y < inner.bottom().saturating_sub(2) {
+            let mut parts: Vec<String> = sc
+                .agent_models
+                .iter()
+                .map(|(id, m)| {
+                    let def = m.default_model.as_deref().unwrap_or("-");
+                    let wl = m
+                        .allowed_models
+                        .as_ref()
+                        .map(|v| v.join(","))
+                        .unwrap_or_else(|| "*".to_string());
+                    format!("{id}(def={def}, allow={wl})")
+                })
+                .collect();
+            parts.sort();
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    truncate_to_width(&format!("模型覆盖: {}", parts.join("; ")), inner.width as usize),
+                    Style::default().fg(state.theme.text_muted),
+                ))),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+            y += 1;
+        }
+    }
+
+    if let Some(err) = &sc.error
+        && y < inner.bottom().saturating_sub(2)
+    {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_to_width(&format!("⚠ {err}"), inner.width as usize),
+                Style::default().fg(state.theme.status_error),
+            ))),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+    } else if let Some(notice) = &sc.notice
+        && y < inner.bottom().saturating_sub(2)
+    {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_to_width(&format!("✓ {notice}"), inner.width as usize),
+                Style::default().fg(state.theme.status_idle),
+            ))),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+    }
+
+    // Bottom action bar
+    let fy = inner.bottom().saturating_sub(1);
+    let mut bx = inner.x;
+    if !sc.is_child_session {
+        let save_lbl = if sc.saving {
+            " 处理中... "
+        } else {
+            " s·写入.agents/hub.json "
+        };
+        let sw = UnicodeWidthStr::width(save_lbl) as u16;
+        if bx + sw <= inner.right() {
+            let r = Rect::new(bx, fy, sw, 1);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    save_lbl,
+                    Style::default()
+                        .fg(state.theme.accent_secondary)
+                        .bg(state.theme.bg_surface),
+                ))),
+                r,
+            );
+            hits.push_hit(r, HitTarget::ModalSessionCollabSaveProject);
+            bx += sw + 2;
+        }
+
+        let apply_lbl = if sc.saving {
+            " 应用中... "
+        } else {
+            " Enter·应用到当前会话 "
+        };
+        let aw = UnicodeWidthStr::width(apply_lbl) as u16;
+        if bx + aw <= inner.right() {
+            let r = Rect::new(bx, fy, aw, 1);
+            let can = sc.can_apply_live() && !sc.saving;
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    apply_lbl,
+                    Style::default()
+                        .fg(if can {
+                            state.theme.bg_app
+                        } else {
+                            state.theme.text_muted
+                        })
+                        .bg(if can {
+                            state.theme.accent
+                        } else {
+                            state.theme.bg_surface
+                        }),
+                ))),
+                r,
+            );
+            if can {
+                hits.push_hit(r, HitTarget::ModalSessionCollabApply);
+            }
+            bx += aw + 2;
+        }
+    }
+    let close_lbl = " Esc·关闭 ";
+    let cw = UnicodeWidthStr::width(close_lbl) as u16;
+    if bx + cw <= inner.right() {
+        let r = Rect::new(bx, fy, cw, 1);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                close_lbl,
+                Style::default()
+                    .fg(state.theme.text_secondary)
+                    .bg(state.theme.bg_surface),
+            ))),
+            r,
+        );
+        hits.push_hit(r, HitTarget::ModalClose);
     }
 
     None

@@ -113,6 +113,7 @@ export interface HubState {
   newModalInitialTab: NewModalTab;
   agentsModalOpen: boolean;
   agentsModalInitialAgentId: string | null;
+  sessionCollabModalTabId: string | null;
   approvalCenterOpen: boolean;
   commandPaletteOpen: boolean;
   themeMode: ThemeMode;
@@ -146,6 +147,7 @@ const initialState: HubState = {
   newModalInitialTab: "new",
   agentsModalOpen: false,
   agentsModalInitialAgentId: null,
+  sessionCollabModalTabId: null,
   approvalCenterOpen: false,
   commandPaletteOpen: false,
   themeMode: initialThemeMode,
@@ -179,6 +181,7 @@ type Action =
       open: boolean;
       initialAgentId?: string | null;
     }
+  | { type: "SET_SESSION_COLLAB_MODAL_TAB_ID"; tabId: string | null }
   | { type: "SET_APPROVAL_CENTER_OPEN"; open: boolean }
   | { type: "SET_COMMAND_PALETTE_OPEN"; open: boolean }
   | { type: "SET_THEME_MODE"; mode: ThemeMode; resolved: ResolvedTheme }
@@ -264,6 +267,18 @@ function ensureSubagentTimelineItem(
   };
 }
 
+function extractModelFromConfigOptions(opts: SessionConfigOption[]): string | undefined {
+  const opt = opts.find(
+    (o) =>
+      o.type === "select" &&
+      (o.category === "model" || o.id.toLowerCase() === "model")
+  );
+  if (opt && opt.type === "select" && opt.currentValue.trim()) {
+    return opt.currentValue.trim();
+  }
+  return undefined;
+}
+
 function applyWsEnvelope(
   state: HubState,
   envelope: WsEnvelope,
@@ -292,10 +307,19 @@ function applyWsEnvelope(
             session_capabilities:
               snap.session_capabilities ?? existing.session_capabilities,
             max_depth: snap.max_depth ?? existing.max_depth,
+            collaboration_enabled:
+              snap.collaboration_enabled ?? existing.collaboration_enabled,
+            mcp_injected: snap.mcp_injected ?? existing.mcp_injected,
+            collaboration:
+              snap.collaboration !== undefined ? snap.collaboration : existing.collaboration,
             applied_session_mode:
               snap.applied_session_mode !== undefined
                 ? snap.applied_session_mode
                 : existing.applied_session_mode,
+            applied_model:
+              snap.applied_model !== undefined
+                ? snap.applied_model
+                : existing.applied_model,
             session_modes:
               snap.session_modes !== undefined ? snap.session_modes : existing.session_modes,
             error_message: snap.error_message ?? existing.error_message,
@@ -360,8 +384,12 @@ function applyWsEnvelope(
         updated_at?: string | null;
         origin?: SessionOrigin;
         session_capabilities?: AgentSessionCapabilities;
+        collaboration_enabled?: boolean;
+        mcp_injected?: boolean;
         max_depth?: number;
+        collaboration?: CollaborationConfig | null;
         applied_session_mode?: string | null;
+        applied_model?: string | null;
         session_modes?: SessionModesSnapshot | null;
         error_message?: string | null;
         stop_reason?: string | null;
@@ -385,11 +413,23 @@ function applyWsEnvelope(
               origin: p.origin ?? existing.origin,
               session_capabilities:
                 p.session_capabilities ?? existing.session_capabilities,
+              collaboration_enabled:
+                p.collaboration_enabled !== undefined
+                  ? p.collaboration_enabled
+                  : existing.collaboration_enabled,
+              mcp_injected:
+                p.mcp_injected !== undefined ? p.mcp_injected : existing.mcp_injected,
               max_depth: p.max_depth !== undefined ? p.max_depth : existing.max_depth,
+              collaboration:
+                p.collaboration !== undefined ? p.collaboration : existing.collaboration,
               applied_session_mode:
                 p.applied_session_mode !== undefined
                   ? p.applied_session_mode
                   : existing.applied_session_mode,
+              applied_model:
+                p.applied_model !== undefined
+                  ? p.applied_model
+                  : existing.applied_model,
               session_modes:
                 p.session_modes !== undefined ? p.session_modes : existing.session_modes,
               error_message:
@@ -509,11 +549,13 @@ function applyWsEnvelope(
           const cfgUpd = update as { configOptions?: SessionConfigOption[] };
           const existing = state.sessions[tab_id];
           if (existing && Array.isArray(cfgUpd.configOptions)) {
+            const nextModel = extractModelFromConfigOptions(cfgUpd.configOptions);
             sessions = {
               ...state.sessions,
               [tab_id]: {
                 ...existing,
                 config_options: cfgUpd.configOptions,
+                applied_model: nextModel ?? existing.applied_model,
               },
             };
           }
@@ -1161,6 +1203,12 @@ function reducer(state: HubState, action: Action): HubState {
         agentsModalInitialAgentId: action.open ? (action.initialAgentId ?? null) : null,
       };
 
+    case "SET_SESSION_COLLAB_MODAL_TAB_ID":
+      return {
+        ...state,
+        sessionCollabModalTabId: action.tabId,
+      };
+
     case "SET_APPROVAL_CENTER_OPEN":
       return { ...state, approvalCenterOpen: action.open };
 
@@ -1307,6 +1355,7 @@ export interface HubContextValue {
     initialTab?: NewModalTab
   ) => void;
   setAgentsModalOpen: (open: boolean, initialAgentId?: string | null) => void;
+  setSessionCollabModalTabId: (tabId: string | null) => void;
   setApprovalCenterOpen: (open: boolean) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setThemeMode: (mode: ThemeMode) => void;
@@ -1336,6 +1385,10 @@ export interface HubContextValue {
     cwd: string,
     collaboration: CollaborationConfig
   ) => Promise<ProjectCheckResponse>;
+  updateSessionCollaboration: (
+    tabId: string,
+    collaboration: CollaborationConfig
+  ) => Promise<SessionSnapshot>;
   probeAgentModes: (agentId: string, cwd?: string) => Promise<ProbeAgentModesResponse>;
   sendPrompt: (tabId: string, text: string) => Promise<void>;
   setConfigOption: (
@@ -1572,6 +1625,10 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
+  const setSessionCollabModalTabId = useCallback((tabId: string | null) => {
+    dispatch({ type: "SET_SESSION_COLLAB_MODAL_TAB_ID", tabId });
+  }, []);
+
   const setApprovalCenterOpen = useCallback((open: boolean) => {
     dispatch({ type: "SET_APPROVAL_CENTER_OPEN", open });
   }, []);
@@ -1801,6 +1858,25 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
+  const updateSessionCollaboration = useCallback(
+    async (tabId: string, collaboration: CollaborationConfig) => {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(tabId)}/collaboration`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ collaboration }),
+      });
+      const body = (await res.json().catch(() => ({}))) as SessionSnapshot & {
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(body.error ?? `Failed to update session collaboration (${res.status})`);
+      }
+      dispatch({ type: "SET_SESSION_SNAPSHOT", snapshot: body });
+      return body;
+    },
+    []
+  );
+
   const probeAgentModes = useCallback(async (agentId: string, cwd?: string) => {
     const trimmed = cwd?.trim();
     const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}/probe-modes`, {
@@ -2006,6 +2082,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         setSidebarCollapsed,
         setNewModalOpen,
         setAgentsModalOpen,
+        setSessionCollabModalTabId,
         setApprovalCenterOpen,
         setCommandPaletteOpen,
         setThemeMode,
@@ -2021,6 +2098,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         deleteHistoricalSession,
         createSession,
         saveProjectCollaboration,
+        updateSessionCollaboration,
         probeAgentModes,
         sendPrompt,
         setConfigOption,

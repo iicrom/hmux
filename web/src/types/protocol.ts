@@ -45,6 +45,11 @@ export interface SubAgentModeMapping {
   readWrite?: string | null;
 }
 
+export interface SubAgentModelConfig {
+  defaultModel?: string | null;
+  allowedModels?: string[] | null;
+}
+
 export interface SessionModeInfo {
   id: string;
   name: string;
@@ -64,6 +69,7 @@ export interface CollaborationConfig {
   maxIdleSubSessions?: number;
   subAgentMode: string;
   agentSessionModes?: Record<string, SubAgentModeMapping>;
+  agentModels?: Record<string, SubAgentModelConfig>;
 }
 
 export interface LoadHistoricalSessionPayload {
@@ -87,6 +93,7 @@ export interface AgentInfo {
   allow_as_sub_agent?: boolean;
   is_antigravity?: boolean;
   sub_agent_modes?: SubAgentModeMapping;
+  sub_agent_models?: SubAgentModelConfig;
   installed?: boolean;
   resolved_path?: string | null;
 }
@@ -101,6 +108,7 @@ export interface AgentUpsertPayload {
   context_window: number | null;
   allow_as_sub_agent?: boolean;
   sub_agent_modes?: SubAgentModeMapping | null;
+  sub_agent_models?: SubAgentModelConfig | null;
 }
 
 export interface SessionCost {
@@ -156,6 +164,7 @@ export interface ProjectCheckResponse {
   max_idle_sub_sessions?: number;
   sub_agent_mode: string;
   agent_session_modes?: Record<string, SubAgentModeMapping>;
+  agent_models?: Record<string, SubAgentModelConfig>;
   error: string | null;
 }
 
@@ -231,8 +240,11 @@ export interface SessionSnapshot {
   max_depth?: number;
   call_stack: string[];
   collaboration_enabled: boolean;
+  mcp_injected?: boolean;
+  collaboration?: CollaborationConfig | null;
   sub_agent_mode: string | null;
   applied_session_mode?: string | null;
+  applied_model?: string | null;
   session_modes?: SessionModesSnapshot | null;
   status: TabStatus;
   error_message: string | null;
@@ -254,6 +266,7 @@ export interface SubAgentSummary {
   prompt_preview: string;
   sub_agent_mode: string;
   applied_session_mode?: string | null;
+  applied_model?: string | null;
   depth: number;
   status: TabStatus;
   process_alive: boolean;

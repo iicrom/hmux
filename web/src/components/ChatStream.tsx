@@ -598,6 +598,7 @@ const SubAgentEventCard: React.FC<{
   const displayTitle = summary?.title || childSession?.title;
   const logicalMode = summary?.sub_agent_mode || childSession?.sub_agent_mode || subAgentMode;
   const appliedMode = summary?.applied_session_mode ?? childSession?.applied_session_mode;
+  const appliedModel = summary?.applied_model ?? childSession?.applied_model;
   const tokenUsage = summary?.token_usage ?? childSession?.token_usage;
   const durationMs =
     summary && summary.started_at > 0
@@ -644,6 +645,14 @@ const SubAgentEventCard: React.FC<{
                   title="实际通过 ACP session/set_mode 应用的模式"
                 >
                   ACP:{appliedMode}
+                </span>
+              )}
+              {appliedModel && (
+                <span
+                  className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-sky-600 dark:text-sky-300"
+                  title="当前 Sub-Agent 实际使用的模型"
+                >
+                  Model:{appliedModel}
                 </span>
               )}
               {summary && summary.depth > 1 && (

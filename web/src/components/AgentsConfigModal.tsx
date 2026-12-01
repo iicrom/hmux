@@ -1,6 +1,11 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useHub } from "../store/hubStore";
-import type { AgentInfo, ProbeAgentModesResponse, SubAgentModeMapping } from "../types/protocol";
+import type {
+  AgentInfo,
+  ProbeAgentModesResponse,
+  SubAgentModeMapping,
+  SubAgentModelConfig,
+} from "../types/protocol";
 import {
   IconCheck,
   IconCpu,
@@ -13,6 +18,7 @@ import {
   IconTrash,
   IconX,
 } from "./Icons";
+import { findModelOption, flattenSelectOptions } from "./SessionConfigBar";
 
 function isAntigravityLike(id: string, command: string): boolean {
   const i = id.trim().toLowerCase();
@@ -96,6 +102,17 @@ function slugifyAgentId(name: string): string {
     .slice(0, 32);
 }
 
+export function parseModelList(raw: string): string[] {
+  const out: string[] = [];
+  for (const part of raw.split(/[,;\n]+/)) {
+    const trimmed = part.trim();
+    if (trimmed && !out.some((x) => x.toLowerCase() === trimmed.toLowerCase())) {
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
 export const AgentsConfigModal: React.FC = () => {
   const {
     state,
@@ -121,6 +138,8 @@ export const AgentsConfigModal: React.FC = () => {
   const [allowSubTouched, setAllowSubTouched] = useState(false);
   const [readOnlyMode, setReadOnlyMode] = useState("");
   const [readWriteMode, setReadWriteMode] = useState("");
+  const [subDefaultModel, setSubDefaultModel] = useState("");
+  const [subAllowedModelsText, setSubAllowedModelsText] = useState("");
   const [probingModes, setProbingModes] = useState(false);
   const [probeResult, setProbeResult] = useState<ProbeAgentModesResponse | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
@@ -149,6 +168,8 @@ export const AgentsConfigModal: React.FC = () => {
     setAllowSubTouched(true);
     setReadOnlyMode(agent.sub_agent_modes?.readOnly ?? "");
     setReadWriteMode(agent.sub_agent_modes?.readWrite ?? "");
+    setSubDefaultModel(agent.sub_agent_models?.defaultModel ?? "");
+    setSubAllowedModelsText((agent.sub_agent_models?.allowedModels ?? []).join(", "));
     setProbeResult(null);
     setProbeError(null);
     const entries = Object.entries(agent.env ?? {}).map(([key, value]) => ({
@@ -174,6 +195,8 @@ export const AgentsConfigModal: React.FC = () => {
     setAllowSubTouched(false);
     setReadOnlyMode("");
     setReadWriteMode("");
+    setSubDefaultModel("");
+    setSubAllowedModelsText("");
     setProbeResult(null);
     setProbeError(null);
     setEnvRows([]);
@@ -214,6 +237,14 @@ export const AgentsConfigModal: React.FC = () => {
 
   const isCreating = mode === "new";
   const isCurrentAntigravity = isAntigravityLike(id, command);
+  const parsedAllowedModels = useMemo(
+    () => parseModelList(subAllowedModelsText),
+    [subAllowedModelsText]
+  );
+  const probedModels = useMemo(() => {
+    const opt = findModelOption(probeResult?.config_options);
+    return opt ? flattenSelectOptions(opt.options) : [];
+  }, [probeResult]);
 
   useEffect(() => {
     if (!state.agentsModalOpen || !isCreating || allowSubTouched) return;
@@ -290,13 +321,25 @@ export const AgentsConfigModal: React.FC = () => {
 
     const roMode = readOnlyMode.trim();
     const rwMode = readWriteMode.trim();
-    const subAgentModes: SubAgentModeMapping | null =
-      roMode || rwMode
-        ? {
-            readOnly: roMode || null,
-            readWrite: rwMode || null,
-          }
-        : null;
+    const subAgentModes: SubAgentModeMapping = {
+      readOnly: roMode || null,
+      readWrite: rwMode || null,
+    };
+
+    const defModel = subDefaultModel.trim();
+    const allowedList = parseModelList(subAllowedModelsText);
+    if (
+      defModel &&
+      allowedList.length > 0 &&
+      !allowedList.some((m) => m.toLowerCase() === defModel.toLowerCase())
+    ) {
+      setError("Sub-Agent 默认模型必须包含在可用模型白名单内");
+      return;
+    }
+    const subAgentModels: SubAgentModelConfig = {
+      defaultModel: defModel || null,
+      allowedModels: allowedList.length > 0 ? allowedList : null,
+    };
 
     const payload = {
       id: trimmedId,
@@ -308,6 +351,7 @@ export const AgentsConfigModal: React.FC = () => {
       context_window: parsedContextWindow,
       allow_as_sub_agent: allowAsSubAgent,
       sub_agent_modes: subAgentModes,
+      sub_agent_models: subAgentModels,
     };
 
     setSaving(true);
@@ -449,6 +493,19 @@ export const AgentsConfigModal: React.FC = () => {
                         {a.allow_as_sub_agent === false && (
                           <span className="rounded bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-medium text-amber-600 dark:text-amber-300">
                             禁子代理
+                          </span>
+                        )}
+                        {(a.sub_agent_models?.defaultModel ||
+                          (a.sub_agent_models?.allowedModels?.length ?? 0) > 0) && (
+                          <span
+                            className="rounded bg-emerald-500/10 px-1.5 py-0.2 font-mono text-[10px] text-emerald-600 dark:text-emerald-300"
+                            title={`默认模型: ${a.sub_agent_models?.defaultModel ?? "未指定"} | 白名单: ${
+                              a.sub_agent_models?.allowedModels?.join(", ") ?? "未限制"
+                            }`}
+                          >
+                            {a.sub_agent_models?.defaultModel
+                              ? `模型:${a.sub_agent_models.defaultModel}`
+                              : `白名单:${a.sub_agent_models?.allowedModels?.length ?? 0}`}
                           </span>
                         )}
                         {a.context_window && a.context_window > 0 && (
@@ -620,12 +677,12 @@ export const AgentsConfigModal: React.FC = () => {
                 </p>
               </div>
 
-              {/* Sub-Agent Collaboration & Mode Mapping */}
+              {/* Sub-Agent Collaboration, Mode Mapping & Model Policy */}
               <div className="space-y-3 rounded-xl border border-[var(--border-default)] bg-[var(--bg-panel-alt)] p-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
                     <IconSparkles size={13} className="text-indigo-500" />
-                    <span>Sub-Agent 协作权限与原生 Mode 映射</span>
+                    <span>Sub-Agent 协作权限、Mode 映射与模型策略</span>
                   </div>
                   {!isCreating && (
                     <button
@@ -635,7 +692,7 @@ export const AgentsConfigModal: React.FC = () => {
                       className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-medium text-indigo-600 transition-colors hover:bg-indigo-500/20 disabled:opacity-50 dark:text-indigo-300"
                     >
                       <IconRefresh size={11} className={probingModes ? "animate-spin" : ""} />
-                      <span>{probingModes ? "探测中..." : "探测可用 Mode"}</span>
+                      <span>{probingModes ? "探测中..." : "探测 Mode 与模型"}</span>
                     </button>
                   )}
                 </div>
@@ -727,6 +784,90 @@ export const AgentsConfigModal: React.FC = () => {
                   </button>
                 </div>
 
+                {/* Sub-Agent Model Whitelist & Default Model */}
+                <div className="space-y-2 border-t border-[var(--border-subtle)] pt-2.5">
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                        Sub-Agent 默认模型 (defaultModel)
+                      </label>
+                      <input
+                        type="text"
+                        value={subDefaultModel}
+                        onChange={(e) => setSubDefaultModel(e.target.value)}
+                        placeholder="留空则跟随 Agent 自身默认模型"
+                        className="hmux-input w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <div className="mb-1 flex items-center justify-between">
+                        <label className="text-[11px] font-medium text-[var(--text-secondary)]">
+                          Sub-Agent 可用模型白名单 (allowedModels)
+                        </label>
+                        {(subDefaultModel.trim() || parsedAllowedModels.length > 0) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSubDefaultModel("");
+                              setSubAllowedModelsText("");
+                            }}
+                            className="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                          >
+                            清空模型策略
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        type="text"
+                        value={subAllowedModelsText}
+                        onChange={(e) => setSubAllowedModelsText(e.target.value)}
+                        placeholder="逗号分隔，如 claude-sonnet-4, gpt-5-codex (留空不限制)"
+                        className="hmux-input w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs"
+                      />
+                    </div>
+                  </div>
+                  {parsedAllowedModels.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                      <span className="text-[var(--text-muted)]">已设白名单:</span>
+                      {parsedAllowedModels.map((m) => {
+                        const isDef = subDefaultModel.trim().toLowerCase() === m.toLowerCase();
+                        return (
+                          <span
+                            key={m}
+                            className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono ${
+                              isDef
+                                ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
+                                : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setSubDefaultModel(m)}
+                              title="点击设为 Sub-Agent 默认模型"
+                              className="hover:underline"
+                            >
+                              {m}
+                              {isDef ? " (默认)" : ""}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSubAllowedModelsText(
+                                  parsedAllowedModels.filter((x) => x !== m).join(", ")
+                                )
+                              }
+                              title="从白名单移除"
+                              className="text-[var(--text-muted)] hover:text-rose-500"
+                            >
+                              ×
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
                 {probeError && (
                   <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-500">
                     探测失败: {probeError}
@@ -734,9 +875,9 @@ export const AgentsConfigModal: React.FC = () => {
                 )}
 
                 {probeResult && (
-                  <div className="space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 text-[11px]">
+                  <div className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 text-[11px]">
                     <div className="font-medium text-[var(--text-secondary)]">
-                      探测结果 (点击填入只读 / 读写映射):
+                      探测结果 (点击填入只读 / 读写映射与 Sub-Agent 模型策略):
                     </div>
                     {probeResult.session_modes?.available_modes?.length ? (
                       <div className="flex flex-wrap gap-1.5">
@@ -769,6 +910,70 @@ export const AgentsConfigModal: React.FC = () => {
                     ) : (
                       <div className="text-[var(--text-muted)]">
                         该 Agent 未在 ACP Session 初始化中返回 `modes` 列表；Sub-Agent 将自动回退标准权限审批流。
+                      </div>
+                    )}
+
+                    {probedModels.length > 0 && (
+                      <div className="space-y-1 border-t border-[var(--border-subtle)] pt-2">
+                        <div className="text-[10px] font-medium text-[var(--text-secondary)]">
+                          可用模型 ({probedModels.length} 项):
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {probedModels.map((m) => {
+                            const inWhitelist = parsedAllowedModels.some(
+                              (w) => w.toLowerCase() === m.value.toLowerCase()
+                            );
+                            const isDefault =
+                              subDefaultModel.trim().toLowerCase() === m.value.toLowerCase();
+                            return (
+                              <div
+                                key={m.value}
+                                className="inline-flex items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-panel)] px-2 py-0.5"
+                                title={m.description ?? m.name}
+                              >
+                                <span className="font-mono font-semibold text-[var(--text-primary)]">
+                                  {m.value}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSubDefaultModel(m.value);
+                                    if (parsedAllowedModels.length > 0 && !inWhitelist) {
+                                      setSubAllowedModelsText(
+                                        [...parsedAllowedModels, m.value].join(", ")
+                                      );
+                                    }
+                                  }}
+                                  className={`rounded px-1 text-[10px] ${
+                                    isDefault
+                                      ? "bg-indigo-600 text-white"
+                                      : "bg-indigo-500/15 text-indigo-600 hover:bg-indigo-500/25 dark:text-indigo-300"
+                                  }`}
+                                >
+                                  {isDefault ? "默认" : "设为默认"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next = inWhitelist
+                                      ? parsedAllowedModels.filter(
+                                          (w) => w.toLowerCase() !== m.value.toLowerCase()
+                                        )
+                                      : [...parsedAllowedModels, m.value];
+                                    setSubAllowedModelsText(next.join(", "));
+                                  }}
+                                  className={`rounded px-1 text-[10px] ${
+                                    inWhitelist
+                                      ? "bg-emerald-600 text-white"
+                                      : "bg-emerald-500/15 text-emerald-600 hover:bg-emerald-500/25 dark:text-emerald-300"
+                                  }`}
+                                >
+                                  {inWhitelist ? "✓ 白名单" : "+ 白名单"}
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
                       </div>
                     )}
                   </div>

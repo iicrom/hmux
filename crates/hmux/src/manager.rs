@@ -5,7 +5,7 @@ use crate::acp::client::{
 };
 use crate::acp::process::{AgentProcessSpec, terminate_process_tree};
 use crate::config::{
-    AgentDefinition, CollaborationConfig, HubConfig, is_antigravity_agent,
+    AgentDefinition, CollaborationConfig, HubConfig, SubAgentModelConfig, is_antigravity_agent,
     is_mode_within_ceiling, load_project_collaboration, normalize_sub_agent_mode,
     save_global_config,
 };
@@ -56,6 +56,76 @@ struct PendingElicitation {
     tx: oneshot::Sender<CreateElicitationResponse>,
 }
 
+fn is_model_config_option(opt: &SessionConfigOption) -> bool {
+    opt.category == Some(SessionConfigOptionCategory::Model)
+        || opt.id.to_string().eq_ignore_ascii_case("model")
+}
+
+fn find_model_config_option(options: &[SessionConfigOption]) -> Option<(String, String, Vec<String>)> {
+    let opt = options.iter().find(|o| is_model_config_option(o))?;
+    let SessionConfigKind::Select(sel) = &opt.kind else {
+        return None;
+    };
+    let mut vals = Vec::new();
+    match &sel.options {
+        SessionConfigSelectOptions::Ungrouped(items) => {
+            vals.extend(items.iter().map(|i| i.value.to_string()));
+        }
+        SessionConfigSelectOptions::Grouped(groups) => {
+            for g in groups {
+                vals.extend(g.options.iter().map(|i| i.value.to_string()));
+            }
+        }
+        _ => {}
+    }
+    Some((opt.id.to_string(), sel.current_value.to_string(), vals))
+}
+
+fn current_model_from_options(options: &[SessionConfigOption]) -> Option<String> {
+    find_model_config_option(options)
+        .map(|(_, cur, _)| cur)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn filter_config_options_for_allowed_models(
+    options: &[SessionConfigOption],
+    allowed_models: Option<&[String]>,
+) -> Vec<SessionConfigOption> {
+    let Some(wl) = allowed_models else {
+        return options.to_vec();
+    };
+    options
+        .iter()
+        .map(|opt| {
+            let mut cloned = opt.clone();
+            if is_model_config_option(&cloned)
+                && let SessionConfigKind::Select(sel) = &mut cloned.kind
+            {
+                match &mut sel.options {
+                    SessionConfigSelectOptions::Ungrouped(items) => {
+                        items.retain(|item| {
+                            let val = item.value.to_string();
+                            wl.iter().any(|allowed| allowed.eq_ignore_ascii_case(&val))
+                        });
+                    }
+                    SessionConfigSelectOptions::Grouped(groups) => {
+                        for g in groups.iter_mut() {
+                            g.options.retain(|item| {
+                                let val = item.value.to_string();
+                                wl.iter().any(|allowed| allowed.eq_ignore_ascii_case(&val))
+                            });
+                        }
+                        groups.retain(|g| !g.options.is_empty());
+                    }
+                    _ => {}
+                }
+            }
+            cloned
+        })
+        .collect()
+}
+
 struct SessionNode {
     tab_id: String,
     parent_tab_id: Option<String>,
@@ -72,8 +142,11 @@ struct SessionNode {
     call_stack: Vec<String>,
     session_token: String,
     collaboration: CollaborationConfig,
+    mcp_injected: bool,
     sub_agent_mode: Option<String>,
     applied_session_mode: Option<String>,
+    sub_agent_model_policy: Option<SubAgentModelConfig>,
+    applied_model: Option<String>,
     session_modes: Option<SessionModesSnapshot>,
     status: TabStatus,
     pre_wait_status: Option<TabStatus>,
@@ -92,6 +165,18 @@ struct SessionNode {
 }
 
 impl SessionNode {
+    fn visible_config_options(&self) -> Vec<SessionConfigOption> {
+        if self.depth > 0 {
+            let allowed = self
+                .sub_agent_model_policy
+                .as_ref()
+                .and_then(|p| p.allowed_models.as_deref());
+            filter_config_options_for_allowed_models(&self.config_options, allowed)
+        } else {
+            self.config_options.clone()
+        }
+    }
+
     fn snapshot(&self) -> SessionSnapshot {
         SessionSnapshot {
             tab_id: self.tab_id.clone(),
@@ -109,8 +194,11 @@ impl SessionNode {
             max_depth: self.collaboration.max_depth,
             call_stack: self.call_stack.clone(),
             collaboration_enabled: self.collaboration.enabled,
+            mcp_injected: self.mcp_injected,
+            collaboration: Some(self.collaboration.clone()),
             sub_agent_mode: self.sub_agent_mode.clone(),
             applied_session_mode: self.applied_session_mode.clone(),
+            applied_model: self.applied_model.clone(),
             session_modes: self.session_modes.clone(),
             status: self.status,
             error_message: self.error_message.clone(),
@@ -119,7 +207,7 @@ impl SessionNode {
             context_window: self.context_window,
             session_cost: self.session_cost.clone(),
             token_usage: self.token_usage.clone(),
-            config_options: self.config_options.clone(),
+            config_options: self.visible_config_options(),
             available_commands: self.available_commands.clone(),
         }
     }
@@ -135,6 +223,7 @@ struct SubAgentRecord {
     prompt_preview: String,
     sub_agent_mode: String,
     applied_session_mode: Option<String>,
+    applied_model: Option<String>,
     depth: u8,
     status: TabStatus,
     process_alive: bool,
@@ -161,6 +250,7 @@ impl SubAgentRecord {
             prompt_preview: self.prompt_preview.clone(),
             sub_agent_mode: self.sub_agent_mode.clone(),
             applied_session_mode: self.applied_session_mode.clone(),
+            applied_model: self.applied_model.clone(),
             depth: self.depth,
             status: self.status,
             process_alive: self.process_alive,
@@ -303,6 +393,9 @@ impl SessionManager {
             };
             if let Some(node) = self.sessions.read().await.get(sub_session_id) {
                 rec.applied_session_mode = node.applied_session_mode.clone();
+                if node.applied_model.is_some() {
+                    rec.applied_model = node.applied_model.clone();
+                }
                 if let Some(u) = &node.token_usage {
                     rec.token_usage = Some(u.clone());
                 }
@@ -335,6 +428,9 @@ impl SessionManager {
                 if let Some(node) = sessions.get_mut(&tab_id) {
                     node.acp_session_id = Some(acp_session_id);
                     node.config_options = config_options;
+                    if let Some(m) = current_model_from_options(&node.config_options) {
+                        node.applied_model = Some(m);
+                    }
                     node.session_modes = session_modes;
                     node.origin = origin;
                     node.session_capabilities = capabilities;
@@ -360,7 +456,11 @@ impl SessionManager {
                     session_capabilities,
                     session_modes,
                     applied_session_mode,
+                    applied_model,
+                    collaboration_enabled,
+                    mcp_injected,
                     max_depth,
+                    collaboration,
                     context_used,
                     context_window,
                     token_usage,
@@ -394,11 +494,15 @@ impl SessionManager {
                             node.session_capabilities.clone(),
                             node.session_modes.clone(),
                             node.applied_session_mode.clone(),
+                            node.applied_model.clone(),
+                            node.collaboration.enabled,
+                            node.mcp_injected,
                             node.collaboration.max_depth,
+                            node.collaboration.clone(),
                             node.context_used,
                             node.context_window,
                             node.token_usage.clone(),
-                            node.config_options.clone(),
+                            node.visible_config_options(),
                             node.available_commands.clone(),
                         )
                     } else {
@@ -418,7 +522,11 @@ impl SessionManager {
                         "session_capabilities": session_capabilities,
                         "session_modes": session_modes,
                         "applied_session_mode": applied_session_mode,
+                        "applied_model": applied_model,
+                        "collaboration_enabled": collaboration_enabled,
+                        "mcp_injected": mcp_injected,
                         "max_depth": max_depth,
+                        "collaboration": collaboration,
                         "error_message": error,
                         "stop_reason": stop_reason,
                         "context_used": context_used,
@@ -458,15 +566,21 @@ impl SessionManager {
                     self.emit_sub_agent_updated(&tab_id).await;
                 }
             }
-            ManagerCallbackMsg::SessionUpdate { tab_id, raw_json } => {
-                let parent_tab_id = {
+            ManagerCallbackMsg::SessionUpdate {
+                tab_id,
+                mut raw_json,
+            } => {
+                let (parent_tab_id, model_changed_sub) = {
                     let mut sessions = self.sessions.write().await;
                     if let Some(node) = sessions.get_mut(&tab_id) {
                         node.last_active_ms = now_millis();
-                        if let Some(update) = raw_json.get("update") {
-                            let update_kind =
-                                update.get("sessionUpdate").and_then(|v| v.as_str());
-                            if update_kind == Some("usage_update") {
+                        let mut model_changed_sub = false;
+                        if let Some(update) = raw_json.get_mut("update") {
+                            let update_kind = update
+                                .get("sessionUpdate")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            if update_kind.as_deref() == Some("usage_update") {
                                 if let Some(used) = update.get("used").and_then(|v| v.as_u64()) {
                                     node.context_used = Some(used);
                                 }
@@ -481,15 +595,36 @@ impl SessionManager {
                                 {
                                     node.session_cost = Some(cost);
                                 }
-                            } else if update_kind == Some("config_option_update")
+                            } else if update_kind.as_deref() == Some("config_option_update")
                                 && let Some(opts_val) = update.get("configOptions")
                                 && let Ok(opts) = serde_json::from_value::<Vec<SessionConfigOption>>(
                                     opts_val.clone(),
                                 )
                             {
                                 node.config_options = opts;
-                            } else if update_kind == Some("current_mode_update")
-                                && let Some(mode_id) = update.get("currentModeId").and_then(|v| v.as_str())
+                                if let Some(m) = current_model_from_options(&node.config_options) {
+                                    if node.applied_model.as_deref() != Some(m.as_str())
+                                        && node.depth > 0
+                                    {
+                                        model_changed_sub = true;
+                                    }
+                                    node.applied_model = Some(m);
+                                }
+                                if node.depth > 0
+                                    && node
+                                        .sub_agent_model_policy
+                                        .as_ref()
+                                        .and_then(|p| p.allowed_models.as_ref())
+                                        .is_some()
+                                    && let Some(obj) = update.as_object_mut()
+                                    && let Ok(filtered_val) =
+                                        serde_json::to_value(node.visible_config_options())
+                                {
+                                    obj.insert("configOptions".to_string(), filtered_val);
+                                }
+                            } else if update_kind.as_deref() == Some("current_mode_update")
+                                && let Some(mode_id) =
+                                    update.get("currentModeId").and_then(|v| v.as_str())
                             {
                                 if let Some(modes) = node.session_modes.as_mut() {
                                     modes.current_mode_id = mode_id.to_string();
@@ -497,14 +632,14 @@ impl SessionManager {
                                 if node.depth > 0 {
                                     node.applied_session_mode = Some(mode_id.to_string());
                                 }
-                            } else if update_kind == Some("available_commands_update")
+                            } else if update_kind.as_deref() == Some("available_commands_update")
                                 && let Some(cmds_val) = update.get("availableCommands")
                                 && let Ok(cmds) = serde_json::from_value::<Vec<AvailableCommand>>(
                                     cmds_val.clone(),
                                 )
                             {
                                 node.available_commands = cmds;
-                            } else if update_kind == Some("session_info_update") {
+                            } else if update_kind.as_deref() == Some("session_info_update") {
                                 if let Some(title_val) = update.get("title") {
                                     if title_val.is_null() {
                                         node.title = None;
@@ -526,18 +661,21 @@ impl SessionManager {
                                 }
                             }
                         }
-                        node.parent_tab_id.clone()
+                        (node.parent_tab_id.clone(), model_changed_sub)
                     } else {
-                        None
+                        (None, false)
                     }
                 };
                 self.emit_event(WsEnvelope::new(
                     WsEventType::SessionUpdate,
-                    tab_id,
+                    tab_id.clone(),
                     parent_tab_id,
                     raw_json,
                 ))
                 .await;
+                if model_changed_sub {
+                    self.emit_sub_agent_updated(&tab_id).await;
+                }
             }
             ManagerCallbackMsg::Stderr { tab_id, line } => {
                 let parent_tab_id = self
@@ -1229,6 +1367,7 @@ impl SessionManager {
             vec![],
             collaboration,
             None,
+            None,
         )
         .await
     }
@@ -1270,6 +1409,7 @@ impl SessionManager {
             vec![],
             collaboration,
             None,
+            None,
         )
         .await
     }
@@ -1287,6 +1427,7 @@ impl SessionManager {
         parent_call_stack: Vec<String>,
         collaboration: CollaborationConfig,
         sub_agent_mode: Option<String>,
+        sub_agent_model_policy: Option<SubAgentModelConfig>,
     ) -> Result<SessionSnapshot> {
         let agent = {
             let cfg = self.config.read().await;
@@ -1358,6 +1499,9 @@ impl SessionManager {
             manager: Arc::clone(self),
         });
 
+        let mcp_injected =
+            launch_params.collaboration_enabled && launch_params.depth < launch_params.max_depth;
+
         // Step 1: Synchronously spawn the process so missing binaries fail immediately (<1ms)
         // and `pid`, `child`, `cmd_tx`, `close_notify` are owned by `SessionNode` from the start.
         let handle = start_acp_session(launch_params, callbacks).await?;
@@ -1380,8 +1524,11 @@ impl SessionManager {
             call_stack,
             session_token: session_token.clone(),
             collaboration,
+            mcp_injected,
             sub_agent_mode,
             applied_session_mode: None,
+            sub_agent_model_policy,
+            applied_model: None,
             session_modes: None,
             status: TabStatus::Starting,
             pre_wait_status: None,
@@ -1451,6 +1598,9 @@ impl SessionManager {
                         .context("Session disappeared during startup")?;
                     node.acp_session_id = Some(acp_session_id);
                     node.config_options = config_options;
+                    if let Some(m) = current_model_from_options(&node.config_options) {
+                        node.applied_model = Some(m);
+                    }
                     node.session_modes = session_modes;
                     node.origin = origin;
                     node.session_capabilities = capabilities;
@@ -1491,6 +1641,9 @@ impl SessionManager {
                             if let Some(node) = sessions.get_mut(&tab_bg) {
                                 node.acp_session_id = Some(acp_session_id);
                                 node.config_options = config_options;
+                                if let Some(m) = current_model_from_options(&node.config_options) {
+                                    node.applied_model = Some(m);
+                                }
                                 node.session_modes = session_modes;
                                 node.origin = origin;
                                 node.session_capabilities = capabilities;
@@ -1617,9 +1770,9 @@ impl SessionManager {
         &self,
         tab_id: &str,
         config_id: String,
-        value: SessionConfigOptionValue,
+        mut value: SessionConfigOptionValue,
     ) -> Result<Vec<SessionConfigOption>> {
-        let cmd_tx = {
+        let (cmd_tx, is_model_req, requested_model_val) = {
             let sessions = self.sessions.read().await;
             let node = sessions
                 .get(tab_id)
@@ -1627,9 +1780,39 @@ impl SessionManager {
             if node.status == TabStatus::Closed || node.status == TabStatus::Error {
                 bail!("Session '{tab_id}' is not active ({:?})", node.status);
             }
-            node.cmd_tx
+            let is_model_req = config_id.eq_ignore_ascii_case("model")
+                || node
+                    .config_options
+                    .iter()
+                    .any(|o| o.id.to_string() == config_id && is_model_config_option(o));
+            let mut req_model_val = value.as_value_id().map(|v| v.to_string());
+            if is_model_req
+                && node.depth > 0
+                && let Some(policy) = &node.sub_agent_model_policy
+            {
+                let raw_val = req_model_val
+                    .as_deref()
+                    .context("Sub-agent model value must be a string")?;
+                let canonical = policy
+                    .resolve_allowed_entry(raw_val)
+                    .map_err(|err| anyhow::anyhow!("Sub-agent model rejected: {err}"))?;
+                let resolved_val = find_model_config_option(&node.config_options)
+                    .and_then(|(_, _, avail)| {
+                        avail
+                            .iter()
+                            .find(|v| v.as_str() == canonical)
+                            .or_else(|| avail.iter().find(|v| v.eq_ignore_ascii_case(&canonical)))
+                            .cloned()
+                    })
+                    .unwrap_or(canonical);
+                req_model_val = Some(resolved_val.clone());
+                value = SessionConfigOptionValue::value_id(resolved_val);
+            }
+            let tx = node
+                .cmd_tx
                 .clone()
-                .context("Session command channel not ready")?
+                .context("Session command channel not ready")?;
+            (tx, is_model_req, req_model_val)
         };
 
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -1648,10 +1831,17 @@ impl SessionManager {
             .map_err(|_| anyhow::anyhow!("Session '{tab_id}' closed before updating config"))?
             .map_err(|err_msg| anyhow::anyhow!("{err_msg}"))?;
 
-        let parent_tab_id = {
+        let (parent_tab_id, visible_options, is_sub) = {
             let mut sessions = self.sessions.write().await;
             if let Some(node) = sessions.get_mut(tab_id) {
                 node.config_options = updated.clone();
+                if let Some(m) = current_model_from_options(&node.config_options) {
+                    node.applied_model = Some(m);
+                } else if is_model_req
+                    && let Some(req_m) = requested_model_val
+                {
+                    node.applied_model = Some(req_m);
+                }
                 node.last_active_ms = now_millis();
                 if node.depth > 0
                     && let Some(mode_val) = updated.iter().find_map(|opt| {
@@ -1669,9 +1859,13 @@ impl SessionManager {
                 {
                     node.applied_session_mode = Some(mode_val);
                 }
-                node.parent_tab_id.clone()
+                (
+                    node.parent_tab_id.clone(),
+                    node.visible_config_options(),
+                    node.depth > 0,
+                )
             } else {
-                None
+                (None, updated, false)
             }
         };
 
@@ -1682,13 +1876,17 @@ impl SessionManager {
             json!({
                 "update": {
                     "sessionUpdate": "config_option_update",
-                    "configOptions": updated,
+                    "configOptions": visible_options.clone(),
                 }
             }),
         ))
         .await;
 
-        Ok(updated)
+        if is_sub {
+            self.emit_sub_agent_updated(tab_id).await;
+        }
+
+        Ok(visible_options)
     }
 
     /// Update the native ACP session mode (`session/set_mode`) or fallback `mode` config option.
@@ -1819,6 +2017,53 @@ impl SessionManager {
         }
 
         bail!("Agent does not support or advertise session mode '{trimmed}'")
+    }
+
+    pub async fn update_session_collaboration(
+        &self,
+        tab_id: &str,
+        mut next: CollaborationConfig,
+    ) -> Result<SessionSnapshot> {
+        next.sanitize_and_clamp()?;
+        let (parent_tab_id, snapshot) = {
+            let mut sessions = self.sessions.write().await;
+            let node = sessions
+                .get_mut(tab_id)
+                .with_context(|| format!("Session '{tab_id}' not found"))?;
+            if node.status == TabStatus::Closed || node.status == TabStatus::Error {
+                bail!(
+                    "Session '{tab_id}' is not active (status={:?})",
+                    node.status
+                );
+            }
+            if node.depth > 0 {
+                bail!("Sub-agent sessions cannot modify collaboration policy");
+            }
+            if !node.mcp_injected && next.enabled {
+                bail!(
+                    "Cannot enable Sub-Agent collaboration on an existing session started without Loopback MCP injection; save to project config and start a new session instead"
+                );
+            }
+            node.collaboration = next;
+            node.last_active_ms = now_millis();
+            (node.parent_tab_id.clone(), node.snapshot())
+        };
+
+        self.emit_event(WsEnvelope::new(
+            WsEventType::SessionStatus,
+            tab_id.to_string(),
+            parent_tab_id,
+            json!({
+                "status": snapshot.status,
+                "collaboration_enabled": snapshot.collaboration_enabled,
+                "mcp_injected": snapshot.mcp_injected,
+                "max_depth": snapshot.max_depth,
+                "collaboration": snapshot.collaboration,
+            }),
+        ))
+        .await;
+
+        Ok(snapshot)
     }
 
     async fn try_apply_sub_agent_mode(&self, tab_id: &str, target_mode_id: &str) -> Option<String> {
@@ -2409,17 +2654,175 @@ impl SessionManager {
         let allowed = collaboration.allowed_agents_for(&agent_id, &cfg.agents, &call_stack);
         Ok(allowed
             .into_iter()
-            .map(|a| InternalAgentSummary {
-                id: a.id.clone(),
-                name: a.name.clone(),
-                description: a.description.clone(),
-                max_mode: effective_max_mode.clone(),
-                configured_session_modes: crate::config::SubAgentModeMapping {
-                    read_only: collaboration.resolve_target_session_mode(a, "read-only"),
-                    read_write: collaboration.resolve_target_session_mode(a, "read-write"),
-                },
+            .filter_map(|a| {
+                let model_policy = collaboration.resolve_sub_agent_model_policy(a);
+                if model_policy
+                    .allowed_models
+                    .as_ref()
+                    .is_some_and(|wl| wl.is_empty())
+                {
+                    return None;
+                }
+                Some(InternalAgentSummary {
+                    id: a.id.clone(),
+                    name: a.name.clone(),
+                    description: a.description.clone(),
+                    max_mode: effective_max_mode.clone(),
+                    configured_session_modes: crate::config::SubAgentModeMapping {
+                        read_only: collaboration.resolve_target_session_mode(a, "read-only"),
+                        read_write: collaboration.resolve_target_session_mode(a, "read-write"),
+                    },
+                    default_model: model_policy.default_model,
+                    allowed_models: model_policy.allowed_models,
+                })
             })
             .collect())
+    }
+
+    async fn apply_sub_agent_model_policy(
+        &self,
+        child_tab_id: &str,
+        target_agent_id: &str,
+        is_new_child: bool,
+        requested_model: Option<&str>,
+        policy: &SubAgentModelConfig,
+    ) -> Result<Option<String>, (u16, String)> {
+        let (config_options, current_model) = {
+            let sessions = self.sessions.read().await;
+            let node = sessions.get(child_tab_id).ok_or((
+                500,
+                format!("Sub-agent session '{child_tab_id}' disappeared"),
+            ))?;
+            (
+                node.config_options.clone(),
+                current_model_from_options(&node.config_options).or_else(|| node.applied_model.clone()),
+            )
+        };
+
+        let target_model: Option<String> = if let Some(req_m) = requested_model {
+            Some(req_m.to_string())
+        } else if is_new_child && let Some(dm) = &policy.default_model {
+            Some(dm.clone())
+        } else if let Some(wl) = &policy.allowed_models {
+            let cur_allowed = current_model
+                .as_deref()
+                .is_some_and(|c| policy.resolve_allowed_entry(c).is_ok());
+            if cur_allowed {
+                None
+            } else {
+                Some(
+                    policy
+                        .default_model
+                        .clone()
+                        .unwrap_or_else(|| wl[0].clone()),
+                )
+            }
+        } else {
+            None
+        };
+
+        let Some(target_m) = target_model else {
+            return Ok(current_model);
+        };
+
+        if let Some((cfg_id, cur_val, avail_vals)) = find_model_config_option(&config_options) {
+            let resolved_val = if !avail_vals.is_empty() {
+                let matched = avail_vals
+                    .iter()
+                    .find(|v| v.as_str() == target_m)
+                    .or_else(|| avail_vals.iter().find(|v| v.eq_ignore_ascii_case(&target_m)))
+                    .cloned();
+                match matched {
+                    Some(m) => m,
+                    None => {
+                        if is_new_child {
+                            let _ = self
+                                .close_subtree_internal(child_tab_id, false, "model_rejected")
+                                .await;
+                        }
+                        return Err((
+                            400,
+                            format!(
+                                "Sub-agent '{}' does not support model '{}' (advertised: {})",
+                                target_agent_id,
+                                target_m,
+                                avail_vals.join(", ")
+                            ),
+                        ));
+                    }
+                }
+            } else {
+                target_m.clone()
+            };
+
+            if cur_val == resolved_val {
+                let mut sessions = self.sessions.write().await;
+                if let Some(node) = sessions.get_mut(child_tab_id) {
+                    node.applied_model = Some(resolved_val.clone());
+                }
+                return Ok(Some(resolved_val));
+            }
+
+            match self
+                .set_config_option(
+                    child_tab_id,
+                    cfg_id,
+                    SessionConfigOptionValue::value_id(resolved_val.clone()),
+                )
+                .await
+            {
+                Ok(updated) => {
+                    let applied = current_model_from_options(&updated).unwrap_or(resolved_val);
+                    return Ok(Some(applied));
+                }
+                Err(err) => {
+                    if is_new_child {
+                        let _ = self
+                            .close_subtree_internal(child_tab_id, false, "model_rejected")
+                            .await;
+                    }
+                    return Err((
+                        400,
+                        format!(
+                            "Failed to apply model '{}' on sub-agent '{}': {err}",
+                            target_m, target_agent_id
+                        ),
+                    ));
+                }
+            }
+        }
+
+        match self
+            .set_config_option(
+                child_tab_id,
+                "model".to_string(),
+                SessionConfigOptionValue::value_id(target_m.clone()),
+            )
+            .await
+        {
+            Ok(updated) => {
+                let applied = current_model_from_options(&updated).unwrap_or_else(|| target_m.clone());
+                let mut sessions = self.sessions.write().await;
+                if let Some(node) = sessions.get_mut(child_tab_id) {
+                    node.applied_model = Some(applied.clone());
+                }
+                Ok(Some(applied))
+            }
+            Err(err) => {
+                if is_new_child {
+                    let _ = self
+                        .close_subtree_internal(child_tab_id, false, "model_rejected")
+                        .await;
+                }
+                Err((
+                    400,
+                    format!(
+                        "Failed to apply model '{}' on sub-agent '{}': {err}",
+                        target_m, target_agent_id
+                    ),
+                ))
+            }
+        }
     }
 
     async fn spawn_or_reuse_and_start_turn(
@@ -2526,6 +2929,31 @@ impl SessionManager {
             target
         };
 
+        let model_policy = collaboration.resolve_sub_agent_model_policy(&target_agent);
+        if model_policy
+            .allowed_models
+            .as_ref()
+            .is_some_and(|wl| wl.is_empty())
+        {
+            return Err((
+                403,
+                format!(
+                    "No allowed models remain for sub-agent '{}' after applying model whitelist",
+                    req.agent_id
+                ),
+            ));
+        }
+
+        let requested_model = match req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_m) => {
+                let resolved = model_policy
+                    .resolve_allowed_entry(raw_m)
+                    .map_err(|msg| (403, format!("Sub-agent '{}': {msg}", req.agent_id)))?;
+                Some(resolved)
+            }
+            None => None,
+        };
+
         let effective_ceiling = if caller_sub_mode.as_deref() == Some("read-only") {
             "read-only".to_string()
         } else {
@@ -2627,12 +3055,19 @@ impl SessionManager {
                         }
                         m
                     }
-                    None => prev_mode.clone(),
+                    None => {
+                        if is_mode_within_ceiling(&prev_mode, &effective_ceiling) {
+                            prev_mode.clone()
+                        } else {
+                            effective_ceiling.clone()
+                        }
+                    }
                 };
                 let narrowed = prev_mode != "read-only" && next_mode == "read-only";
                 if narrowed {
                     child.sub_agent_mode = Some("read-only".to_string());
                 }
+                child.sub_agent_model_policy = Some(model_policy.clone());
                 child.last_active_ms = now_millis();
                 (
                     existing_id,
@@ -2684,6 +3119,7 @@ impl SessionManager {
                         parent_call_stack,
                         child_collab,
                         Some(logical_mode.clone()),
+                        Some(model_policy.clone()),
                     )
                     .await
                     .map_err(|e| {
@@ -2708,6 +3144,16 @@ impl SessionManager {
         } else {
             existing_applied_mode
         };
+
+        let applied_model = self
+            .apply_sub_agent_model_policy(
+                &child_tab_id,
+                &target_agent.id,
+                is_new_child,
+                requested_model.as_deref(),
+                &model_policy,
+            )
+            .await?;
 
         let effective_prompt =
             if (is_new_child || narrowed_existing) && logical_mode == "read-only" {
@@ -2741,6 +3187,7 @@ impl SessionManager {
                     prompt_preview: prompt_preview.clone(),
                     sub_agent_mode: logical_mode.clone(),
                     applied_session_mode: applied_session_mode.clone(),
+                    applied_model: applied_model.clone(),
                     depth: parent_depth + 1,
                     status: TabStatus::Running,
                     process_alive: true,
@@ -2761,6 +3208,7 @@ impl SessionManager {
             rec.prompt_preview = prompt_preview;
             rec.sub_agent_mode = logical_mode;
             rec.applied_session_mode = applied_session_mode;
+            rec.applied_model = applied_model;
             rec.status = TabStatus::Running;
             rec.process_alive = true;
             rec.turn_count += 1;
@@ -2882,13 +3330,17 @@ impl SessionManager {
                         }
 
                         let finish_ms = now_millis();
-                        let (applied_mode_now, usage_now) = {
+                        let (applied_mode_now, applied_model_now, usage_now) = {
                             let mut sessions = mgr.sessions.write().await;
                             if let Some(node) = sessions.get_mut(&child_for_task) {
                                 node.last_active_ms = finish_ms;
-                                (node.applied_session_mode.clone(), node.token_usage.clone())
+                                (
+                                    node.applied_session_mode.clone(),
+                                    node.applied_model.clone(),
+                                    node.token_usage.clone(),
+                                )
                             } else {
-                                (None, None)
+                                (None, None, None)
                             }
                         };
 
@@ -2906,6 +3358,7 @@ impl SessionManager {
                                         rec.stop_reason = Some(status_str.to_string());
                                         rec.error_message = None;
                                         rec.applied_session_mode = applied_mode_now.clone().or(rec.applied_session_mode.clone());
+                                        rec.applied_model = applied_model_now.clone().or(rec.applied_model.clone());
                                         if let Some(u) = &usage_now {
                                             rec.token_usage = Some(u.clone());
                                         }
@@ -2915,7 +3368,7 @@ impl SessionManager {
                                         rec.settled_unreported = true;
                                     }
                                 }
-                                Ok((status_str.to_string(), applied_mode_now, usage_now))
+                                Ok((status_str.to_string(), applied_mode_now, applied_model_now, usage_now))
                             }
                             Ok(Err(err_msg)) => {
                                 {
@@ -2967,12 +3420,13 @@ impl SessionManager {
 
                         if let Some(tx) = &opt_stream_tx {
                             match stream_outcome {
-                                Ok((status_str, applied_mode, token_usage)) => {
+                                Ok((status_str, applied_mode, applied_model, token_usage)) => {
                                     let _ = tx.send(InternalDelegateStreamItem::Result {
                                         sub_session_id: child_for_task,
                                         final_response,
                                         status: status_str,
                                         applied_session_mode: applied_mode,
+                                        applied_model,
                                         token_usage,
                                     });
                                 }
