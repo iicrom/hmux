@@ -962,6 +962,10 @@ pub enum AgentModalFocus {
     ReadWriteMode,
     SubDefaultModel,
     SubAllowedModels,
+    QuotaCommand,
+    QuotaArgs,
+    QuotaTimeout,
+    QuotaCacheTtl,
     EnvText,
 }
 
@@ -982,6 +986,14 @@ pub struct AgentsConfigModalState {
     pub read_write_mode: TextBuffer,
     pub sub_default_model: TextBuffer,
     pub sub_allowed_models: TextBuffer,
+    pub quota_command: TextBuffer,
+    pub quota_args: TextBuffer,
+    pub quota_timeout: TextBuffer,
+    pub quota_cache_ttl: TextBuffer,
+    pub quota_env: HashMap<String, String>,
+    pub testing_quota: bool,
+    pub quota_test_result: Option<crate::protocol::AgentQuotaSnapshot>,
+    pub quota_test_error: Option<String>,
     pub env_lines: TextBuffer,
     pub focus: AgentModalFocus,
     pub confirm_delete: bool,
@@ -1008,6 +1020,14 @@ impl AgentsConfigModalState {
             read_write_mode: TextBuffer::new(false),
             sub_default_model: TextBuffer::new(false),
             sub_allowed_models: TextBuffer::new(false),
+            quota_command: TextBuffer::new(false),
+            quota_args: TextBuffer::new(false),
+            quota_timeout: TextBuffer::with_text("10000", false),
+            quota_cache_ttl: TextBuffer::with_text("60", false),
+            quota_env: HashMap::new(),
+            testing_quota: false,
+            quota_test_result: None,
+            quota_test_error: None,
             env_lines: TextBuffer::new(true),
             focus: AgentModalFocus::List,
             confirm_delete: false,
@@ -1072,6 +1092,42 @@ impl AgentsConfigModalState {
                 .unwrap_or(&[])
                 .join(", "),
         );
+        if let Some(q) = &agent.quota {
+            self.quota_command.set_text(&q.command);
+            let q_args = q
+                .args
+                .iter()
+                .map(|a| {
+                    if a.chars().any(char::is_whitespace) {
+                        format!("\"{a}\"")
+                    } else {
+                        a.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            self.quota_args.set_text(q_args);
+            self.quota_timeout.set_text(
+                q.timeout_ms
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "10000".to_string()),
+            );
+            self.quota_cache_ttl.set_text(
+                q.cache_ttl_secs
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "60".to_string()),
+            );
+            self.quota_env = q.env.clone();
+        } else {
+            self.quota_command.clear();
+            self.quota_args.clear();
+            self.quota_timeout.set_text("10000");
+            self.quota_cache_ttl.set_text("60");
+            self.quota_env.clear();
+        }
+        self.testing_quota = false;
+        self.quota_test_result = None;
+        self.quota_test_error = None;
         let mut env_pairs: Vec<String> = agent
             .env
             .iter()
@@ -1099,6 +1155,14 @@ impl AgentsConfigModalState {
         self.read_write_mode.clear();
         self.sub_default_model.clear();
         self.sub_allowed_models.clear();
+        self.quota_command.clear();
+        self.quota_args.clear();
+        self.quota_timeout.set_text("10000");
+        self.quota_cache_ttl.set_text("60");
+        self.quota_env.clear();
+        self.testing_quota = false;
+        self.quota_test_result = None;
+        self.quota_test_error = None;
         self.env_lines.clear();
         self.confirm_delete = false;
         self.error = None;
@@ -1251,6 +1315,14 @@ impl SessionCollabModalState {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct QuotaOverviewModalState {
+    pub selected_idx: usize,
+    pub loading: bool,
+    pub refreshing_ids: HashSet<String>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum ActiveModal {
     None,
@@ -1259,6 +1331,7 @@ pub enum ActiveModal {
     DirectoryPicker(DirectoryPickerState),
     ApprovalCenter(ApprovalCenterState),
     AgentsConfig(AgentsConfigModalState),
+    QuotaOverview(QuotaOverviewModalState),
     ConfigSelect(ConfigSelectModalState),
     SessionCollab(SessionCollabModalState),
 }
@@ -1288,6 +1361,7 @@ pub struct TuiState {
     pub log_selected_idx: usize,
     pub log_tab_override: Option<String>,
     pub agents: Vec<AgentInfo>,
+    pub quotas_by_agent: HashMap<String, crate::protocol::AgentQuotaSnapshot>,
     pub sessions: HashMap<String, SessionSnapshot>,
     pub session_order: Vec<String>,
     pub active_tab_id: Option<String>,
@@ -1358,6 +1432,7 @@ impl TuiState {
             log_selected_idx: 0,
             log_tab_override: None,
             agents: Vec::new(),
+            quotas_by_agent: HashMap::new(),
             sessions: HashMap::new(),
             session_order: Vec::new(),
             active_tab_id: None,
@@ -2420,6 +2495,13 @@ impl TuiState {
                 self.pending_elicitations.remove(&tab_id);
                 self.active_url_elicitations.remove(&tab_id);
                 self.sync_pane_elicitation_forms();
+            }
+            WsEventType::AgentQuotaUpdated => {
+                if let Ok(snap) =
+                    serde_json::from_value::<crate::protocol::AgentQuotaSnapshot>(envelope.payload)
+                {
+                    self.quotas_by_agent.insert(snap.agent_id.clone(), snap);
+                }
             }
         }
     }

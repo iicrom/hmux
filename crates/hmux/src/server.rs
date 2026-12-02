@@ -10,7 +10,8 @@ use crate::protocol::{
     InternalDelegateRequest, InternalDelegateStreamItem, InternalWaitSubAgentsRequest,
     LoadHistoricalSessionRequest, PermissionDecisionRequest, ProbeAgentModesRequest,
     ProjectCheckResponse, SaveProjectCollaborationRequest, SendPromptRequest, ServerInfoResponse,
-    SetConfigOptionRequest, SetSessionModePayload, UpdateSessionCollaborationRequest, now_millis,
+    SetConfigOptionRequest, SetSessionModePayload, TestAgentQuotaRequest,
+    UpdateSessionCollaborationRequest, now_millis,
 };
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket};
@@ -70,7 +71,10 @@ pub fn build_router_with_control(
         .route("/api/server/info", get(get_server_info))
         .route("/api/server/shutdown", post(shutdown_server))
         .route("/api/agents", get(list_agents).post(create_agent))
+        .route("/api/agents/quotas", get(list_agent_quotas))
+        .route("/api/agents/quota/test", post(test_agent_quota))
         .route("/api/agents/{agent_id}", put(update_agent).delete(delete_agent))
+        .route("/api/agents/{agent_id}/quota", get(get_agent_quota))
         .route("/api/agents/{agent_id}/probe-modes", post(probe_agent_modes))
         .route("/api/agents/{agent_id}/history", get(list_agent_history))
         .route(
@@ -213,6 +217,10 @@ async fn shutdown_server(
 
 fn agent_to_json(a: &AgentDefinition) -> Value {
     let resolved = resolve_executable_in_path(&a.command);
+    let quota_command_installed = a
+        .quota
+        .as_ref()
+        .is_some_and(|q| resolve_executable_in_path(&q.command).is_some());
     json!({
         "id": a.id,
         "name": a.name,
@@ -225,6 +233,9 @@ fn agent_to_json(a: &AgentDefinition) -> Value {
         "is_antigravity": is_antigravity_agent(&a.id, &a.command),
         "sub_agent_modes": a.sub_agent_modes,
         "sub_agent_models": a.sub_agent_models,
+        "quota": a.quota,
+        "quota_configured": a.quota.is_some(),
+        "quota_command_installed": quota_command_installed,
         "installed": resolved.is_some(),
         "resolved_path": resolved.map(|p| p.display().to_string()),
     })
@@ -252,6 +263,7 @@ async fn create_agent(
         .sub_agent_modes
         .unwrap_or_else(|| default_sub_agent_modes_for(&req.id, &req.command));
     let sub_agent_models = req.sub_agent_models.unwrap_or_default();
+    let quota = req.quota.flatten();
     let def = AgentDefinition {
         id: req.id,
         name: req.name,
@@ -263,6 +275,7 @@ async fn create_agent(
         allow_as_sub_agent,
         sub_agent_modes,
         sub_agent_models,
+        quota,
     };
     match state.manager.add_agent(def).await {
         Ok(created) => Ok((StatusCode::CREATED, Json(agent_to_json(&created)))),
@@ -296,6 +309,10 @@ async fn update_agent(
         .sub_agent_models
         .or_else(|| existing.as_ref().map(|e| e.sub_agent_models.clone()))
         .unwrap_or_default();
+    let quota = match req.quota {
+        Some(explicit) => explicit,
+        None => existing.as_ref().and_then(|e| e.quota.clone()),
+    };
     let def = AgentDefinition {
         id: agent_id.clone(),
         name: req.name,
@@ -307,6 +324,7 @@ async fn update_agent(
         allow_as_sub_agent,
         sub_agent_modes,
         sub_agent_models,
+        quota,
     };
     match state.manager.update_agent(&agent_id, def).await {
         Ok(updated) => Ok(Json(agent_to_json(&updated))),
@@ -319,6 +337,62 @@ async fn update_agent(
             };
             Err(json_error(status, msg))
         }
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct QuotaQueryParams {
+    #[serde(default)]
+    refresh: bool,
+    #[serde(default = "default_true")]
+    include_unconfigured: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn list_agent_quotas(
+    State(state): State<AppState>,
+    Query(params): Query<QuotaQueryParams>,
+) -> Json<Value> {
+    let resp = state
+        .manager
+        .query_all_agent_quotas(params.refresh, params.include_unconfigured)
+        .await;
+    Json(serde_json::to_value(resp).unwrap_or(Value::Null))
+}
+
+async fn get_agent_quota(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+    Query(params): Query<QuotaQueryParams>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state
+        .manager
+        .query_agent_quota(&agent_id, params.refresh)
+        .await
+    {
+        Ok(snap) => Ok(Json(serde_json::to_value(snap).unwrap_or(Value::Null))),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("Unknown agent") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            Err(json_error(status, msg))
+        }
+    }
+}
+
+async fn test_agent_quota(
+    State(state): State<AppState>,
+    Json(req): Json<TestAgentQuotaRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state.manager.test_agent_quota_draft(req).await {
+        Ok(snap) => Ok(Json(serde_json::to_value(snap).unwrap_or(Value::Null))),
+        Err(err) => Err(json_error(StatusCode::BAD_REQUEST, err.to_string())),
     }
 }
 
@@ -1089,12 +1163,26 @@ fn map_internal_err<T>(res: Result<T, (u16, String)>) -> Result<T, (StatusCode, 
     })
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct InternalAgentsQuery {
+    #[serde(default)]
+    include_quota: bool,
+    #[serde(default)]
+    refresh_quota: bool,
+}
+
 async fn internal_mcp_agents(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(params): Query<InternalAgentsQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let token = extract_hub_token(&headers)?;
-    let agents = map_internal_err(state.manager.internal_list_agents(token).await)?;
+    let agents = map_internal_err(
+        state
+            .manager
+            .internal_list_agents(token, params.include_quota, params.refresh_quota)
+            .await,
+    )?;
     Ok(Json(serde_json::to_value(agents).unwrap_or_else(|_| json!([]))))
 }
 

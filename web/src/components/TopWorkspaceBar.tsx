@@ -10,6 +10,7 @@ import {
 import {
   IconBell,
   IconColumns,
+  IconGauge,
   IconHistory,
   IconMonitor,
   IconMoon,
@@ -32,6 +33,8 @@ interface TopBarSlice {
   themeMode: HubState["themeMode"];
   resolvedTheme: HubState["resolvedTheme"];
   agentsModalOpen: boolean;
+  quotaModalOpen: boolean;
+  quotaAlertLevel: "none" | "warning" | "exhausted";
   agentCount: number;
   rootCount: number;
   subCount: number;
@@ -53,6 +56,16 @@ const selectTopBar = (s: HubState): TopBarSlice => {
   }
   const pendingTotal =
     selectAllPendingPermissions(s).length + selectAllPendingElicitations(s).length;
+  let quotaAlertLevel: "none" | "warning" | "exhausted" = "none";
+  for (const snap of Object.values(s.quotasByAgent)) {
+    if (snap.status === "exhausted") {
+      quotaAlertLevel = "exhausted";
+      break;
+    }
+    if (snap.status === "warning" || snap.status === "auth_required") {
+      quotaAlertLevel = "warning";
+    }
+  }
   return {
     wsConnected: s.wsConnected,
     splitMode: s.splitMode,
@@ -62,6 +75,8 @@ const selectTopBar = (s: HubState): TopBarSlice => {
     themeMode: s.themeMode,
     resolvedTheme: s.resolvedTheme,
     agentsModalOpen: s.agentsModalOpen,
+    quotaModalOpen: s.quotaModalOpen,
+    quotaAlertLevel,
     agentCount: s.agents.length,
     rootCount,
     subCount,
@@ -79,6 +94,7 @@ const TopWorkspaceBarInner: React.FC = () => {
     swapPanes,
     setNewModalOpen,
     setAgentsModalOpen,
+    setQuotaModalOpen,
     setApprovalCenterOpen,
     setCommandPaletteOpen,
     setDrawerOpen,
@@ -244,6 +260,28 @@ const TopWorkspaceBarInner: React.FC = () => {
         >
           <IconTerminal size={14} />
           <span className="hidden xl:inline">日志</span>
+        </button>
+
+        {/* Quota Overview Button */}
+        <button
+          type="button"
+          onClick={() => setQuotaModalOpen(true)}
+          className={`relative flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+            bar.quotaModalOpen
+              ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
+              : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+          }`}
+          title="查看全局 Agent 额度总览 (Alt+Q)"
+        >
+          <IconGauge size={14} />
+          <span className="hidden lg:inline">额度</span>
+          {bar.quotaAlertLevel !== "none" && (
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                bar.quotaAlertLevel === "exhausted" ? "bg-rose-500" : "bg-amber-500"
+              }`}
+            />
+          )}
         </button>
 
         {/* Agents Config Menu Button */}

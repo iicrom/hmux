@@ -132,6 +132,28 @@ pub fn render_top_bar(frame: &mut Frame, area: Rect, state: &TuiState, hits: &mu
             .bg(state.theme.bg_surface),
         HitTarget::TopAgentsConfig,
     ));
+    let has_exhausted = state
+        .quotas_by_agent
+        .values()
+        .any(|q| q.status == crate::protocol::QuotaStatus::Exhausted);
+    let has_warn = state.quotas_by_agent.values().any(|q| {
+        matches!(
+            q.status,
+            crate::protocol::QuotaStatus::Warning | crate::protocol::QuotaStatus::AuthRequired
+        )
+    });
+    let (quota_lbl, quota_fg) = if has_exhausted {
+        (" 额度! ".to_string(), state.theme.status_error)
+    } else if has_warn {
+        (" 额度· ".to_string(), state.theme.status_warn)
+    } else {
+        (" 额度 ".to_string(), state.theme.text_secondary)
+    };
+    right_buttons.push((
+        quota_lbl,
+        Style::default().fg(quota_fg).bg(state.theme.bg_surface),
+        HitTarget::TopQuota,
+    ));
     right_buttons.push((
         " 日志 ".to_string(),
         Style::default()

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useHub } from "../store/hubStore";
 import {
   IconColumns,
+  IconGauge,
   IconHistory,
   IconMoon,
   IconNetwork,
@@ -39,6 +40,7 @@ export const CommandPalette: React.FC = () => {
     swapPanes,
     setNewModalOpen,
     setAgentsModalOpen,
+    setQuotaModalOpen,
     setSessionCollabModalTabId,
     setApprovalCenterOpen,
     setDrawerOpen,
@@ -117,6 +119,15 @@ export const CommandPalette: React.FC = () => {
       subtitle: "通过 ACP session/list 查询并用 session/load 或 session/resume 恢复历史会话 (Alt+H)",
       icon: <IconHistory size={15} className="text-indigo-500" />,
       action: () => setNewModalOpen(true, "primary", null, "history"),
+    });
+
+    list.push({
+      id: "agent-quotas",
+      category: "工作台命令",
+      title: "查看全局 Agent 额度总览 (Quota)",
+      subtitle: "按需查询各 Agent 上游账户剩余额度、重置时间与刷新状态 (Alt+Q)",
+      icon: <IconGauge size={15} className="text-indigo-500" />,
+      action: () => setQuotaModalOpen(true),
     });
 
     list.push({
@@ -254,6 +265,7 @@ export const CommandPalette: React.FC = () => {
     openInSplit,
     setNewModalOpen,
     setAgentsModalOpen,
+    setQuotaModalOpen,
     setSessionCollabModalTabId,
     setSplitMode,
     swapPanes,

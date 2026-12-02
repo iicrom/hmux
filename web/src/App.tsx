@@ -32,6 +32,9 @@ const SessionCollaborationModal = React.lazy(() =>
 const AgentsConfigModal = React.lazy(() =>
   import("./components/AgentsConfigModal").then((m) => ({ default: m.AgentsConfigModal }))
 );
+const QuotaOverviewModal = React.lazy(() =>
+  import("./components/QuotaOverviewModal").then((m) => ({ default: m.QuotaOverviewModal }))
+);
 
 interface AppLayoutSlice {
   splitMode: boolean;
@@ -40,6 +43,7 @@ interface AppLayoutSlice {
   commandPaletteOpen: boolean;
   newModalOpen: boolean;
   agentsModalOpen: boolean;
+  quotaModalOpen: boolean;
   sessionCollabModalTabId: string | null;
 }
 
@@ -50,6 +54,7 @@ const selectAppLayout = (s: HubState): AppLayoutSlice => ({
   commandPaletteOpen: s.commandPaletteOpen,
   newModalOpen: s.newModalOpen,
   agentsModalOpen: s.agentsModalOpen,
+  quotaModalOpen: s.quotaModalOpen,
   sessionCollabModalTabId: s.sessionCollabModalTabId,
 });
 
@@ -100,6 +105,11 @@ export default function App() {
         if (code === "KeyG" || keyLower === "g") {
           e.preventDefault();
           actions.setAgentsModalOpen(!s.agentsModalOpen);
+          return;
+        }
+        if (code === "KeyQ" || keyLower === "q") {
+          e.preventDefault();
+          actions.setQuotaModalOpen(!s.quotaModalOpen);
           return;
         }
         if (code === "KeyS" || keyLower === "s") {
@@ -238,6 +248,9 @@ export default function App() {
       </Suspense>
       <Suspense fallback={null}>
         {layout.agentsModalOpen && <AgentsConfigModal />}
+      </Suspense>
+      <Suspense fallback={null}>
+        {layout.quotaModalOpen && <QuotaOverviewModal />}
       </Suspense>
     </div>
   );

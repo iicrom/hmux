@@ -1023,6 +1023,7 @@ async fn phase4_collaboration_mcp_relay_and_anti_recursion() {
             allow_as_sub_agent: false,
             sub_agent_modes: SubAgentModeMapping::default(),
             sub_agent_models: SubAgentModelConfig::default(),
+            quota: None,
         },
     ];
 
@@ -2728,6 +2729,7 @@ async fn antigravity_agy_disabled_as_sub_agent_by_default_but_allowed_as_root() 
             allow_as_sub_agent: false,
             sub_agent_modes: SubAgentModeMapping::default(),
             sub_agent_models: SubAgentModelConfig::default(),
+            quota: None,
         },
     ];
 
@@ -2908,6 +2910,7 @@ async fn native_acp_session_modes_probe_switch_subagent_apply_and_fallback() {
                 read_write: Some("acceptEdits".to_string()),
             },
             sub_agent_models: SubAgentModelConfig::default(),
+            quota: None,
         },
         AgentDefinition {
             id: "plain_agent".to_string(),
@@ -3590,6 +3593,7 @@ async fn sub_agent_model_whitelist_and_default_model_e2e() {
                     "model-gamma".to_string(),
                 ]),
             },
+            quota: None,
         },
     ];
 
@@ -4059,6 +4063,7 @@ async fn live_session_collaboration_update_e2e() {
             allow_as_sub_agent: true,
             sub_agent_modes: SubAgentModeMapping::default(),
             sub_agent_models: SubAgentModelConfig::default(),
+            quota: None,
         },
         AgentDefinition {
             id: "worker".to_string(),
@@ -4074,6 +4079,7 @@ async fn live_session_collaboration_update_e2e() {
             allow_as_sub_agent: true,
             sub_agent_modes: SubAgentModeMapping::default(),
             sub_agent_models: SubAgentModelConfig::default(),
+            quota: None,
         },
         AgentDefinition {
             id: "helper".to_string(),
@@ -4092,6 +4098,7 @@ async fn live_session_collaboration_update_e2e() {
             allow_as_sub_agent: true,
             sub_agent_modes: SubAgentModeMapping::default(),
             sub_agent_models: SubAgentModelConfig::default(),
+            quota: None,
         },
     ];
 
@@ -4349,5 +4356,409 @@ async fn live_session_collaboration_update_e2e() {
     for pid in read_recorded_pids(&log_dir) {
         assert!(!is_pid_alive(pid), "Orphan PID {pid} left behind!");
     }
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn agent_quota_rest_ws_cache_singleflight_stale_draft_and_mcp_e2e() {
+    use hmux::config::AgentQuotaConfig;
+    use hmux::protocol::WsEnvelope;
+
+    let tmp = TempDir::new().unwrap();
+    let project_dir = tmp.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let log_dir = tmp.path().join("logs");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let counter_file = tmp.path().join("quota_counter.txt");
+    let fail_flag = tmp.path().join("quota_fail.flag");
+
+    let acp_script = write_mock_agent_script(tmp.path());
+
+    // Create a mock external quota script that records invocations, echoes env vars,
+    // supports normal/warning/auth_required/error/sleep modes.
+    let quota_script = tmp.path().join("mock_quota.py");
+    std::fs::write(
+        &quota_script,
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+mode = sys.argv[1] if len(sys.argv) > 1 else "ok"
+counter_path = os.environ.get("QUOTA_COUNTER_FILE")
+fail_flag = os.environ.get("QUOTA_FAIL_FLAG")
+
+if counter_path:
+    with open(counter_path, "a", encoding="utf-8") as f:
+        f.write("1\n")
+
+if mode == "sleep":
+    time.sleep(5)
+    print(json.dumps({"buckets": []}))
+    sys.exit(0)
+
+if mode == "slow_ok":
+    time.sleep(0.25)
+    if fail_flag and os.path.exists(fail_flag):
+        sys.stderr.write("upstream 503 temporary outage\n")
+        sys.exit(2)
+    print(json.dumps({
+        "schema_version": 1,
+        "plan": f"Pro-{os.environ.get('AGENT_TIER', 'std')}",
+        "account": os.environ.get("QUOTA_ACCT", "user@test"),
+        "buckets": [
+            {
+                "id": "window_5h",
+                "label": "5h Window",
+                "window": "5h",
+                "used_percent": 82.5,
+                "resets_at": "2026-12-03T10:00:00Z",
+                "primary": True
+            },
+            {
+                "id": "credits",
+                "label": "Credits",
+                "unit": "credits",
+                "used": 1200,
+                "limit": 5000
+            }
+        ],
+        "extra": {
+            "seen_agent_id": os.environ.get("HMUX_AGENT_ID"),
+            "seen_schema_ver": os.environ.get("HMUX_QUOTA_SCHEMA_VERSION")
+        }
+    }))
+    sys.exit(0)
+
+if mode == "auth_fail":
+    print(json.dumps({
+        "status": "auth_required",
+        "message": "Please run mock login"
+    }))
+    sys.exit(1)
+
+if mode == "draft_ok":
+    print(json.dumps({
+        "plan": "DraftPlan",
+        "buckets": [
+            {"id": "daily", "remaining_percent": 65.0}
+        ]
+    }))
+    sys.exit(0)
+
+sys.stderr.write("unknown mode\n")
+sys.exit(3)
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&quota_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut agent_a_env = HashMap::new();
+    agent_a_env.insert("MOCK_LOG_DIR".to_string(), log_dir.display().to_string());
+    agent_a_env.insert("MOCK_AGENT_TAG".to_string(), "main".to_string());
+    agent_a_env.insert("AGENT_TIER".to_string(), "max".to_string());
+
+    let mut quota_env = HashMap::new();
+    quota_env.insert(
+        "QUOTA_COUNTER_FILE".to_string(),
+        counter_file.display().to_string(),
+    );
+    quota_env.insert(
+        "QUOTA_FAIL_FLAG".to_string(),
+        fail_flag.display().to_string(),
+    );
+    quota_env.insert("QUOTA_ACCT".to_string(), "f***@hmux".to_string());
+
+    let agents = vec![
+        AgentDefinition {
+            id: "main".to_string(),
+            name: "Main Agent".to_string(),
+            description: "Main orchestrator".to_string(),
+            command: acp_script.display().to_string(),
+            env: agent_a_env,
+            allow_as_sub_agent: true,
+            ..Default::default()
+        },
+        AgentDefinition {
+            id: "worker".to_string(),
+            name: "Worker Agent".to_string(),
+            description: "Sub-agent with quota".to_string(),
+            command: acp_script.display().to_string(),
+            env: HashMap::from([
+                ("MOCK_LOG_DIR".to_string(), log_dir.display().to_string()),
+                ("MOCK_AGENT_TAG".to_string(), "worker".to_string()),
+                ("AGENT_TIER".to_string(), "max".to_string()),
+            ]),
+            allow_as_sub_agent: true,
+            quota: Some(AgentQuotaConfig {
+                command: quota_script.display().to_string(),
+                args: vec!["slow_ok".to_string()],
+                env: quota_env,
+                timeout_ms: Some(5_000),
+                cache_ttl_secs: Some(60),
+            }),
+            ..Default::default()
+        },
+        AgentDefinition {
+            id: "auth_broken".to_string(),
+            name: "Auth Broken".to_string(),
+            command: acp_script.display().to_string(),
+            allow_as_sub_agent: false,
+            quota: Some(AgentQuotaConfig {
+                command: quota_script.display().to_string(),
+                args: vec!["auth_fail".to_string()],
+                env: HashMap::new(),
+                timeout_ms: Some(5_000),
+                cache_ttl_secs: Some(60),
+            }),
+            ..Default::default()
+        },
+        AgentDefinition {
+            id: "slow_timeout".to_string(),
+            name: "Timeout Agent".to_string(),
+            command: acp_script.display().to_string(),
+            allow_as_sub_agent: false,
+            quota: Some(AgentQuotaConfig {
+                command: quota_script.display().to_string(),
+                args: vec!["sleep".to_string()],
+                env: HashMap::new(),
+                timeout_ms: Some(1_000),
+                cache_ttl_secs: Some(60),
+            }),
+            ..Default::default()
+        },
+    ];
+
+    let (base_url, manager, server_handle) = start_test_server(agents).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut ws_rx = manager.subscribe();
+
+    // 1. Singleflight concurrency deduplication: 4 parallel requests for `worker` execute script once!
+    let futs = (0..4).map(|_| {
+        let c = client.clone();
+        let u = format!("{base_url}/api/agents/worker/quota");
+        async move { c.get(u).send().await.unwrap().json::<Value>().await.unwrap() }
+    });
+    let results = futures::future::join_all(futs).await;
+    for res in &results {
+        assert_eq!(res["agent_id"], "worker");
+        assert_eq!(
+            res["status"], "warning",
+            "17.5% remaining should auto-derive warning: {res}"
+        );
+        assert_eq!(res["plan"], "Pro-max");
+        assert_eq!(res["account"], "f***@hmux");
+        assert_eq!(res["buckets"][0]["remaining_percent"], 17.5);
+        assert_eq!(res["buckets"][1]["remaining"], 3800.0);
+        assert_eq!(res["buckets"][1]["remaining_percent"], 76.0);
+        assert_eq!(res["extra"]["seen_agent_id"], "worker");
+        assert_eq!(res["extra"]["seen_schema_ver"], "1");
+    }
+    let count_after_burst = std::fs::read_to_string(&counter_file)
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(
+        count_after_burst, 1,
+        "Singleflight should invoke script only once"
+    );
+
+    // Verify WS broadcast fired for worker quota update.
+    let mut saw_ws_quota = false;
+    while let Ok(env) = ws_rx.try_recv() {
+        let env: WsEnvelope = env;
+        if matches!(env.event_type, hmux::protocol::WsEventType::AgentQuotaUpdated)
+            && env.payload["agent_id"] == "worker"
+        {
+            saw_ws_quota = true;
+        }
+    }
+    assert!(
+        saw_ws_quota,
+        "Expected WsEventType::AgentQuotaUpdated broadcast"
+    );
+
+    // 2. Subsequent query hits TTL cache without re-running script.
+    let cached_res: Value = client
+        .get(format!("{base_url}/api/agents/worker/quota"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cached_res["cached"], true);
+    assert_eq!(cached_res["stale"], false);
+    assert_eq!(
+        std::fs::read_to_string(&counter_file)
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // 3. Stale-while-error fallback: make script fail and force refresh=true.
+    std::fs::write(&fail_flag, "1").unwrap();
+    let stale_res: Value = client
+        .get(format!("{base_url}/api/agents/worker/quota?refresh=true"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stale_res["stale"], true, "{stale_res}");
+    assert_eq!(stale_res["buckets"][0]["remaining_percent"], 17.5);
+    assert!(
+        stale_res["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("503"),
+        "{stale_res}"
+    );
+    let _ = std::fs::remove_file(&fail_flag);
+
+    // 4. Structured non-zero exit (auth_required) & unconfigured & timeout handling.
+    let auth_res: Value = client
+        .get(format!("{base_url}/api/agents/auth_broken/quota"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(auth_res["status"], "auth_required", "{auth_res}");
+    assert_eq!(auth_res["error_kind"], "auth_required");
+    assert_eq!(auth_res["message"], "Please run mock login");
+
+    let uncfg_res: Value = client
+        .get(format!("{base_url}/api/agents/main/quota"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(uncfg_res["status"], "unconfigured");
+    assert_eq!(uncfg_res["configured"], false);
+
+    let timeout_res: Value = client
+        .get(format!("{base_url}/api/agents/slow_timeout/quota"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(timeout_res["status"], "error");
+    assert_eq!(timeout_res["error_kind"], "timeout");
+
+    // 5. Draft test endpoint works without mutating cache or requiring saved config.
+    let draft_res: Value = client
+        .post(format!("{base_url}/api/agents/quota/test"))
+        .json(&json!({
+            "agent_id": "main",
+            "agent_name": "Main Draft",
+            "quota": {
+                "command": quota_script.display().to_string(),
+                "args": ["draft_ok"],
+                "timeout_ms": 5000
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(draft_res["status"], "ok", "{draft_res}");
+    assert_eq!(draft_res["plan"], "DraftPlan");
+    assert_eq!(draft_res["buckets"][0]["remaining_percent"], 65.0);
+
+    // 6. Batch endpoint returns all agents cleanly even with mixed error/unconfigured states.
+    let batch: Value = client
+        .get(format!("{base_url}/api/agents/quotas"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(batch["items"].as_array().unwrap().len(), 4);
+
+    // 7. MCP `/internal/mcp/agents` supports `include_quota=true` scoped to allowed sub-agents.
+    let root_snap: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({
+            "agent_id": "main",
+            "cwd": project_dir,
+            "collaboration_override": {
+                "enabled": true,
+                "allowedSubAgents": ["worker"],
+                "maxDepth": 1,
+                "maxFanOut": 2,
+                "subAgentMode": "read-only"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _root_tid = root_snap["tab_id"].as_str().unwrap().to_string();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let root_token = loop {
+        let evs = read_recorded_events(&log_dir, "main");
+        if let Some(tok) = evs
+            .iter()
+            .filter(|e| e["event"] == "session/new")
+            .find_map(|e| e["env"]["token"].as_str().map(str::to_string))
+        {
+            break tok;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+
+    // Default (include_quota=false): quota_configured=true, quota omitted.
+    let mcp_no_quota: Vec<Value> = client
+        .get(format!("{base_url}/internal/mcp/agents"))
+        .header("X-Hub-Token", &root_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_no_quota.len(), 1);
+    assert_eq!(mcp_no_quota[0]["id"], "worker");
+    assert_eq!(mcp_no_quota[0]["quota_configured"], true);
+    assert!(mcp_no_quota[0].get("quota").is_none());
+
+    // With include_quota=true&refresh_quota=true: returns normalized brief without extra.
+    let mcp_with_quota: Vec<Value> = client
+        .get(format!(
+            "{base_url}/internal/mcp/agents?include_quota=true&refresh_quota=true"
+        ))
+        .header("X-Hub-Token", &root_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_with_quota.len(), 1);
+    assert_eq!(mcp_with_quota[0]["quota"]["status"], "warning");
+    assert_eq!(mcp_with_quota[0]["quota"]["plan"], "Pro-max");
+    assert_eq!(
+        mcp_with_quota[0]["quota"]["buckets"][0]["remaining_percent"],
+        17.5
+    );
+    assert!(mcp_with_quota[0]["quota"].get("extra").is_none());
+
+    manager.shutdown_all().await;
     server_handle.abort();
 }

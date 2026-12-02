@@ -68,10 +68,19 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
         "tools": [
             {
                 "name": "list_agents",
-                "description": "List available sub-agents allowed for delegation in the current session, including mode ceiling, configured ACP session modes, and sub-agent default_model / allowed_models policy.",
+                "description": "List available sub-agents allowed for delegation in the current session, including mode ceiling, configured ACP session modes, sub-agent default_model / allowed_models policy, and optional account quota status.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "include_quota": {
+                            "type": "boolean",
+                            "description": "If true, query and attach current account quota snapshot for each allowed sub-agent (uses server TTL cache unless refresh_quota is also true)."
+                        },
+                        "refresh_quota": {
+                            "type": "boolean",
+                            "description": "When include_quota is true, bypass the server TTL cache to fetch fresh quota."
+                        }
+                    },
                     "additionalProperties": false
                 }
             },
@@ -647,7 +656,21 @@ async fn handle_tool_call(
 
     match tool_name {
         "list_agents" => {
-            let url = format!("{}/agents", env.internal_url);
+            let include_quota = args
+                .get("include_quota")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let refresh_quota = args
+                .get("refresh_quota")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut url = format!("{}/agents", env.internal_url);
+            if include_quota {
+                url.push_str(&format!(
+                    "?include_quota=true&refresh_quota={}",
+                    if refresh_quota { "true" } else { "false" }
+                ));
+            }
             execute_bridge_json::<Vec<InternalAgentSummary>>(
                 http.get(&url),
                 &env.session_token,
@@ -817,6 +840,13 @@ mod tests {
                 "close_sub_agent",
             ]
         );
+
+        let list_agents_tool = tools
+            .iter()
+            .find(|t| t["name"] == "list_agents")
+            .unwrap();
+        assert!(list_agents_tool["inputSchema"]["properties"]["include_quota"].is_object());
+        assert!(list_agents_tool["inputSchema"]["properties"]["refresh_quota"].is_object());
 
         let delegate_tool = tools
             .iter()

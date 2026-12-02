@@ -2,10 +2,13 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useHub } from "../store/hubStore";
 import type {
   AgentInfo,
+  AgentQuotaConfig,
+  AgentQuotaSnapshot,
   ProbeAgentModesResponse,
   SubAgentModeMapping,
   SubAgentModelConfig,
 } from "../types/protocol";
+import { QuotaBucketRow } from "./QuotaOverviewModal";
 import {
   IconCheck,
   IconCpu,
@@ -102,6 +105,7 @@ export const AgentsConfigModal: React.FC = () => {
     updateAgent,
     deleteAgent,
     probeAgentModes,
+    testAgentQuota,
   } = useHub();
 
   // "new" means creating a brand new agent; otherwise holds the selected agent id
@@ -123,6 +127,16 @@ export const AgentsConfigModal: React.FC = () => {
   const [probingModes, setProbingModes] = useState(false);
   const [probeResult, setProbeResult] = useState<ProbeAgentModesResponse | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
+
+  const [quotaExpanded, setQuotaExpanded] = useState(false);
+  const [quotaCommand, setQuotaCommand] = useState("");
+  const [quotaArgsText, setQuotaArgsText] = useState("");
+  const [quotaTimeoutText, setQuotaTimeoutText] = useState("10000");
+  const [quotaCacheTtlText, setQuotaCacheTtlText] = useState("60");
+  const [quotaEnvRows, setQuotaEnvRows] = useState<EnvRow[]>([]);
+  const [testingQuota, setTestingQuota] = useState(false);
+  const [quotaTestResult, setQuotaTestResult] = useState<AgentQuotaSnapshot | null>(null);
+  const [quotaTestError, setQuotaTestError] = useState<string | null>(null);
 
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -152,6 +166,20 @@ export const AgentsConfigModal: React.FC = () => {
     setSubAllowedModelsText((agent.sub_agent_models?.allowedModels ?? []).join(", "));
     setProbeResult(null);
     setProbeError(null);
+    setQuotaCommand(agent.quota?.command ?? "");
+    setQuotaArgsText(joinArgs(agent.quota?.args));
+    setQuotaTimeoutText(
+      agent.quota?.timeout_ms != null ? String(agent.quota.timeout_ms) : "10000"
+    );
+    setQuotaCacheTtlText(
+      agent.quota?.cache_ttl_secs != null ? String(agent.quota.cache_ttl_secs) : "60"
+    );
+    setQuotaEnvRows(
+      Object.entries(agent.quota?.env ?? {}).map(([key, value]) => ({ key, value }))
+    );
+    setQuotaExpanded(Boolean(agent.quota?.command));
+    setQuotaTestResult(null);
+    setQuotaTestError(null);
     const entries = Object.entries(agent.env ?? {}).map(([key, value]) => ({
       key,
       value,
@@ -179,6 +207,14 @@ export const AgentsConfigModal: React.FC = () => {
     setSubAllowedModelsText("");
     setProbeResult(null);
     setProbeError(null);
+    setQuotaCommand("");
+    setQuotaArgsText("");
+    setQuotaTimeoutText("10000");
+    setQuotaCacheTtlText("60");
+    setQuotaEnvRows([]);
+    setQuotaExpanded(false);
+    setQuotaTestResult(null);
+    setQuotaTestError(null);
     setEnvRows([]);
     setConfirmDelete(false);
     setError(null);
@@ -237,6 +273,81 @@ export const AgentsConfigModal: React.FC = () => {
     setName(val);
     if (isCreating && !idTouched) {
       setId(slugifyAgentId(val));
+    }
+  };
+
+  const buildDraftQuotaConfig = (): { config: AgentQuotaConfig | null; error?: string } => {
+    const cmd = quotaCommand.trim();
+    const args = splitArgs(quotaArgsText);
+    const qEnv: Record<string, string> = {};
+    for (const row of quotaEnvRows) {
+      const k = row.key.trim();
+      if (k) qEnv[k] = row.value;
+    }
+    if (!cmd) {
+      if (args.length > 0 || Object.keys(qEnv).length > 0) {
+        return { config: null, error: "已填写额度命令参数或环境变量，请补充额度查询命令" };
+      }
+      return { config: null };
+    }
+    let timeoutMs: number | null = null;
+    if (quotaTimeoutText.trim()) {
+      const n = Number(quotaTimeoutText.trim());
+      if (!Number.isFinite(n) || n < 1000 || n > 60000 || !Number.isInteger(n)) {
+        return { config: null, error: "额度查询超时须为 1000 ~ 60000 之间的整数（毫秒）" };
+      }
+      timeoutMs = n;
+    }
+    let cacheTtlSecs: number | null = null;
+    if (quotaCacheTtlText.trim()) {
+      const n = Number(quotaCacheTtlText.trim());
+      if (!Number.isFinite(n) || n < 0 || n > 3600 || !Number.isInteger(n)) {
+        return { config: null, error: "额度缓存 TTL 须为 0 ~ 3600 之间的整数（秒）" };
+      }
+      cacheTtlSecs = n;
+    }
+    return {
+      config: {
+        command: cmd,
+        args,
+        env: qEnv,
+        timeout_ms: timeoutMs,
+        cache_ttl_secs: cacheTtlSecs,
+      },
+    };
+  };
+
+  const handleTestQuota = async () => {
+    setQuotaTestError(null);
+    setQuotaTestResult(null);
+    const built = buildDraftQuotaConfig();
+    if (built.error) {
+      setQuotaTestError(built.error);
+      return;
+    }
+    if (!built.config) {
+      setQuotaTestError("请先填写额度查询命令后再测试");
+      return;
+    }
+    const envObj: Record<string, string> = {};
+    for (const row of envRows) {
+      const k = row.key.trim();
+      if (k) envObj[k] = row.value;
+    }
+    setTestingQuota(true);
+    try {
+      const snap = await testAgentQuota({
+        agent_id: id.trim() || null,
+        agent_name: name.trim() || null,
+        agent_command: command.trim() || null,
+        agent_env: envObj,
+        quota: built.config,
+      });
+      setQuotaTestResult(snap);
+    } catch (err) {
+      setQuotaTestError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTestingQuota(false);
     }
   };
 
@@ -321,6 +432,12 @@ export const AgentsConfigModal: React.FC = () => {
       allowedModels: allowedList.length > 0 ? allowedList : null,
     };
 
+    const quotaBuilt = buildDraftQuotaConfig();
+    if (quotaBuilt.error) {
+      setError(quotaBuilt.error);
+      return;
+    }
+
     const payload = {
       id: trimmedId,
       name: trimmedName,
@@ -332,6 +449,7 @@ export const AgentsConfigModal: React.FC = () => {
       allow_as_sub_agent: allowAsSubAgent,
       sub_agent_modes: subAgentModes,
       sub_agent_models: subAgentModels,
+      quota: quotaBuilt.config,
     };
 
     setSaving(true);
@@ -1021,6 +1139,210 @@ export const AgentsConfigModal: React.FC = () => {
                         </button>
                       </div>
                     ))}
+                  </div>
+                )}
+              </div>
+
+              {/* External Quota Query Command Section */}
+              <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)]/45 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setQuotaExpanded((v) => !v)}
+                    className="flex items-center gap-2 text-left text-xs font-medium text-[var(--text-primary)]"
+                  >
+                    <IconGauge size={14} className="text-indigo-500" />
+                    <span>额度查询命令（Quota，可选）</span>
+                    {quotaCommand.trim() && (
+                      <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                        已配置
+                      </span>
+                    )}
+                  </button>
+                  <div className="flex items-center gap-1.5">
+                    {quotaExpanded && (
+                      <button
+                        type="button"
+                        disabled={testingQuota}
+                        onClick={() => void handleTestQuota()}
+                        className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-medium text-indigo-600 hover:bg-indigo-500/20 disabled:opacity-50 dark:text-indigo-300"
+                      >
+                        <IconRefresh size={11} className={testingQuota ? "animate-spin" : ""} />
+                        <span>{testingQuota ? "测试中..." : "测试查询"}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setQuotaExpanded((v) => !v)}
+                      className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] px-2 py-0.5 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    >
+                      {quotaExpanded ? "收起" : "展开"}
+                    </button>
+                  </div>
+                </div>
+
+                {quotaExpanded && (
+                  <div className="mt-3 space-y-3 border-t border-[var(--border-subtle)] pt-3">
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      直接 exec 外部命令（不经 shell），自动继承系统代理与当前 Agent 环境变量，stdout 输出标准 JSON（支持统一 buckets[] 分桶与未保存草稿直测）。
+                    </p>
+
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                          查询命令 (command)
+                        </label>
+                        <input
+                          type="text"
+                          value={quotaCommand}
+                          onChange={(e) => setQuotaCommand(e.target.value)}
+                          placeholder="/Users/you/.hmux/scripts/claude-quota"
+                          className="hmux-input w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                          命令参数 (args，空格分隔)
+                        </label>
+                        <input
+                          type="text"
+                          value={quotaArgsText}
+                          onChange={(e) => setQuotaArgsText(e.target.value)}
+                          placeholder="--format hmux"
+                          className="hmux-input w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                          超时 (timeout_ms, 1000~60000)
+                        </label>
+                        <input
+                          type="number"
+                          min={1000}
+                          max={60000}
+                          value={quotaTimeoutText}
+                          onChange={(e) => setQuotaTimeoutText(e.target.value)}
+                          className="hmux-input w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                          缓存 TTL (cache_ttl_secs, 0~3600)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={3600}
+                          value={quotaCacheTtlText}
+                          onChange={(e) => setQuotaCacheTtlText(e.target.value)}
+                          className="hmux-input w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="mb-1.5 flex items-center justify-between">
+                        <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                          额度命令专属环境变量 (quota.env)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setQuotaEnvRows((rows) => [...rows, { key: "", value: "" }])
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
+                        >
+                          <IconPlus size={11} />
+                          <span>添加变量</span>
+                        </button>
+                      </div>
+                      {quotaEnvRows.length > 0 && (
+                        <div className="space-y-1.5">
+                          {quotaEnvRows.map((row, idx) => (
+                            <div key={idx} className="flex items-center gap-2">
+                              <input
+                                type="text"
+                                value={row.key}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setQuotaEnvRows((prev) =>
+                                    prev.map((r, i) => (i === idx ? { ...r, key: val } : r))
+                                  );
+                                }}
+                                placeholder="KEY"
+                                className="hmux-input w-2/5 rounded-lg border px-2.5 py-1 font-mono text-xs"
+                              />
+                              <span className="text-[var(--text-muted)]">=</span>
+                              <input
+                                type="text"
+                                value={row.value}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setQuotaEnvRows((prev) =>
+                                    prev.map((r, i) => (i === idx ? { ...r, value: val } : r))
+                                  );
+                                }}
+                                placeholder="VALUE"
+                                className="hmux-input flex-1 rounded-lg border px-2.5 py-1 font-mono text-xs"
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setQuotaEnvRows((prev) => prev.filter((_, i) => i !== idx))
+                                }
+                                className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-rose-500/10 hover:text-rose-500"
+                              >
+                                <IconTrash size={12} />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {quotaTestError && (
+                      <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-500">
+                        {quotaTestError}
+                      </div>
+                    )}
+
+                    {quotaTestResult && (
+                      <div className="space-y-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-panel)] p-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <span className="font-semibold text-[var(--text-primary)]">
+                            测试结果 · status={quotaTestResult.status}
+                            {quotaTestResult.plan ? ` · ${quotaTestResult.plan}` : ""}
+                          </span>
+                          {quotaTestResult.duration_ms != null && (
+                            <span className="font-mono text-[var(--text-muted)]">
+                              {quotaTestResult.duration_ms}ms
+                            </span>
+                          )}
+                        </div>
+                        {quotaTestResult.buckets.length > 0 && (
+                          <div className="space-y-2">
+                            {quotaTestResult.buckets.map((b) => (
+                              <QuotaBucketRow key={b.id} bucket={b} />
+                            ))}
+                          </div>
+                        )}
+                        {quotaTestResult.error && (
+                          <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 font-mono text-[11px] text-rose-500">
+                            {quotaTestResult.error}
+                          </div>
+                        )}
+                        {!quotaTestResult.error &&
+                          quotaTestResult.buckets.length === 0 &&
+                          (quotaTestResult.summary || quotaTestResult.message) && (
+                            <div className="text-[11px] text-[var(--text-secondary)]">
+                              {quotaTestResult.summary || quotaTestResult.message}
+                            </div>
+                          )}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

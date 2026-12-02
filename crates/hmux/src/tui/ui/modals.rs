@@ -1,11 +1,12 @@
-use crate::protocol::SessionRestoreMode;
+use crate::protocol::{QuotaStatus, SessionRestoreMode, now_millis};
 use crate::tui::markdown::{sanitize_terminal_text, truncate_to_width};
 use crate::tui::selection::{HitMap, HitTarget};
 use crate::tui::slash::normalize_command_name;
 use crate::tui::state::{
     ActiveModal, AgentModalFocus, AgentsConfigModalState, ApprovalCenterState,
     CommandPaletteState, ConfigSelectModalState, DirPickerFocus, DirectoryPickerState,
-    NewModalFocus, NewModalTab, NewSessionModalState, SessionCollabModalState, TuiState,
+    NewModalFocus, NewModalTab, NewSessionModalState, QuotaOverviewModalState,
+    SessionCollabModalState, TuiState,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -72,6 +73,12 @@ pub fn build_command_palette_items(state: &TuiState) -> Vec<PaletteItem> {
         category: "工作台".to_string(),
         title: "打开 ACP 历史会话浏览器 (H / Alt+H)".to_string(),
         subtitle: "通过 session/list 查询并加载或恢复历史对话".to_string(),
+    });
+    list.push(PaletteItem {
+        id: "agent-quotas".to_string(),
+        category: "工作台".to_string(),
+        title: "查看全局 Agent 额度总览 (Alt+Q)".to_string(),
+        subtitle: "按需查询各 Agent 上游账户剩余额度、重置倒计时与强制刷新".to_string(),
     });
     list.push(PaletteItem {
         id: "manage-agents".to_string(),
@@ -247,6 +254,7 @@ pub fn render_active_modal(
         ActiveModal::DirectoryPicker(dp) => render_directory_picker(frame, area, state, dp, hits),
         ActiveModal::ApprovalCenter(ac) => render_approval_center(frame, area, state, ac, hits),
         ActiveModal::AgentsConfig(ag) => render_agents_config(frame, area, state, ag, hits),
+        ActiveModal::QuotaOverview(qm) => render_quota_overview(frame, area, state, qm, hits),
         ActiveModal::ConfigSelect(cs) => render_config_select(frame, area, state, cs, hits),
         ActiveModal::SessionCollab(sc) => render_session_collab_modal(frame, area, state, sc, hits),
     }
@@ -1425,7 +1433,7 @@ fn render_agents_config(
     clear_modal_rect(frame, rect, hits);
     let block = Block::default()
         .title(Line::from(Span::styled(
-            " Agents 配置管理 (~/.hmux/agents.json) · Tab 切换字段 · Ctrl+S 保存 · Esc 关闭 ",
+            " Agents 配置管理 (~/.hmux/agents.json) · Tab 切换 · Ctrl+T 测试额度 · Ctrl+S 保存 · Esc 关闭 ",
             Style::default()
                 .fg(state.theme.accent)
                 .add_modifier(Modifier::BOLD),
@@ -1486,7 +1494,7 @@ fn render_agents_config(
     // Right Form
     let form_r = cols[1];
     let mut cursor: Option<(u16, u16)> = None;
-    let fields: [(&str, AgentModalFocus, &crate::tui::readline::TextBuffer); 10] = [
+    let fields: [(&str, AgentModalFocus, &crate::tui::readline::TextBuffer); 14] = [
         ("Agent ID", AgentModalFocus::Id, &ag.id),
         ("显示名称", AgentModalFocus::Name, &ag.name),
         ("描述", AgentModalFocus::Description, &ag.description),
@@ -1497,6 +1505,10 @@ fn render_agents_config(
         ("读写Mode", AgentModalFocus::ReadWriteMode, &ag.read_write_mode),
         ("子默认模型", AgentModalFocus::SubDefaultModel, &ag.sub_default_model),
         ("子模型白名单", AgentModalFocus::SubAllowedModels, &ag.sub_allowed_models),
+        ("额度命令", AgentModalFocus::QuotaCommand, &ag.quota_command),
+        ("额度Args", AgentModalFocus::QuotaArgs, &ag.quota_args),
+        ("额度超时ms", AgentModalFocus::QuotaTimeout, &ag.quota_timeout),
+        ("缓存TTL秒", AgentModalFocus::QuotaCacheTtl, &ag.quota_cache_ttl),
     ];
 
     let mut cur_y = form_r.y;
@@ -1597,13 +1609,48 @@ fn render_agents_config(
         }
     }
 
-    // Notice/error + Save/Delete buttons
+    // Notice/error + Quota test preview + Save/Test/Delete buttons
     let footer_y = form_r.bottom().saturating_sub(1);
     if let Some(err) = &ag.error {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 truncate_to_width(&format!("⚠ {err}"), form_r.width as usize),
                 Style::default().fg(state.theme.status_error),
+            ))),
+            Rect::new(form_r.x, footer_y.saturating_sub(1), form_r.width, 1),
+        );
+    } else if let Some(qerr) = &ag.quota_test_error {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_to_width(&format!("⚠ 额度测试失败: {qerr}"), form_r.width as usize),
+                Style::default().fg(state.theme.status_error),
+            ))),
+            Rect::new(form_r.x, footer_y.saturating_sub(1), form_r.width, 1),
+        );
+    } else if let Some(qres) = &ag.quota_test_result {
+        let detail = qres
+            .error
+            .as_deref()
+            .or(qres.summary.as_deref())
+            .or(qres.message.as_deref())
+            .unwrap_or("ok");
+        let ms = qres
+            .duration_ms
+            .map(|d| format!(" ({d}ms)"))
+            .unwrap_or_default();
+        let color = match qres.status {
+            QuotaStatus::Ok => state.theme.status_idle,
+            QuotaStatus::Warning | QuotaStatus::AuthRequired => state.theme.status_warn,
+            QuotaStatus::Exhausted | QuotaStatus::Error => state.theme.status_error,
+            QuotaStatus::Unconfigured => state.theme.text_muted,
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_to_width(
+                    &format!("额度测试 [{:?}]{ms}: {detail}", qres.status),
+                    form_r.width as usize,
+                ),
+                Style::default().fg(color),
             ))),
             Rect::new(form_r.x, footer_y.saturating_sub(1), form_r.width, 1),
         );
@@ -1632,11 +1679,33 @@ fn render_agents_config(
     );
     hits.push_hit(save_r, HitTarget::ModalAgentConfigSave);
 
+    let test_lbl = if ag.testing_quota {
+        " 测试额度中... "
+    } else {
+        " 测试额度(^T) "
+    };
+    let tw = UnicodeWidthStr::width(test_lbl) as u16;
+    let mut left_anchor = save_r.x;
+    if left_anchor > form_r.x + tw + 1 {
+        left_anchor -= tw + 1;
+        let test_r = Rect::new(left_anchor, footer_y, tw, 1);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                test_lbl,
+                Style::default()
+                    .fg(state.theme.accent)
+                    .bg(state.theme.bg_surface),
+            ))),
+            test_r,
+        );
+        hits.push_hit(test_r, HitTarget::ModalAgentConfigTestQuota);
+    }
+
     if !ag.creating {
         let del_lbl = if ag.confirm_delete { " 确认删除 " } else { " 删除 " };
         let dw = UnicodeWidthStr::width(del_lbl) as u16;
-        if save_r.x > form_r.x + dw + 1 {
-            let del_r = Rect::new(save_r.x - dw - 1, footer_y, dw, 1);
+        if left_anchor > form_r.x + dw + 1 {
+            let del_r = Rect::new(left_anchor - dw - 1, footer_y, dw, 1);
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     del_lbl,
@@ -1651,6 +1720,299 @@ fn render_agents_config(
     }
 
     cursor
+}
+
+fn format_tui_reset_countdown(resets_at_ms: Option<u64>, resets_at: Option<&str>) -> Option<String> {
+    if let Some(target) = resets_at_ms {
+        let now = now_millis();
+        if target <= now {
+            return Some("即将重置".to_string());
+        }
+        let secs = (target - now) / 1000;
+        let days = secs / 86_400;
+        let hours = (secs % 86_400) / 3600;
+        let mins = (secs % 3600) / 60;
+        return Some(if days > 0 {
+            format!("{days}d{hours}h后重置")
+        } else if hours > 0 {
+            format!("{hours}h{mins}m后重置")
+        } else if mins > 0 {
+            format!("{mins}m后重置")
+        } else {
+            format!("{secs}s后重置")
+        });
+    }
+    resets_at.map(|s| format!("重置:{s}"))
+}
+
+fn render_quota_bar(percent: f64, width: usize) -> String {
+    let clamped = percent.clamp(0.0, 100.0);
+    let filled = ((clamped / 100.0) * width as f64).round() as usize;
+    let filled = filled.min(width);
+    format!(
+        "[{}{}]",
+        "█".repeat(filled),
+        "░".repeat(width.saturating_sub(filled))
+    )
+}
+
+fn render_quota_overview(
+    frame: &mut Frame,
+    area: Rect,
+    state: &TuiState,
+    qm: &QuotaOverviewModalState,
+    hits: &mut HitMap,
+) -> Option<(u16, u16)> {
+    let rect = centered_rect(area, 82, 80, 96, 28);
+    clear_modal_rect(frame, rect, hits);
+    let title = if qm.loading {
+        " Agent 额度总览 (刷新中...) · j/k 选择 · r 刷新当前 · R 全部刷新 · e 编辑 · Esc 关闭 "
+    } else {
+        " Agent 额度总览 · j/k 选择 · r 刷新当前 · R 全部刷新 · e 编辑 · Esc 关闭 "
+    };
+    let block = Block::default()
+        .title(Line::from(Span::styled(
+            title,
+            Style::default()
+                .fg(state.theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(state.theme.border_focus))
+        .style(Style::default().bg(state.theme.bg_panel));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.height < 6 || inner.width < 32 {
+        return None;
+    }
+
+    // Top action bar
+    let refresh_all_lbl = if qm.loading { " ↻ 刷新中... " } else { " ↻ 全部刷新(R) " };
+    let rw = UnicodeWidthStr::width(refresh_all_lbl) as u16;
+    let refresh_r = Rect::new(inner.right().saturating_sub(rw), inner.y, rw, 1);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            refresh_all_lbl,
+            Style::default()
+                .fg(state.theme.bg_app)
+                .bg(state.theme.accent),
+        ))),
+        refresh_r,
+    );
+    hits.push_hit(refresh_r, HitTarget::ModalQuotaRefreshAll);
+
+    let configured_count = state.agents.iter().filter(|a| a.quota.is_some() || a.quota_configured).count();
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate_to_width(
+                &format!(
+                    "已配置额度命令: {configured_count}/{} Agents（按需查询 + TTL 缓存）",
+                    state.agents.len()
+                ),
+                inner.width.saturating_sub(rw + 2) as usize,
+            ),
+            Style::default().fg(state.theme.text_muted),
+        ))),
+        Rect::new(inner.x, inner.y, inner.width.saturating_sub(rw + 1), 1),
+    );
+
+    let mut cur_y = inner.y + 2;
+    let max_y = inner.bottom().saturating_sub(1);
+
+    if let Some(err) = &qm.error {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_to_width(&format!("⚠ {err}"), inner.width as usize),
+                Style::default().fg(state.theme.status_error),
+            ))),
+            Rect::new(inner.x, cur_y, inner.width, 1),
+        );
+        cur_y += 1;
+    }
+
+    if state.agents.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "尚未在 ~/.hmux/agents.json 中配置任何 Agent。",
+                Style::default().fg(state.theme.text_muted),
+            ))),
+            Rect::new(inner.x, cur_y, inner.width, 1),
+        );
+        return None;
+    }
+
+    for (idx, agent) in state.agents.iter().enumerate() {
+        if cur_y >= max_y {
+            break;
+        }
+        let selected = qm.selected_idx == idx;
+        let bg = if selected {
+            state.theme.bg_active
+        } else {
+            state.theme.bg_surface
+        };
+        let snap = state.quotas_by_agent.get(&agent.id);
+        let status = snap
+            .map(|s| s.status)
+            .unwrap_or_else(|| {
+                if agent.quota.is_some() || agent.quota_configured {
+                    QuotaStatus::Ok
+                } else {
+                    QuotaStatus::Unconfigured
+                }
+            });
+        let (badge, badge_color) = match status {
+            QuotaStatus::Ok => ("●正常", state.theme.status_idle),
+            QuotaStatus::Warning => ("▲偏低", state.theme.status_warn),
+            QuotaStatus::Exhausted => ("✕耗尽", state.theme.status_error),
+            QuotaStatus::AuthRequired => ("🔑需登录", state.theme.status_warn),
+            QuotaStatus::Error => ("!失败", state.theme.status_error),
+            QuotaStatus::Unconfigured => ("○未配置", state.theme.text_muted),
+        };
+        let is_refreshing = qm.refreshing_ids.contains(&agent.id);
+        let mut meta = String::new();
+        if let Some(s) = snap {
+            if let Some(plan) = &s.plan {
+                meta.push_str(&format!(" · {plan}"));
+            }
+            if s.stale {
+                meta.push_str(" · [Stale]");
+            } else if s.cached {
+                meta.push_str(" · [缓存]");
+            }
+        }
+        if is_refreshing {
+            meta.push_str(" · 刷新中...");
+        }
+
+        let row_r = Rect::new(inner.x, cur_y, inner.width, 1);
+        let edit_lbl = " [配置] ";
+        let ref_lbl = " [刷新] ";
+        let ew = UnicodeWidthStr::width(edit_lbl) as u16;
+        let rfw = UnicodeWidthStr::width(ref_lbl) as u16;
+        let title_w = inner.width.saturating_sub(ew + rfw + 2);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    if selected { "▸ " } else { "  " },
+                    Style::default().fg(state.theme.accent).bg(bg),
+                ),
+                Span::styled(
+                    truncate_to_width(
+                        &format!("{} ({}) ", agent.name, agent.id),
+                        title_w.saturating_sub(14) as usize,
+                    ),
+                    Style::default()
+                        .fg(state.theme.text_primary)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(badge, Style::default().fg(badge_color).bg(bg)),
+                Span::styled(
+                    truncate_to_width(&meta, title_w as usize),
+                    Style::default().fg(state.theme.text_muted).bg(bg),
+                ),
+            ]))
+            .style(Style::default().bg(bg)),
+            row_r,
+        );
+        hits.push_hit(
+            Rect::new(inner.x, cur_y, title_w, 1),
+            HitTarget::ModalQuotaRow(idx),
+        );
+        if inner.width > ew + rfw + 2 {
+            let ref_r = Rect::new(inner.right() - ew - rfw - 1, cur_y, rfw, 1);
+            let edit_r = Rect::new(inner.right() - ew, cur_y, ew, 1);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    ref_lbl,
+                    Style::default().fg(state.theme.accent).bg(bg),
+                ))),
+                ref_r,
+            );
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    edit_lbl,
+                    Style::default().fg(state.theme.text_secondary).bg(bg),
+                ))),
+                edit_r,
+            );
+            hits.push_hit(ref_r, HitTarget::ModalQuotaRefreshAgent(agent.id.clone()));
+            hits.push_hit(edit_r, HitTarget::ModalQuotaEditAgent(agent.id.clone()));
+        }
+        cur_y += 1;
+
+        if let Some(s) = snap {
+            for b in s.buckets.iter().take(3) {
+                if cur_y >= max_y {
+                    break;
+                }
+                let bar = b
+                    .remaining_percent
+                    .map(|p| format!("{} {:>5.1}%", render_quota_bar(p, 10), p))
+                    .unwrap_or_default();
+                let mut extra_txt = String::new();
+                if b.unit.to_ascii_lowercase() != "percent"
+                    && let (Some(rem), Some(lim)) = (b.remaining, b.limit)
+                {
+                    extra_txt.push_str(&format!(" ({rem:.0}/{lim:.0} {})", b.unit));
+                }
+                if !b.models.is_empty() {
+                    extra_txt.push_str(&format!(" [{}]", b.models.join(",")));
+                }
+                if let Some(cd) = format_tui_reset_countdown(b.resets_at_ms, b.resets_at.as_deref()) {
+                    extra_txt.push_str(&format!(" · {cd}"));
+                }
+                let bar_color = match b.remaining_percent {
+                    Some(p) if p <= 0.0 => state.theme.status_error,
+                    Some(p) if p <= 20.0 => state.theme.status_warn,
+                    _ => state.theme.status_idle,
+                };
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(
+                            format!("    {:<14} ", truncate_to_width(&b.label, 14)),
+                            Style::default().fg(state.theme.text_secondary),
+                        ),
+                        Span::styled(bar, Style::default().fg(bar_color)),
+                        Span::styled(
+                            truncate_to_width(&extra_txt, inner.width.saturating_sub(36) as usize),
+                            Style::default().fg(state.theme.text_muted),
+                        ),
+                    ])),
+                    Rect::new(inner.x, cur_y, inner.width, 1),
+                );
+                cur_y += 1;
+            }
+            if let Some(err) = &s.error
+                && cur_y < max_y
+            {
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        truncate_to_width(&format!("    ⚠ {err}"), inner.width as usize),
+                        Style::default().fg(state.theme.status_error),
+                    ))),
+                    Rect::new(inner.x, cur_y, inner.width, 1),
+                );
+                cur_y += 1;
+            } else if s.buckets.is_empty()
+                && let Some(sum) = s.summary.as_deref().or(s.message.as_deref())
+                && cur_y < max_y
+            {
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        truncate_to_width(&format!("    {sum}"), inner.width as usize),
+                        Style::default().fg(state.theme.text_muted),
+                    ))),
+                    Rect::new(inner.x, cur_y, inner.width, 1),
+                );
+                cur_y += 1;
+            }
+        }
+    }
+
+    None
 }
 
 fn render_config_select(

@@ -14,6 +14,19 @@ pub const DEFAULT_MAX_FAN_OUT: usize = 3;
 pub const DEFAULT_MAX_IDLE_SUB_SESSIONS: usize = 6;
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:4321";
 
+/// Default timeout for an external agent quota query command (10 seconds).
+pub const DEFAULT_QUOTA_TIMEOUT_MS: u64 = 10_000;
+/// Minimum allowed timeout for an external agent quota query command (1 second).
+pub const MIN_QUOTA_TIMEOUT_MS: u64 = 1_000;
+/// Maximum allowed timeout for an external agent quota query command (60 seconds).
+pub const MAX_QUOTA_TIMEOUT_MS: u64 = 60_000;
+/// Default in-memory cache TTL for agent quota snapshots (60 seconds).
+pub const DEFAULT_QUOTA_CACHE_TTL_SECS: u64 = 60;
+/// Maximum allowed in-memory cache TTL for agent quota snapshots (1 hour).
+pub const MAX_QUOTA_CACHE_TTL_SECS: u64 = 3_600;
+/// Hard cap on stdout captured from an external quota query command (256 KiB).
+pub const MAX_QUOTA_STDOUT_BYTES: usize = 256 * 1024;
+
 /// Returns true if an agent definition refers to Antigravity (`agy`), which is disabled
 /// as a sub-agent by default to prevent violating user agreements.
 pub fn is_antigravity_agent(id: &str, command: &str) -> bool {
@@ -206,6 +219,80 @@ pub fn default_sub_agent_modes_for(id: &str, command: &str) -> SubAgentModeMappi
     }
 }
 
+/// External command configuration for querying an agent's upstream account quota.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentQuotaConfig {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(
+        default,
+        alias = "timeoutMs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timeout_ms: Option<u64>,
+    #[serde(
+        default,
+        alias = "cacheTtlSecs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cache_ttl_secs: Option<u64>,
+}
+
+impl AgentQuotaConfig {
+    pub fn normalized_and_validated(mut self) -> Result<Option<Self>> {
+        self.command = self.command.trim().to_string();
+        self.args = self
+            .args
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.env = self
+            .env
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let key = k.trim().to_string();
+                if key.is_empty() {
+                    None
+                } else {
+                    Some((key, v))
+                }
+            })
+            .collect();
+
+        if self.command.is_empty() {
+            if self.args.is_empty() && self.env.is_empty() {
+                return Ok(None);
+            }
+            bail!("Quota command cannot be empty when quota args or env are specified");
+        }
+
+        if let Some(ms) = self.timeout_ms {
+            self.timeout_ms = Some(ms.clamp(MIN_QUOTA_TIMEOUT_MS, MAX_QUOTA_TIMEOUT_MS));
+        }
+        if let Some(ttl) = self.cache_ttl_secs {
+            self.cache_ttl_secs = Some(ttl.min(MAX_QUOTA_CACHE_TTL_SECS));
+        }
+
+        Ok(Some(self))
+    }
+
+    pub fn effective_timeout_ms(&self) -> u64 {
+        self.timeout_ms
+            .unwrap_or(DEFAULT_QUOTA_TIMEOUT_MS)
+            .clamp(MIN_QUOTA_TIMEOUT_MS, MAX_QUOTA_TIMEOUT_MS)
+    }
+
+    pub fn effective_cache_ttl_secs(&self) -> u64 {
+        self.cache_ttl_secs
+            .unwrap_or(DEFAULT_QUOTA_CACHE_TTL_SECS)
+            .min(MAX_QUOTA_CACHE_TTL_SECS)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AgentDefinition {
     pub id: String,
@@ -224,6 +311,8 @@ pub struct AgentDefinition {
     pub sub_agent_modes: SubAgentModeMapping,
     #[serde(default, skip_serializing_if = "SubAgentModelConfig::is_empty")]
     pub sub_agent_models: SubAgentModelConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<AgentQuotaConfig>,
 }
 
 impl Default for AgentDefinition {
@@ -239,6 +328,7 @@ impl Default for AgentDefinition {
             allow_as_sub_agent: true,
             sub_agent_modes: SubAgentModeMapping::default(),
             sub_agent_models: SubAgentModelConfig::default(),
+            quota: None,
         }
     }
 }
@@ -266,6 +356,8 @@ struct RawAgentDefinition {
     sub_agent_default_model: Option<String>,
     #[serde(default, alias = "subAgentAllowedModels")]
     sub_agent_allowed_models: Option<Vec<String>>,
+    #[serde(default)]
+    quota: Option<AgentQuotaConfig>,
 }
 
 impl<'de> Deserialize<'de> for AgentDefinition {
@@ -289,6 +381,34 @@ impl<'de> Deserialize<'de> for AgentDefinition {
             sub_agent_models.allowed_models = raw.sub_agent_allowed_models;
         }
         let sub_agent_models = sub_agent_models.normalized();
+        let quota = raw.quota.and_then(|q| {
+            let trimmed = q.command.trim().to_string();
+            if trimmed.is_empty() && q.args.is_empty() && q.env.is_empty() {
+                None
+            } else {
+                Some(AgentQuotaConfig {
+                    command: trimmed,
+                    args: q
+                        .args
+                        .into_iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                    env: q
+                        .env
+                        .into_iter()
+                        .filter_map(|(k, v)| {
+                            let key = k.trim().to_string();
+                            (!key.is_empty()).then_some((key, v))
+                        })
+                        .collect(),
+                    timeout_ms: q
+                        .timeout_ms
+                        .map(|ms| ms.clamp(MIN_QUOTA_TIMEOUT_MS, MAX_QUOTA_TIMEOUT_MS)),
+                    cache_ttl_secs: q.cache_ttl_secs.map(|s| s.min(MAX_QUOTA_CACHE_TTL_SECS)),
+                })
+            }
+        });
         Ok(Self {
             id: raw.id,
             name: raw.name,
@@ -300,6 +420,7 @@ impl<'de> Deserialize<'de> for AgentDefinition {
             allow_as_sub_agent,
             sub_agent_modes,
             sub_agent_models,
+            quota,
         })
     }
 }
@@ -352,6 +473,10 @@ impl AgentDefinition {
         }
         self.sub_agent_models
             .validate(&format!("Agent '{}'", self.id))?;
+        self.quota = match self.quota.take() {
+            Some(q) => q.normalized_and_validated()?,
+            None => None,
+        };
         if matches!(self.context_window, Some(0)) {
             self.context_window = None;
         }
@@ -390,6 +515,7 @@ impl Default for HubConfig {
                         "/usr/local/bin/claude-agent-acp",
                     ),
                     sub_agent_models: SubAgentModelConfig::default(),
+                    quota: None,
                 },
                 AgentDefinition {
                     id: "agy".to_string(),
@@ -402,6 +528,7 @@ impl Default for HubConfig {
                     allow_as_sub_agent: false,
                     sub_agent_modes: SubAgentModeMapping::default(),
                     sub_agent_models: SubAgentModelConfig::default(),
+                    quota: None,
                 },
                 AgentDefinition {
                     id: "codex".to_string(),
@@ -417,6 +544,7 @@ impl Default for HubConfig {
                         "/usr/local/bin/codex-acp",
                     ),
                     sub_agent_models: SubAgentModelConfig::default(),
+                    quota: None,
                 },
             ],
         }
@@ -1065,6 +1193,13 @@ mod tests {
                     " ".to_string(),
                 ]),
             },
+            quota: Some(AgentQuotaConfig {
+                command: " /usr/local/bin/my-quota ".to_string(),
+                args: vec![" --json ".to_string(), " ".to_string()],
+                env: HashMap::from([("TOKEN".to_string(), "1".to_string()), ("".to_string(), "x".to_string())]),
+                timeout_ms: Some(120_000),
+                cache_ttl_secs: Some(9_999),
+            }),
         }
         .normalized_and_validated()
         .unwrap();
@@ -1079,6 +1214,12 @@ mod tests {
             valid.sub_agent_models.allowed_models.as_deref(),
             Some(&["model-alpha".to_string(), "model-beta".to_string()][..])
         );
+        let q = valid.quota.as_ref().unwrap();
+        assert_eq!(q.command, "/usr/local/bin/my-quota");
+        assert_eq!(q.args, vec!["--json"]);
+        assert_eq!(q.env.len(), 1);
+        assert_eq!(q.timeout_ms, Some(MAX_QUOTA_TIMEOUT_MS));
+        assert_eq!(q.cache_ttl_secs, Some(MAX_QUOTA_CACHE_TTL_SECS));
 
         let invalid = AgentDefinition {
             id: "bad id!".to_string(),
@@ -1091,6 +1232,7 @@ mod tests {
             allow_as_sub_agent: true,
             sub_agent_modes: SubAgentModeMapping::default(),
             sub_agent_models: SubAgentModelConfig::default(),
+            quota: None,
         };
         assert!(invalid.normalized_and_validated().is_err());
 

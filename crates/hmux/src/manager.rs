@@ -11,13 +11,15 @@ use crate::config::{
 };
 use crate::discovery::discover_system_proxy_env;
 use crate::protocol::{
-    AgentSessionCapabilities, ElicitationDecisionRequest, HistoricalSessionItem,
+    AgentQuotaSnapshot, AgentQuotasListResponse, AgentSessionCapabilities,
+    ElicitationDecisionRequest, HistoricalSessionItem, InternalAgentQuotaBrief,
     InternalAgentSummary, InternalDelegateRequest, InternalDelegateStreamItem,
     InternalWaitSubAgentsRequest, ListHistoricalSessionsResponse, LoadHistoricalSessionRequest,
     PermissionDecisionRequest, ProbeAgentModesResponse, SessionCost, SessionModesSnapshot,
-    SessionOrigin, SessionSnapshot, SubAgentSummary, TabStatus, TokenUsageBreakdown, WsEnvelope,
-    WsEventType, now_millis,
+    SessionOrigin, SessionSnapshot, SubAgentSummary, TabStatus, TestAgentQuotaRequest,
+    TokenUsageBreakdown, WsEnvelope, WsEventType, now_millis,
 };
+use crate::quota::{QuotaManager, QuotaQueryContext};
 use agent_client_protocol::v1::schema::{
     AvailableCommand, CompleteElicitationNotification, CreateElicitationRequest,
     CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction, PermissionOptionId,
@@ -297,6 +299,7 @@ pub struct SessionManager {
     event_history: RwLock<HashMap<String, VecDeque<WsEnvelope>>>,
     ws_tx: broadcast::Sender<WsEnvelope>,
     callback_tx: mpsc::UnboundedSender<ManagerCallbackMsg>,
+    quota_manager: QuotaManager,
 }
 
 enum ManagerCallbackMsg {
@@ -366,6 +369,7 @@ impl SessionManager {
             event_history: RwLock::new(HashMap::new()),
             ws_tx,
             callback_tx,
+            quota_manager: QuotaManager::new(),
         });
 
         let mgr_weak = Arc::downgrade(&manager);
@@ -448,6 +452,7 @@ impl SessionManager {
                 usage,
             } => {
                 let (
+                    agent_id,
                     parent_tab_id,
                     acp_session_id,
                     title,
@@ -486,6 +491,7 @@ impl SessionManager {
                             node.token_usage = Some(u);
                         }
                         (
+                            node.agent_id.clone(),
                             node.parent_tab_id.clone(),
                             node.acp_session_id.clone(),
                             node.title.clone(),
@@ -509,6 +515,9 @@ impl SessionManager {
                         return;
                     }
                 };
+                if stop_reason.is_some() {
+                    self.quota_manager.mark_dirty(&agent_id).await;
+                }
                 self.emit_event(WsEnvelope::new(
                     WsEventType::SessionStatus,
                     tab_id.clone(),
@@ -1056,6 +1065,8 @@ impl SessionManager {
             save_global_config(path, &next_cfg)?;
         }
         *cfg = next_cfg;
+        drop(cfg);
+        self.quota_manager.invalidate(agent_id).await;
         Ok(agent)
     }
 
@@ -1070,7 +1081,116 @@ impl SessionManager {
             save_global_config(path, &next_cfg)?;
         }
         *cfg = next_cfg;
+        drop(cfg);
+        self.quota_manager.invalidate(agent_id).await;
         Ok(())
+    }
+
+    fn broadcast_global_event(&self, envelope: WsEnvelope) {
+        let _ = self.ws_tx.send(envelope);
+    }
+
+    fn emit_quota_updated(&self, snapshot: &AgentQuotaSnapshot) {
+        self.broadcast_global_event(WsEnvelope::new(
+            WsEventType::AgentQuotaUpdated,
+            String::new(),
+            None,
+            serde_json::to_value(snapshot).unwrap_or(Value::Null),
+        ));
+    }
+
+    pub async fn query_agent_quota(
+        &self,
+        agent_id: &str,
+        refresh: bool,
+    ) -> Result<AgentQuotaSnapshot> {
+        let agent = {
+            let cfg = self.config.read().await;
+            cfg.find_agent(agent_id)
+                .cloned()
+                .with_context(|| format!("Unknown agent '{agent_id}'"))?
+        };
+        let (snapshot, refreshed) = self.quota_manager.query_agent(&agent, refresh).await;
+        if refreshed {
+            self.emit_quota_updated(&snapshot);
+        }
+        Ok(snapshot)
+    }
+
+    pub async fn query_all_agent_quotas(
+        &self,
+        refresh: bool,
+        include_unconfigured: bool,
+    ) -> AgentQuotasListResponse {
+        let agents: Vec<AgentDefinition> = {
+            let cfg = self.config.read().await;
+            cfg.agents
+                .iter()
+                .filter(|a| include_unconfigured || a.quota.is_some())
+                .cloned()
+                .collect()
+        };
+        let results = self.quota_manager.query_agents(&agents, refresh).await;
+        let mut items = Vec::with_capacity(results.len());
+        for (snap, refreshed) in results {
+            if refreshed {
+                self.emit_quota_updated(&snap);
+            }
+            items.push(snap);
+        }
+        AgentQuotasListResponse {
+            items,
+            checked_at: now_millis(),
+        }
+    }
+
+    pub async fn test_agent_quota_draft(
+        &self,
+        req: TestAgentQuotaRequest,
+    ) -> Result<AgentQuotaSnapshot> {
+        let normalized_quota = req
+            .quota
+            .normalized_and_validated()?
+            .context("Quota command cannot be empty")?;
+
+        let existing = if let Some(ref aid) = req.agent_id {
+            self.get_agent_definition(aid).await
+        } else {
+            None
+        };
+
+        let ctx = QuotaQueryContext {
+            agent_id: req
+                .agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| existing.as_ref().map(|a| a.id.clone()))
+                .unwrap_or_else(|| "draft".to_string()),
+            agent_name: req
+                .agent_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| existing.as_ref().map(|a| a.name.clone()))
+                .unwrap_or_else(|| "Draft Agent".to_string()),
+            agent_command: req
+                .agent_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| existing.as_ref().map(|a| a.command.clone()))
+                .unwrap_or_default(),
+            agent_env: req
+                .agent_env
+                .or_else(|| existing.as_ref().map(|a| a.env.clone()))
+                .unwrap_or_default(),
+        };
+
+        Ok(self.quota_manager.test_draft(&ctx, &normalized_quota).await)
     }
 
     pub async fn list_sessions(&self) -> Vec<SessionSnapshot> {
@@ -2623,6 +2743,8 @@ impl SessionManager {
     pub async fn internal_list_agents(
         &self,
         token: &str,
+        include_quota: bool,
+        refresh_quota: bool,
     ) -> Result<Vec<InternalAgentSummary>, (u16, String)> {
         let tab_id = self.authenticate_internal_token(token).await?;
 
@@ -2650,20 +2772,22 @@ impl SessionManager {
             collaboration.sub_agent_mode.clone()
         };
 
-        let cfg = self.config.read().await;
-        let allowed = collaboration.allowed_agents_for(&agent_id, &cfg.agents, &call_stack);
-        Ok(allowed
-            .into_iter()
-            .filter_map(|a| {
+        let (allowed_defs, mut summaries): (Vec<AgentDefinition>, Vec<InternalAgentSummary>) = {
+            let cfg = self.config.read().await;
+            let allowed = collaboration.allowed_agents_for(&agent_id, &cfg.agents, &call_stack);
+            let mut defs = Vec::new();
+            let mut list = Vec::new();
+            for a in allowed {
                 let model_policy = collaboration.resolve_sub_agent_model_policy(a);
                 if model_policy
                     .allowed_models
                     .as_ref()
                     .is_some_and(|wl| wl.is_empty())
                 {
-                    return None;
+                    continue;
                 }
-                Some(InternalAgentSummary {
+                defs.push(a.clone());
+                list.push(InternalAgentSummary {
                     id: a.id.clone(),
                     name: a.name.clone(),
                     description: a.description.clone(),
@@ -2674,9 +2798,27 @@ impl SessionManager {
                     },
                     default_model: model_policy.default_model,
                     allowed_models: model_policy.allowed_models,
-                })
-            })
-            .collect())
+                    quota_configured: a.quota.is_some(),
+                    quota: None,
+                });
+            }
+            (defs, list)
+        };
+
+        if include_quota && !allowed_defs.is_empty() {
+            let results = self
+                .quota_manager
+                .query_agents(&allowed_defs, refresh_quota)
+                .await;
+            for (summary, (snap, refreshed)) in summaries.iter_mut().zip(results.into_iter()) {
+                if refreshed {
+                    self.emit_quota_updated(&snap);
+                }
+                summary.quota = Some(InternalAgentQuotaBrief::from(&snap));
+            }
+        }
+
+        Ok(summaries)
     }
 
     async fn apply_sub_agent_model_policy(

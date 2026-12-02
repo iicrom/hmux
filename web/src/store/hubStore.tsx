@@ -10,6 +10,8 @@ import React, {
 import type {
   ActiveUrlElicitation,
   AgentInfo,
+  AgentQuotaSnapshot,
+  AgentQuotasListResponse,
   AgentSessionCapabilities,
   AgentUpsertPayload,
   AvailableCommand,
@@ -35,6 +37,7 @@ import type {
   SessionSnapshot,
   SubAgentSummary,
   TabStatus,
+  TestAgentQuotaPayload,
   ThemeMode,
   TimelineItem,
   TokenUsageBreakdown,
@@ -113,6 +116,8 @@ export interface HubState {
   newModalInitialTab: NewModalTab;
   agentsModalOpen: boolean;
   agentsModalInitialAgentId: string | null;
+  quotaModalOpen: boolean;
+  quotasByAgent: Record<string, AgentQuotaSnapshot>;
   sessionCollabModalTabId: string | null;
   approvalCenterOpen: boolean;
   commandPaletteOpen: boolean;
@@ -147,6 +152,8 @@ const initialState: HubState = {
   newModalInitialTab: "new",
   agentsModalOpen: false,
   agentsModalInitialAgentId: null,
+  quotaModalOpen: false,
+  quotasByAgent: {},
   sessionCollabModalTabId: null,
   approvalCenterOpen: false,
   commandPaletteOpen: false,
@@ -181,6 +188,9 @@ type Action =
       open: boolean;
       initialAgentId?: string | null;
     }
+  | { type: "SET_QUOTA_MODAL_OPEN"; open: boolean }
+  | { type: "UPSERT_AGENT_QUOTA"; snapshot: AgentQuotaSnapshot }
+  | { type: "SET_ALL_AGENT_QUOTAS"; items: AgentQuotaSnapshot[] }
   | { type: "SET_SESSION_COLLAB_MODAL_TAB_ID"; tabId: string | null }
   | { type: "SET_APPROVAL_CENTER_OPEN"; open: boolean }
   | { type: "SET_COMMAND_PALETTE_OPEN"; open: boolean }
@@ -1060,6 +1070,18 @@ function applyWsEnvelope(
       return { ...state, logs };
     }
 
+    case "agent_quota_updated": {
+      const snap = payload as AgentQuotaSnapshot | null;
+      if (!snap || typeof snap.agent_id !== "string") return state;
+      return {
+        ...state,
+        quotasByAgent: {
+          ...state.quotasByAgent,
+          [snap.agent_id]: snap,
+        },
+      };
+    }
+
     case "session_closed": {
       const sessions = { ...state.sessions };
       delete sessions[tab_id];
@@ -1288,6 +1310,32 @@ function reducer(state: HubState, action: Action): HubState {
         agentsModalInitialAgentId: action.open ? (action.initialAgentId ?? null) : null,
       };
 
+    case "SET_QUOTA_MODAL_OPEN":
+      return {
+        ...state,
+        quotaModalOpen: action.open,
+      };
+
+    case "UPSERT_AGENT_QUOTA":
+      return {
+        ...state,
+        quotasByAgent: {
+          ...state.quotasByAgent,
+          [action.snapshot.agent_id]: action.snapshot,
+        },
+      };
+
+    case "SET_ALL_AGENT_QUOTAS": {
+      const next: Record<string, AgentQuotaSnapshot> = {};
+      for (const item of action.items) {
+        next[item.agent_id] = item;
+      }
+      return {
+        ...state,
+        quotasByAgent: next,
+      };
+    }
+
     case "SET_SESSION_COLLAB_MODAL_TAB_ID":
       return {
         ...state,
@@ -1445,6 +1493,7 @@ export interface HubActions {
     initialTab?: NewModalTab
   ) => void;
   setAgentsModalOpen: (open: boolean, initialAgentId?: string | null) => void;
+  setQuotaModalOpen: (open: boolean) => void;
   setSessionCollabModalTabId: (tabId: string | null) => void;
   setApprovalCenterOpen: (open: boolean) => void;
   setCommandPaletteOpen: (open: boolean) => void;
@@ -1480,6 +1529,12 @@ export interface HubActions {
     collaboration: CollaborationConfig
   ) => Promise<SessionSnapshot>;
   probeAgentModes: (agentId: string, cwd?: string) => Promise<ProbeAgentModesResponse>;
+  fetchAllAgentQuotas: (opts?: {
+    refresh?: boolean;
+    includeUnconfigured?: boolean;
+  }) => Promise<AgentQuotasListResponse>;
+  fetchAgentQuota: (agentId: string, refresh?: boolean) => Promise<AgentQuotaSnapshot>;
+  testAgentQuota: (payload: TestAgentQuotaPayload) => Promise<AgentQuotaSnapshot>;
   sendPrompt: (tabId: string, text: string) => Promise<void>;
   setConfigOption: (
     tabId: string,
@@ -1954,6 +2009,10 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
+  const setQuotaModalOpen = useCallback((open: boolean) => {
+    dispatch({ type: "SET_QUOTA_MODAL_OPEN", open });
+  }, []);
+
   const setSessionCollabModalTabId = useCallback((tabId: string | null) => {
     dispatch({ type: "SET_SESSION_COLLAB_MODAL_TAB_ID", tabId });
   }, []);
@@ -2224,6 +2283,50 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     return body;
   }, []);
 
+  const fetchAllAgentQuotas = useCallback(
+    async (opts?: { refresh?: boolean; includeUnconfigured?: boolean }) => {
+      const params = new URLSearchParams();
+      if (opts?.refresh) params.set("refresh", "true");
+      if (opts?.includeUnconfigured === false) params.set("include_unconfigured", "false");
+      const qs = params.toString();
+      const res = await fetch(`/api/agents/quotas${qs ? `?${qs}` : ""}`);
+      const body = (await res.json().catch(() => ({}))) as AgentQuotasListResponse & {
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(body.error ?? `Failed to fetch agent quotas (${res.status})`);
+      }
+      dispatch({ type: "SET_ALL_AGENT_QUOTAS", items: body.items ?? [] });
+      return body;
+    },
+    []
+  );
+
+  const fetchAgentQuota = useCallback(async (agentId: string, refresh = false) => {
+    const res = await fetch(
+      `/api/agents/${encodeURIComponent(agentId)}/quota${refresh ? "?refresh=true" : ""}`
+    );
+    const body = (await res.json().catch(() => ({}))) as AgentQuotaSnapshot & { error?: string };
+    if (!res.ok) {
+      throw new Error(body.error ?? `Failed to fetch agent quota (${res.status})`);
+    }
+    dispatch({ type: "UPSERT_AGENT_QUOTA", snapshot: body });
+    return body;
+  }, []);
+
+  const testAgentQuota = useCallback(async (payload: TestAgentQuotaPayload) => {
+    const res = await fetch("/api/agents/quota/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const body = (await res.json().catch(() => ({}))) as AgentQuotaSnapshot & { error?: string };
+    if (!res.ok) {
+      throw new Error(body.error ?? `Failed to test quota command (${res.status})`);
+    }
+    return body;
+  }, []);
+
   const setSessionMode = useCallback(async (tabId: string, modeId: string) => {
     const res = await fetch(`/api/sessions/${encodeURIComponent(tabId)}/mode`, {
       method: "POST",
@@ -2369,6 +2472,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       setSidebarCollapsed,
       setNewModalOpen,
       setAgentsModalOpen,
+      setQuotaModalOpen,
       setSessionCollabModalTabId,
       setApprovalCenterOpen,
       setCommandPaletteOpen,
@@ -2387,6 +2491,9 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       saveProjectCollaboration,
       updateSessionCollaboration,
       probeAgentModes,
+      fetchAllAgentQuotas,
+      fetchAgentQuota,
+      testAgentQuota,
       sendPrompt,
       setConfigOption,
       setSessionMode,
@@ -2411,6 +2518,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       setSidebarCollapsed,
       setNewModalOpen,
       setAgentsModalOpen,
+      setQuotaModalOpen,
       setSessionCollabModalTabId,
       setApprovalCenterOpen,
       setCommandPaletteOpen,
@@ -2429,6 +2537,9 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       saveProjectCollaboration,
       updateSessionCollaboration,
       probeAgentModes,
+      fetchAllAgentQuotas,
+      fetchAgentQuota,
+      testAgentQuota,
       sendPrompt,
       setConfigOption,
       setSessionMode,

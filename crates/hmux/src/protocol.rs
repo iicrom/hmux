@@ -1,4 +1,6 @@
-use crate::config::{CollaborationConfig, SubAgentModeMapping, SubAgentModelConfig};
+use crate::config::{
+    AgentQuotaConfig, CollaborationConfig, SubAgentModeMapping, SubAgentModelConfig,
+};
 use agent_client_protocol::v1::schema::{
     AvailableCommand, ElicitationContentValue, SessionConfigOption, SessionConfigOptionValue,
 };
@@ -158,6 +160,7 @@ pub enum WsEventType {
     ElicitationResolved,
     ElicitationCompleted,
     AgentStderr,
+    AgentQuotaUpdated,
     SessionClosed,
 }
 
@@ -310,6 +313,137 @@ pub struct UpdateSessionCollaborationRequest {
     pub collaboration: CollaborationConfig,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaStatus {
+    Ok,
+    Warning,
+    Exhausted,
+    Unconfigured,
+    AuthRequired,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaErrorKind {
+    CommandNotFound,
+    Timeout,
+    CommandFailed,
+    InvalidOutput,
+    AuthRequired,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct QuotaBucket {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    pub unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_ms: Option<u64>,
+    #[serde(default)]
+    pub primary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AgentQuotaSnapshot {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub configured: bool,
+    pub status: QuotaStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub buckets: Vec<QuotaBucket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_at: Option<u64>,
+    #[serde(default)]
+    pub cached: bool,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<QuotaErrorKind>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AgentQuotasListResponse {
+    pub items: Vec<AgentQuotaSnapshot>,
+    pub checked_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestAgentQuotaRequest {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub agent_name: Option<String>,
+    #[serde(default)]
+    pub agent_command: Option<String>,
+    #[serde(default)]
+    pub agent_env: Option<HashMap<String, String>>,
+    pub quota: AgentQuotaConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InternalAgentQuotaBrief {
+    pub status: QuotaStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buckets: Vec<QuotaBucket>,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl From<&AgentQuotaSnapshot> for InternalAgentQuotaBrief {
+    fn from(s: &AgentQuotaSnapshot) -> Self {
+        Self {
+            status: s.status,
+            plan: s.plan.clone(),
+            summary: s.summary.clone(),
+            buckets: s.buckets.clone(),
+            stale: s.stale,
+            fetched_at: s.fetched_at,
+            error: s.error.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InternalAgentSummary {
     pub id: String,
@@ -322,6 +456,10 @@ pub struct InternalAgentSummary {
     pub default_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_models: Option<Vec<String>>,
+    #[serde(default)]
+    pub quota_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<InternalAgentQuotaBrief>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -417,6 +555,16 @@ pub enum InternalDelegateStreamItem {
     },
 }
 
+fn deserialize_double_option<'de, T, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentUpsertRequest {
     #[serde(default)]
@@ -437,6 +585,8 @@ pub struct AgentUpsertRequest {
     pub sub_agent_modes: Option<SubAgentModeMapping>,
     #[serde(default)]
     pub sub_agent_models: Option<SubAgentModelConfig>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub quota: Option<Option<AgentQuotaConfig>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

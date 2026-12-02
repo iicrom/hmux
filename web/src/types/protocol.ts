@@ -82,6 +82,78 @@ export interface LoadHistoricalSessionPayload {
   collaboration_override?: CollaborationConfig | null;
 }
 
+export interface AgentQuotaConfig {
+  command: string;
+  args?: string[];
+  env?: Record<string, string>;
+  timeout_ms?: number | null;
+  cache_ttl_secs?: number | null;
+}
+
+export type QuotaStatus =
+  | "ok"
+  | "warning"
+  | "exhausted"
+  | "unconfigured"
+  | "auth_required"
+  | "error";
+
+export type QuotaErrorKind =
+  | "command_not_found"
+  | "timeout"
+  | "command_failed"
+  | "invalid_output"
+  | "auth_required"
+  | "unknown";
+
+export interface QuotaBucket {
+  id: string;
+  label: string;
+  window?: string | null;
+  models?: string[];
+  unit: string;
+  used?: number | null;
+  remaining?: number | null;
+  limit?: number | null;
+  used_percent?: number | null;
+  remaining_percent?: number | null;
+  resets_at?: string | null;
+  resets_at_ms?: number | null;
+  primary?: boolean;
+}
+
+export interface AgentQuotaSnapshot {
+  agent_id: string;
+  agent_name: string;
+  configured: boolean;
+  status: QuotaStatus;
+  plan?: string | null;
+  account?: string | null;
+  summary?: string | null;
+  message?: string | null;
+  buckets: QuotaBucket[];
+  extra?: unknown;
+  fetched_at?: number | null;
+  cached: boolean;
+  stale: boolean;
+  duration_ms?: number | null;
+  error?: string | null;
+  error_kind?: QuotaErrorKind | null;
+}
+
+export interface AgentQuotasListResponse {
+  items: AgentQuotaSnapshot[];
+  checked_at: number;
+}
+
+export interface TestAgentQuotaPayload {
+  agent_id?: string | null;
+  agent_name?: string | null;
+  agent_command?: string | null;
+  agent_env?: Record<string, string>;
+  quota: AgentQuotaConfig;
+}
+
 export interface AgentInfo {
   id: string;
   name: string;
@@ -94,6 +166,9 @@ export interface AgentInfo {
   is_antigravity?: boolean;
   sub_agent_modes?: SubAgentModeMapping;
   sub_agent_models?: SubAgentModelConfig;
+  quota?: AgentQuotaConfig | null;
+  quota_configured?: boolean;
+  quota_command_installed?: boolean;
   installed?: boolean;
   resolved_path?: string | null;
 }
@@ -109,6 +184,7 @@ export interface AgentUpsertPayload {
   allow_as_sub_agent?: boolean;
   sub_agent_modes?: SubAgentModeMapping | null;
   sub_agent_models?: SubAgentModelConfig | null;
+  quota?: AgentQuotaConfig | null;
 }
 
 export interface SessionCost {
@@ -293,6 +369,7 @@ export type WsEventType =
   | "elicitation_resolved"
   | "elicitation_completed"
   | "agent_stderr"
+  | "agent_quota_updated"
   | "session_closed";
 
 export interface WsEnvelope<T = unknown> {

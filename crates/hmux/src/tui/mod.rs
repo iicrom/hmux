@@ -8,11 +8,13 @@ pub mod state;
 pub mod theme;
 pub mod ui;
 
+use crate::config::AgentQuotaConfig;
 use crate::protocol::{
-    AgentUpsertRequest, ConfigOptionInputValue, ElicitationDecisionRequest, FsBrowseResponse,
-    ListHistoricalSessionsResponse, LoadHistoricalSessionRequest, PermissionDecisionRequest,
-    ProjectCheckResponse, ServerRuntimeInfo, SessionRestoreMode, SessionSnapshot,
-    SetConfigOptionRequest, TabStatus, WsEnvelope,
+    AgentQuotaSnapshot, AgentQuotasListResponse, AgentUpsertRequest, ConfigOptionInputValue,
+    ElicitationDecisionRequest, FsBrowseResponse, ListHistoricalSessionsResponse,
+    LoadHistoricalSessionRequest, PermissionDecisionRequest, ProjectCheckResponse,
+    ServerRuntimeInfo, SessionRestoreMode, SessionSnapshot, SetConfigOptionRequest, TabStatus,
+    TestAgentQuotaRequest, WsEnvelope,
 };
 use crate::tui::client::{AgentInfo, HubApiClient, WsStreamEvent};
 use crate::tui::selection::{HitMap, HitTarget, PaneSelection, ScrollTarget};
@@ -24,8 +26,8 @@ use crate::tui::state::{
     ActiveModal, ActiveUrlElicitation, AgentModalFocus, AgentsConfigModalState,
     ApprovalCenterState, CommandPaletteState, ConfigSelectModalState, DirPickerFocus,
     DirectoryPickerState, ElicitationFieldValue, FocusZone, InteractionMode,
-    NewModalFocus, NewModalTab, NewSessionModalState, PaneTarget, SessionCollabModalState,
-    TimelineItem, TuiState,
+    NewModalFocus, NewModalTab, NewSessionModalState, PaneTarget, QuotaOverviewModalState,
+    SessionCollabModalState, TimelineItem, TuiState,
 };
 use crate::tui::ui::modals::filtered_command_palette_items;
 use crate::tui::ui::{UiRenderOutcome, render_app};
@@ -103,6 +105,12 @@ enum AsyncEvent {
         agent_id: String,
         result: Result<(), String>,
     },
+    QuotasLoaded(Result<AgentQuotasListResponse, String>),
+    AgentQuotaLoaded {
+        agent_id: String,
+        result: Result<AgentQuotaSnapshot, String>,
+    },
+    AgentQuotaTested(Result<AgentQuotaSnapshot, String>),
     SessionCollabUpdated(Result<SessionSnapshot, String>),
     ActionError(String),
 }
@@ -623,6 +631,56 @@ fn handle_async_event(
                 }
             }
         }
+        AsyncEvent::QuotasLoaded(res) => {
+            if let Ok(list) = &res {
+                for item in &list.items {
+                    state
+                        .quotas_by_agent
+                        .insert(item.agent_id.clone(), item.clone());
+                }
+            }
+            if let ActiveModal::QuotaOverview(qm) = &mut state.modal {
+                qm.loading = false;
+                qm.refreshing_ids.clear();
+                if let Err(err) = res {
+                    qm.error = Some(err);
+                } else {
+                    qm.error = None;
+                }
+            }
+        }
+        AsyncEvent::AgentQuotaLoaded { agent_id, result } => {
+            match result {
+                Ok(snap) => {
+                    state.quotas_by_agent.insert(snap.agent_id.clone(), snap);
+                    if let ActiveModal::QuotaOverview(qm) = &mut state.modal {
+                        qm.refreshing_ids.remove(&agent_id);
+                        qm.error = None;
+                    }
+                }
+                Err(err) => {
+                    if let ActiveModal::QuotaOverview(qm) = &mut state.modal {
+                        qm.refreshing_ids.remove(&agent_id);
+                        qm.error = Some(err);
+                    }
+                }
+            }
+        }
+        AsyncEvent::AgentQuotaTested(res) => {
+            if let ActiveModal::AgentsConfig(ag) = &mut state.modal {
+                ag.testing_quota = false;
+                match res {
+                    Ok(snap) => {
+                        ag.quota_test_result = Some(snap);
+                        ag.quota_test_error = None;
+                    }
+                    Err(err) => {
+                        ag.quota_test_result = None;
+                        ag.quota_test_error = Some(err);
+                    }
+                }
+            }
+        }
         AsyncEvent::ProjectCollabSaved(res) => {
             if let ActiveModal::NewSession(ns) = &mut state.modal {
                 ns.collab_saving = false;
@@ -763,6 +821,12 @@ fn handle_paste_event(raw: &str, state: &mut TuiState) {
             AgentModalFocus::ContextWindow => ag.context_window.insert_str(raw),
             AgentModalFocus::ReadOnlyMode => ag.read_only_mode.insert_str(raw),
             AgentModalFocus::ReadWriteMode => ag.read_write_mode.insert_str(raw),
+            AgentModalFocus::SubDefaultModel => ag.sub_default_model.insert_str(raw),
+            AgentModalFocus::SubAllowedModels => ag.sub_allowed_models.insert_str(raw),
+            AgentModalFocus::QuotaCommand => ag.quota_command.insert_str(raw),
+            AgentModalFocus::QuotaArgs => ag.quota_args.insert_str(raw),
+            AgentModalFocus::QuotaTimeout => ag.quota_timeout.insert_str(raw),
+            AgentModalFocus::QuotaCacheTtl => ag.quota_cache_ttl.insert_str(raw),
             AgentModalFocus::EnvText => ag.env_lines.insert_str(raw),
             _ => {}
         },
@@ -935,6 +999,10 @@ fn handle_key_event(
                     &state.agents,
                     None,
                 ));
+                return;
+            }
+            KeyCode::Char('q') | KeyCode::Char('Q') => {
+                open_quota_overview_modal(state, api, tx, false);
                 return;
             }
             KeyCode::Char('s') | KeyCode::Char('S') => {
@@ -1668,6 +1736,9 @@ fn handle_modal_key(
         ActiveModal::AgentsConfig(_) => {
             handle_agents_config_key(key, state, api, tx);
         }
+        ActiveModal::QuotaOverview(_) => {
+            handle_quota_overview_key(key, state, api, tx);
+        }
         ActiveModal::SessionCollab(_) => {
             handle_session_collab_key(key, state, api, tx);
         }
@@ -2175,6 +2246,10 @@ fn handle_agents_config_key(
         submit_agent_config_form(ag, api, tx);
         return;
     }
+    if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('t') {
+        trigger_test_agent_quota(ag, api, tx);
+        return;
+    }
 
     if key.code == KeyCode::Tab {
         ag.focus = match ag.focus {
@@ -2194,7 +2269,11 @@ fn handle_agents_config_key(
             AgentModalFocus::ReadOnlyMode => AgentModalFocus::ReadWriteMode,
             AgentModalFocus::ReadWriteMode => AgentModalFocus::SubDefaultModel,
             AgentModalFocus::SubDefaultModel => AgentModalFocus::SubAllowedModels,
-            AgentModalFocus::SubAllowedModels => AgentModalFocus::AllowAsSubAgent,
+            AgentModalFocus::SubAllowedModels => AgentModalFocus::QuotaCommand,
+            AgentModalFocus::QuotaCommand => AgentModalFocus::QuotaArgs,
+            AgentModalFocus::QuotaArgs => AgentModalFocus::QuotaTimeout,
+            AgentModalFocus::QuotaTimeout => AgentModalFocus::QuotaCacheTtl,
+            AgentModalFocus::QuotaCacheTtl => AgentModalFocus::AllowAsSubAgent,
             AgentModalFocus::AllowAsSubAgent => AgentModalFocus::EnvText,
             AgentModalFocus::EnvText => AgentModalFocus::List,
         };
@@ -2246,6 +2325,18 @@ fn handle_agents_config_key(
         }
         AgentModalFocus::SubAllowedModels => {
             ag.sub_allowed_models.handle_key(key);
+        }
+        AgentModalFocus::QuotaCommand => {
+            ag.quota_command.handle_key(key);
+        }
+        AgentModalFocus::QuotaArgs => {
+            ag.quota_args.handle_key(key);
+        }
+        AgentModalFocus::QuotaTimeout => {
+            ag.quota_timeout.handle_key(key);
+        }
+        AgentModalFocus::QuotaCacheTtl => {
+            ag.quota_cache_ttl.handle_key(key);
         }
         AgentModalFocus::AllowAsSubAgent => {
             if key.code == KeyCode::Char(' ') || key.code == KeyCode::Enter {
@@ -2357,6 +2448,14 @@ fn submit_agent_config_form(
         return;
     }
 
+    let quota = match parse_draft_quota_from_form(ag) {
+        Ok(q) => q,
+        Err(msg) => {
+            ag.error = Some(msg);
+            return;
+        }
+    };
+
     let req = AgentUpsertRequest {
         id: id.clone(),
         name,
@@ -2368,6 +2467,7 @@ fn submit_agent_config_form(
         allow_as_sub_agent: Some(ag.allow_as_sub_agent),
         sub_agent_modes,
         sub_agent_models: Some(sub_agent_models),
+        quota: Some(quota),
     };
 
     let created = ag.creating;
@@ -2388,6 +2488,183 @@ fn submit_agent_config_form(
             result: res,
         });
     });
+}
+
+fn parse_draft_quota_from_form(
+    ag: &AgentsConfigModalState,
+) -> std::result::Result<Option<AgentQuotaConfig>, String> {
+    let cmd = ag.quota_command.as_str().trim().to_string();
+    let args = split_shell_args(ag.quota_args.as_str());
+    if cmd.is_empty() {
+        if !args.is_empty() {
+            return Err("已填写额度命令参数，请同时填写额度查询命令".to_string());
+        }
+        return Ok(None);
+    }
+    let timeout_raw = ag.quota_timeout.as_str().trim();
+    let timeout_ms = if timeout_raw.is_empty() {
+        None
+    } else {
+        match timeout_raw.parse::<u64>() {
+            Ok(v) if (1_000..=60_000).contains(&v) => Some(v),
+            _ => return Err("额度超时须为 1000 ~ 60000 之间的整数（毫秒）".to_string()),
+        }
+    };
+    let ttl_raw = ag.quota_cache_ttl.as_str().trim();
+    let cache_ttl_secs = if ttl_raw.is_empty() {
+        None
+    } else {
+        match ttl_raw.parse::<u64>() {
+            Ok(v) if v <= 3_600 => Some(v),
+            _ => return Err("缓存 TTL 须为 0 ~ 3600 之间的整数（秒）".to_string()),
+        }
+    };
+    Ok(Some(AgentQuotaConfig {
+        command: cmd,
+        args,
+        env: ag.quota_env.clone(),
+        timeout_ms,
+        cache_ttl_secs,
+    }))
+}
+
+fn trigger_test_agent_quota(
+    ag: &mut AgentsConfigModalState,
+    api: &Arc<HubApiClient>,
+    tx: &mpsc::UnboundedSender<AsyncEvent>,
+) {
+    ag.quota_test_error = None;
+    ag.quota_test_result = None;
+    let quota = match parse_draft_quota_from_form(ag) {
+        Ok(Some(q)) => q,
+        Ok(None) => {
+            ag.quota_test_error = Some("请先填写额度查询命令后再测试".to_string());
+            return;
+        }
+        Err(msg) => {
+            ag.quota_test_error = Some(msg);
+            return;
+        }
+    };
+    let mut env = HashMap::new();
+    for line in ag.env_lines.as_str().lines() {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let kt = k.trim();
+            if !kt.is_empty() {
+                env.insert(kt.to_string(), v.to_string());
+            }
+        }
+    }
+    let req = TestAgentQuotaRequest {
+        agent_id: (!ag.id.as_str().trim().is_empty()).then(|| ag.id.as_str().trim().to_string()),
+        agent_name: (!ag.name.as_str().trim().is_empty())
+            .then(|| ag.name.as_str().trim().to_string()),
+        agent_command: (!ag.command.as_str().trim().is_empty())
+            .then(|| ag.command.as_str().trim().to_string()),
+        agent_env: Some(env),
+        quota,
+    };
+    ag.testing_quota = true;
+    let api_c = Arc::clone(api);
+    let tx_c = tx.clone();
+    tokio::spawn(async move {
+        let res = api_c.test_agent_quota(&req).await.map_err(|e| e.to_string());
+        let _ = tx_c.send(AsyncEvent::AgentQuotaTested(res));
+    });
+}
+
+fn open_quota_overview_modal(
+    state: &mut TuiState,
+    api: &Arc<HubApiClient>,
+    tx: &mpsc::UnboundedSender<AsyncEvent>,
+    refresh: bool,
+) {
+    state.modal = ActiveModal::QuotaOverview(QuotaOverviewModalState {
+        selected_idx: 0,
+        loading: true,
+        refreshing_ids: std::collections::HashSet::new(),
+        error: None,
+    });
+    let api_c = Arc::clone(api);
+    let tx_c = tx.clone();
+    tokio::spawn(async move {
+        let res = api_c
+            .fetch_all_agent_quotas(refresh)
+            .await
+            .map_err(|e| e.to_string());
+        let _ = tx_c.send(AsyncEvent::QuotasLoaded(res));
+    });
+}
+
+fn spawn_refresh_single_quota(
+    state: &mut TuiState,
+    agent_id: String,
+    api: &Arc<HubApiClient>,
+    tx: &mpsc::UnboundedSender<AsyncEvent>,
+) {
+    if let ActiveModal::QuotaOverview(qm) = &mut state.modal {
+        qm.refreshing_ids.insert(agent_id.clone());
+        qm.error = None;
+    }
+    let api_c = Arc::clone(api);
+    let tx_c = tx.clone();
+    tokio::spawn(async move {
+        let res = api_c
+            .fetch_agent_quota(&agent_id, true)
+            .await
+            .map_err(|e| e.to_string());
+        let _ = tx_c.send(AsyncEvent::AgentQuotaLoaded {
+            agent_id,
+            result: res,
+        });
+    });
+}
+
+fn handle_quota_overview_key(
+    key: KeyEvent,
+    state: &mut TuiState,
+    api: &Arc<HubApiClient>,
+    tx: &mpsc::UnboundedSender<AsyncEvent>,
+) {
+    let agent_ids: Vec<String> = state.agents.iter().map(|a| a.id.clone()).collect();
+    let count = agent_ids.len();
+    match key.code {
+        KeyCode::Down | KeyCode::Char('j') if count > 0 => {
+            if let ActiveModal::QuotaOverview(qm) = &mut state.modal {
+                qm.selected_idx = (qm.selected_idx + 1) % count;
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') if count > 0 => {
+            if let ActiveModal::QuotaOverview(qm) = &mut state.modal {
+                qm.selected_idx = (qm.selected_idx + count - 1) % count;
+            }
+        }
+        KeyCode::Char('R') => {
+            open_quota_overview_modal(state, api, tx, true);
+        }
+        KeyCode::Char('r') if count > 0 => {
+            let idx = if let ActiveModal::QuotaOverview(qm) = &state.modal {
+                qm.selected_idx.min(count - 1)
+            } else {
+                0
+            };
+            spawn_refresh_single_quota(state, agent_ids[idx].clone(), api, tx);
+        }
+        KeyCode::Char('e') | KeyCode::Enter if count > 0 => {
+            let idx = if let ActiveModal::QuotaOverview(qm) = &state.modal {
+                qm.selected_idx.min(count - 1)
+            } else {
+                0
+            };
+            let target = agent_ids[idx].clone();
+            state.modal = ActiveModal::AgentsConfig(AgentsConfigModalState::from_agents(
+                &state.agents,
+                Some(&target),
+            ));
+        }
+        _ => {}
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2585,6 +2862,9 @@ fn dispatch_hit_target(
         HitTarget::TopToggleSplit => state.split_mode = !state.split_mode,
         HitTarget::TopSwapPanes => state.swap_panes(),
         HitTarget::TopToggleLogs => state.drawer_open = !state.drawer_open,
+        HitTarget::TopQuota => {
+            open_quota_overview_modal(state, api, tx, false);
+        }
         HitTarget::TopAgentsConfig => {
             state.modal = ActiveModal::AgentsConfig(AgentsConfigModalState::from_agents(
                 &state.agents,
@@ -3327,6 +3607,28 @@ fn dispatch_hit_target(
                 submit_agent_config_form(ag, api, tx);
             }
         }
+        HitTarget::ModalAgentConfigTestQuota => {
+            if let ActiveModal::AgentsConfig(ag) = &mut state.modal {
+                trigger_test_agent_quota(ag, api, tx);
+            }
+        }
+        HitTarget::ModalQuotaRefreshAll => {
+            open_quota_overview_modal(state, api, tx, true);
+        }
+        HitTarget::ModalQuotaRefreshAgent(agent_id) => {
+            spawn_refresh_single_quota(state, agent_id, api, tx);
+        }
+        HitTarget::ModalQuotaEditAgent(agent_id) => {
+            state.modal = ActiveModal::AgentsConfig(AgentsConfigModalState::from_agents(
+                &state.agents,
+                Some(&agent_id),
+            ));
+        }
+        HitTarget::ModalQuotaRow(idx) => {
+            if let ActiveModal::QuotaOverview(qm) = &mut state.modal {
+                qm.selected_idx = idx;
+            }
+        }
         HitTarget::ModalAgentConfigDelete => {
             if let ActiveModal::AgentsConfig(ag) = &mut state.modal
                 && !ag.creating
@@ -3502,6 +3804,8 @@ fn execute_palette_item(
         open_new_session_modal(state, api, tx, state.focused_pane_target(), NewModalTab::New, None);
     } else if id == "history-sessions" {
         open_new_session_modal(state, api, tx, state.focused_pane_target(), NewModalTab::History, None);
+    } else if id == "agent-quotas" {
+        open_quota_overview_modal(state, api, tx, false);
     } else if id == "manage-agents" {
         state.modal = ActiveModal::AgentsConfig(AgentsConfigModalState::from_agents(
             &state.agents,
@@ -3650,6 +3954,11 @@ fn submit_prompt_or_local_slash(
                         &state.agents,
                         None,
                     ));
+                    return;
+                }
+                "quota" => {
+                    state.pane_state_mut(pane).composer.clear();
+                    open_quota_overview_modal(state, api, tx, false);
                     return;
                 }
                 "approval" => {
@@ -3975,6 +4284,9 @@ mod tests {
             is_antigravity: false,
             sub_agent_modes: crate::config::SubAgentModeMapping::default(),
             sub_agent_models: crate::config::SubAgentModelConfig::default(),
+            quota: None,
+            quota_configured: false,
+            quota_command_installed: false,
             installed: true,
             resolved_path: Some("/usr/local/bin/claude".to_string()),
         }];

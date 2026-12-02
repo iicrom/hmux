@@ -5,5 +5,6 @@ pub mod discovery;
 pub mod manager;
 pub mod mcp_relay;
 pub mod protocol;
+pub mod quota;
 pub mod server;
 pub mod tui;

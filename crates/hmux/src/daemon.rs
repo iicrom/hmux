@@ -2,7 +2,11 @@ use crate::config::{
     load_or_create_global_config, runtime_dir_for_config, server_log_path, server_state_path,
     HubConfig,
 };
-use crate::protocol::{ServerInfoResponse, ServerRuntimeInfo, SessionSnapshot, TabStatus};
+use crate::protocol::{
+    AgentQuotaSnapshot, AgentQuotasListResponse, QuotaBucket, QuotaStatus, ServerInfoResponse,
+    ServerRuntimeInfo, SessionSnapshot, TabStatus, now_millis,
+};
+use crate::quota::QuotaManager;
 use anyhow::{Context, Result, bail};
 use std::fs::OpenOptions;
 use std::path::Path;
@@ -387,5 +391,244 @@ pub async fn print_server_status_and_sessions(
         }
     }
 
+    Ok(())
+}
+
+fn format_quota_status_badge(status: QuotaStatus) -> &'static str {
+    match status {
+        QuotaStatus::Ok => "● ok",
+        QuotaStatus::Warning => "▲ warning",
+        QuotaStatus::Exhausted => "✕ exhausted",
+        QuotaStatus::Unconfigured => "○ unconfigured",
+        QuotaStatus::AuthRequired => "🔑 auth_required",
+        QuotaStatus::Error => "! error",
+    }
+}
+
+fn format_reset_countdown(resets_at_ms: Option<u64>, resets_at: Option<&str>) -> Option<String> {
+    if let Some(target) = resets_at_ms {
+        let now = now_millis();
+        if target <= now {
+            return Some("resets soon".to_string());
+        }
+        let secs = (target - now) / 1000;
+        let days = secs / 86_400;
+        let hours = (secs % 86_400) / 3600;
+        let mins = (secs % 3600) / 60;
+        return Some(if days > 0 {
+            format!("resets in {days}d {hours}h")
+        } else if hours > 0 {
+            format!("resets in {hours}h {mins}m")
+        } else if mins > 0 {
+            format!("resets in {mins}m")
+        } else {
+            format!("resets in {secs}s")
+        });
+    }
+    resets_at.map(|s| format!("resets {s}"))
+}
+
+fn render_ascii_bar(percent: f64, width: usize) -> String {
+    let clamped = percent.clamp(0.0, 100.0);
+    let filled = ((clamped / 100.0) * width as f64).round() as usize;
+    let filled = filled.min(width);
+    format!(
+        "[{}{}]",
+        "█".repeat(filled),
+        "░".repeat(width.saturating_sub(filled))
+    )
+}
+
+fn format_bucket_line(b: &QuotaBucket) -> String {
+    let mut parts = Vec::new();
+    let bar_part = b
+        .remaining_percent
+        .map(|rp| format!("{} {:>5.1}% left", render_ascii_bar(rp, 12), rp));
+    if let Some(bp) = bar_part {
+        parts.push(bp);
+    }
+    let unit_lower = b.unit.to_ascii_lowercase();
+    if unit_lower != "percent" {
+        match (b.remaining, b.limit) {
+            (Some(rem), Some(lim)) if unit_lower == "usd" || unit_lower == "$" => {
+                parts.push(format!("(${rem:.2} / ${lim:.2})"));
+            }
+            (Some(rem), Some(lim)) => {
+                parts.push(format!("({rem:.0} / {lim:.0} {})", b.unit));
+            }
+            (Some(rem), None) if unit_lower == "usd" || unit_lower == "$" => {
+                parts.push(format!("(${rem:.2})"));
+            }
+            (Some(rem), None) => {
+                parts.push(format!("({rem:.0} {})", b.unit));
+            }
+            _ => {}
+        }
+    }
+    if !b.models.is_empty() {
+        parts.push(format!("[{}]", b.models.join(", ")));
+    }
+    if let Some(cd) = format_reset_countdown(b.resets_at_ms, b.resets_at.as_deref()) {
+        parts.push(cd);
+    }
+    let label = if let Some(ref w) = b.window {
+        if b.label.contains(w) {
+            b.label.clone()
+        } else {
+            format!("{} ({w})", b.label)
+        }
+    } else {
+        b.label.clone()
+    };
+    format!("    - {:<18} {}", label, parts.join(" · "))
+}
+
+fn print_quota_snapshot_pretty(s: &AgentQuotaSnapshot) {
+    let mut header_tags = Vec::new();
+    if let Some(ref plan) = s.plan {
+        header_tags.push(plan.clone());
+    }
+    if let Some(ref acc) = s.account {
+        header_tags.push(acc.clone());
+    }
+    if s.stale {
+        header_tags.push("stale".to_string());
+    } else if s.cached {
+        header_tags.push("cached".to_string());
+    }
+    let meta = if header_tags.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", header_tags.join(" · "))
+    };
+    println!(
+        "  • {} ({}) [{}]{}",
+        s.agent_name,
+        s.agent_id,
+        format_quota_status_badge(s.status),
+        meta
+    );
+    if s.buckets.is_empty() {
+        if let Some(ref summary) = s.summary {
+            println!("    {summary}");
+        }
+    } else {
+        for b in &s.buckets {
+            println!("{}", format_bucket_line(b));
+        }
+    }
+    if let Some(ref err) = s.error {
+        println!("    ⚠ {err}");
+    } else if let Some(ref msg) = s.message
+        && s.buckets.is_empty()
+    {
+        println!("    {msg}");
+    }
+}
+
+pub async fn print_agent_quotas(
+    config_path: &Path,
+    bind_override: Option<&str>,
+    agent_id: Option<&str>,
+    refresh: bool,
+    json_output: bool,
+) -> Result<()> {
+    let server_opt = discover_running_server(config_path, bind_override).await?;
+
+    if let Some(target_id) = agent_id {
+        let snapshot: AgentQuotaSnapshot = if let Some((runtime, _info)) = server_opt {
+            let client = build_loopback_http_client(Duration::from_secs(70))?;
+            let url = format!(
+                "{}/api/agents/{}/quota?refresh={}",
+                runtime.http_base_url,
+                target_id,
+                if refresh { "true" } else { "false" }
+            );
+            let resp = client
+                .get(&url)
+                .send()
+                .await
+                .with_context(|| format!("Failed to query quota from {url}"))?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                bail!("Server returned {status}: {body}");
+            }
+            resp.json().await.context("Failed to decode quota JSON")?
+        } else {
+            let cfg = load_or_create_global_config(config_path)?;
+            let agent = cfg
+                .find_agent(target_id)
+                .cloned()
+                .with_context(|| format!("Unknown agent '{target_id}'"))?;
+            let qm = QuotaManager::new();
+            qm.query_agent(&agent, true).await.0
+        };
+
+        if json_output {
+            println!("{}", serde_json::to_string_pretty(&snapshot)?);
+        } else {
+            print_quota_snapshot_pretty(&snapshot);
+        }
+        return Ok(());
+    }
+
+    let (resp, via_server): (AgentQuotasListResponse, bool) = if let Some((runtime, _info)) = server_opt {
+        let client = build_loopback_http_client(Duration::from_secs(70))?;
+        let url = format!(
+            "{}/api/agents/quotas?refresh={}",
+            runtime.http_base_url,
+            if refresh { "true" } else { "false" }
+        );
+        let http_resp = client
+            .get(&url)
+            .send()
+            .await
+            .with_context(|| format!("Failed to query quotas from {url}"))?;
+        if !http_resp.status().is_success() {
+            let status = http_resp.status();
+            let body = http_resp.text().await.unwrap_or_default();
+            bail!("Server returned {status}: {body}");
+        }
+        (
+            http_resp.json().await.context("Failed to decode quotas JSON")?,
+            true,
+        )
+    } else {
+        let cfg = load_or_create_global_config(config_path)?;
+        let qm = QuotaManager::new();
+        let items = qm
+            .query_agents(&cfg.agents, true)
+            .await
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        (
+            AgentQuotasListResponse {
+                items,
+                checked_at: now_millis(),
+            },
+            false,
+        )
+    };
+
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(());
+    }
+
+    let mode_note = if via_server {
+        "via hmux-server"
+    } else {
+        "local standalone (hmux-server not running)"
+    };
+    println!("Agent Quotas ({mode_note}) · {} agents", resp.items.len());
+    if resp.items.is_empty() {
+        println!("  (no agents configured in {})", config_path.display());
+        return Ok(());
+    }
+    for item in &resp.items {
+        print_quota_snapshot_pretty(item);
+    }
     Ok(())
 }

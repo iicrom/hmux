@@ -5,8 +5,9 @@ use hmux::config::{
     server_state_path,
 };
 use hmux::daemon::{
-    ensure_server_running, kill_running_server, print_server_status_and_sessions,
-    remove_server_runtime_info_if_matches, write_server_runtime_info,
+    ensure_server_running, kill_running_server, print_agent_quotas,
+    print_server_status_and_sessions, remove_server_runtime_info_if_matches,
+    write_server_runtime_info,
 };
 use hmux::protocol::{now_millis, ServerRuntimeInfo};
 use hmux::server::{ServerControl, build_router_with_control};
@@ -68,6 +69,17 @@ enum Commands {
     /// Show hmux-server status and active ACP session tree
     #[command(visible_alias = "status")]
     Ls,
+    /// Query external account quota for configured agents
+    Quota {
+        /// Optional agent ID to query (omit to query all configured agents)
+        agent_id: Option<String>,
+        /// Bypass server TTL cache and force a fresh query
+        #[arg(short = 'r', long)]
+        refresh: bool,
+        /// Output raw JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Run hmux-server in the foreground (hosting REST, WebSocket, and static Web UI)
     Serve {
         /// Internal flag used when spawning detached background daemon
@@ -183,6 +195,20 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Ls) => {
             print_server_status_and_sessions(&config_path, cli.bind.as_deref()).await
+        }
+        Some(Commands::Quota {
+            agent_id,
+            refresh,
+            json,
+        }) => {
+            print_agent_quotas(
+                &config_path,
+                cli.bind.as_deref(),
+                agent_id.as_deref(),
+                refresh,
+                json,
+            )
+            .await
         }
         Some(Commands::Serve { daemon: _ }) => {
             init_tracing();

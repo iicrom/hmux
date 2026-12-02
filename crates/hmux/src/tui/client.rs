@@ -1,10 +1,12 @@
-use crate::config::{CollaborationConfig, SubAgentModeMapping, SubAgentModelConfig};
+use crate::config::{
+    AgentQuotaConfig, CollaborationConfig, SubAgentModeMapping, SubAgentModelConfig,
+};
 use crate::protocol::{
-    AgentUpsertRequest, CreateSessionRequest, ElicitationDecisionRequest, FsBrowseResponse,
-    FsMkdirRequest, ListHistoricalSessionsResponse, LoadHistoricalSessionRequest,
-    PermissionDecisionRequest, ProjectCheckResponse, SaveProjectCollaborationRequest,
-    SendPromptRequest, SessionSnapshot, SetConfigOptionRequest, SetSessionModePayload,
-    UpdateSessionCollaborationRequest, WsEnvelope,
+    AgentQuotaSnapshot, AgentQuotasListResponse, AgentUpsertRequest, CreateSessionRequest,
+    ElicitationDecisionRequest, FsBrowseResponse, FsMkdirRequest, ListHistoricalSessionsResponse,
+    LoadHistoricalSessionRequest, PermissionDecisionRequest, ProjectCheckResponse,
+    SaveProjectCollaborationRequest, SendPromptRequest, SessionSnapshot, SetConfigOptionRequest,
+    SetSessionModePayload, TestAgentQuotaRequest, UpdateSessionCollaborationRequest, WsEnvelope,
 };
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
@@ -38,6 +40,12 @@ pub struct AgentInfo {
     pub sub_agent_modes: SubAgentModeMapping,
     #[serde(default)]
     pub sub_agent_models: SubAgentModelConfig,
+    #[serde(default)]
+    pub quota: Option<AgentQuotaConfig>,
+    #[serde(default)]
+    pub quota_configured: bool,
+    #[serde(default)]
+    pub quota_command_installed: bool,
     #[serde(default = "default_installed")]
     pub installed: bool,
     #[serde(default)]
@@ -141,6 +149,55 @@ impl HubApiClient {
         let resp = self
             .http
             .get(format!("{}/api/agents", self.base_url))
+            .send()
+            .await?;
+        Self::parse_json_or_error(resp).await
+    }
+
+    pub async fn fetch_all_agent_quotas(&self, refresh: bool) -> Result<AgentQuotasListResponse> {
+        let url = format!(
+            "{}/api/agents/quotas?refresh={}&include_unconfigured=true",
+            self.base_url,
+            if refresh { "true" } else { "false" }
+        );
+        let resp = self
+            .http
+            .get(url)
+            .timeout(Duration::from_secs(70))
+            .send()
+            .await?;
+        Self::parse_json_or_error(resp).await
+    }
+
+    pub async fn fetch_agent_quota(
+        &self,
+        agent_id: &str,
+        refresh: bool,
+    ) -> Result<AgentQuotaSnapshot> {
+        let url = format!(
+            "{}/api/agents/{}/quota?refresh={}",
+            self.base_url,
+            agent_id,
+            if refresh { "true" } else { "false" }
+        );
+        let resp = self
+            .http
+            .get(url)
+            .timeout(Duration::from_secs(70))
+            .send()
+            .await?;
+        Self::parse_json_or_error(resp).await
+    }
+
+    pub async fn test_agent_quota(
+        &self,
+        req: &TestAgentQuotaRequest,
+    ) -> Result<AgentQuotaSnapshot> {
+        let resp = self
+            .http
+            .post(format!("{}/api/agents/quota/test", self.base_url))
+            .timeout(Duration::from_secs(70))
+            .json(req)
             .send()
             .await?;
         Self::parse_json_or_error(resp).await

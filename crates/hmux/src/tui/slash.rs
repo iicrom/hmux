@@ -258,6 +258,7 @@ pub fn build_slash_entries(
                 ("split", "切换左右/上下双屏并列视图", SlashActionMode::LocalAction),
                 ("logs", "展开/收起底部 ACP & Stderr 调试日志抽屉", SlashActionMode::LocalAction),
                 ("agents", "打开全局 Agents 配置管理", SlashActionMode::LocalAction),
+                ("quota", "查看全局 Agent 额度总览", SlashActionMode::LocalAction),
                 ("approval", "打开跨会话全局审批与交互中心", SlashActionMode::LocalAction),
                 ("close", "关闭当前会话并销毁进程树", SlashActionMode::LocalAction),
                 ("detach", "退出 TUI（后台 hmux-server 持续运行）", SlashActionMode::LocalAction),
