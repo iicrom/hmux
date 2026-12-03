@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHub } from "../store/hubStore";
 import type {
   AgentSessionCapabilities,
@@ -87,6 +87,11 @@ export const NewSessionModal: React.FC = () => {
   const [collabError, setCollabError] = useState<string | null>(null);
   const [collabExpanded, setCollabExpanded] = useState(false);
 
+  const collabDirtyRef = useRef(false);
+  const modeTabRef = useRef<NewModalTab>(modeTab);
+  collabDirtyRef.current = collabDirty;
+  modeTabRef.current = modeTab;
+
   // History browser state
   const [historyScope, setHistoryScope] = useState<"all" | "cwd">("all");
   const [historyQuery, setHistoryQuery] = useState("");
@@ -109,6 +114,10 @@ export const NewSessionModal: React.FC = () => {
     setError(null);
     setHistoryError(null);
     setConfirmDeleteId(null);
+    setCollabDirty(false);
+    setCollabExpanded(false);
+    setCollabError(null);
+    setCollabNotice(null);
     if (
       state.newModalInitialAgentId &&
       state.agents.some((a) => a.id === state.newModalInitialAgentId)
@@ -157,25 +166,35 @@ export const NewSessionModal: React.FC = () => {
     const trimmed = cwd.trim();
     if (!trimmed) {
       setProjectCheck(null);
-      setCollabDirty(false);
+      if (modeTabRef.current === "new") {
+        setCollabDirty(false);
+      }
       return;
     }
+    let cancelled = false;
     const timer = setTimeout(async () => {
       setChecking(true);
       try {
         const res = await fetch(`/api/projects/check?cwd=${encodeURIComponent(trimmed)}`);
-        if (res.ok) {
+        if (res.ok && !cancelled) {
           const data = (await res.json()) as ProjectCheckResponse;
           setProjectCheck(data);
-          syncCollabFromProjectCheck(data);
+          if (modeTabRef.current === "new" || !collabDirtyRef.current) {
+            syncCollabFromProjectCheck(data);
+          }
         }
       } catch {
         // ignore transient errors
       } finally {
-        setChecking(false);
+        if (!cancelled) {
+          setChecking(false);
+        }
       }
     }, 200);
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [cwd, state.newModalOpen, syncCollabFromProjectCheck]);
 
   const loadHistoryList = useCallback(
@@ -238,7 +257,7 @@ export const NewSessionModal: React.FC = () => {
     }
   };
 
-  const buildCollaborationConfig = (): CollaborationConfig =>
+  const buildCollaborationConfig = (targetCwd?: string): CollaborationConfig =>
     buildCleanCollaborationConfig({
       enabled: collabEnabled,
       allowedSubAgents: collabAllowedAgents,
@@ -246,9 +265,22 @@ export const NewSessionModal: React.FC = () => {
       maxFanOut: collabMaxFanOut,
       maxIdleSubSessions: collabMaxIdle,
       subAgentMode: collabMode,
-      agentSessionModes: projectCheck?.agent_session_modes,
+      agentSessionModes:
+        !targetCwd || projectCheck?.cwd === targetCwd
+          ? projectCheck?.agent_session_modes
+          : undefined,
       agentModels: collabAgentModels,
     });
+
+  const resetCollabToProject = () => {
+    if (projectCheck && !projectCheck.error) {
+      syncCollabFromProjectCheck(projectCheck);
+    } else {
+      setCollabDirty(false);
+      setCollabError(null);
+      setCollabNotice(null);
+    }
+  };
 
   const handleSaveProjectCollab = async () => {
     if (!cwd.trim()) return;
@@ -256,7 +288,10 @@ export const NewSessionModal: React.FC = () => {
     setCollabError(null);
     setCollabNotice(null);
     try {
-      const saved = await saveProjectCollaboration(cwd.trim(), buildCollaborationConfig());
+      const saved = await saveProjectCollaboration(
+        cwd.trim(),
+        buildCollaborationConfig(cwd.trim())
+      );
       setProjectCheck(saved);
       syncCollabFromProjectCheck(saved);
       setCollabNotice("已写入项目 .agents/hub.json");
@@ -284,7 +319,9 @@ export const NewSessionModal: React.FC = () => {
           title: item.title,
           updated_at: item.updated_at,
           mode: restoreMode,
-          ...(collabDirty ? { collaboration_override: buildCollaborationConfig() } : {}),
+          ...(collabDirty
+            ? { collaboration_override: buildCollaborationConfig(item.cwd) }
+            : {}),
         },
         state.newModalTargetPane
       );
@@ -314,13 +351,16 @@ export const NewSessionModal: React.FC = () => {
     }
     setLoadingSessionId(sid);
     try {
+      const targetCwd = cwd.trim();
       await loadHistoricalSession(
         {
           agent_id: agentId,
           session_id: sid,
-          cwd: cwd.trim(),
+          cwd: targetCwd,
           mode: restoreMode,
-          ...(collabDirty ? { collaboration_override: buildCollaborationConfig() } : {}),
+          ...(collabDirty
+            ? { collaboration_override: buildCollaborationConfig(targetCwd) }
+            : {}),
         },
         state.newModalTargetPane
       );
@@ -381,7 +421,7 @@ export const NewSessionModal: React.FC = () => {
         agentId,
         cwd.trim(),
         state.newModalTargetPane,
-        collabDirty ? buildCollaborationConfig() : null
+        collabDirty ? buildCollaborationConfig(cwd.trim()) : null
       );
       setNewModalOpen(false);
     } catch (err) {
@@ -429,7 +469,7 @@ export const NewSessionModal: React.FC = () => {
               </h2>
               <p className="text-[11px] text-[var(--text-muted)]">
                 {modeTab === "history"
-                  ? "通过原生 ACP session/list 查询历史记录，并用 session/load 回放对话或 session/resume 快速续接"
+                  ? "通过原生 ACP session/list 查询历史记录，支持在 session/load 或 session/resume 时按需注入 Loopback MCP"
                   : "自动检测目标项目的 `.agents/hub.json` 协作配置并按需注入 Loopback MCP"}
               </p>
             </div>
@@ -1067,6 +1107,197 @@ export const NewSessionModal: React.FC = () => {
                       </div>
                     )}
                   </>
+                )}
+              </div>
+
+              {/* History Restore Loopback MCP / Collaboration Card */}
+              <div className="space-y-2.5 rounded-xl border border-[var(--border-default)] bg-[var(--bg-panel-alt)] p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <IconNetwork
+                      size={14}
+                      className={
+                        (collabDirty ? collabEnabled : historyScope === "cwd" && projectCheck?.collaboration_enabled)
+                          ? "text-indigo-500"
+                          : "text-[var(--text-muted)]"
+                      }
+                    />
+                    <span
+                      className={`font-semibold ${
+                        collabDirty && collabEnabled
+                          ? "text-indigo-600 dark:text-indigo-300"
+                          : "text-[var(--text-secondary)]"
+                      }`}
+                    >
+                      {!collabDirty
+                        ? "MCP 注入：按项目配置"
+                        : collabEnabled
+                          ? "恢复时注入 Loopback MCP"
+                          : "恢复时不注入 MCP (独立会话)"}
+                    </span>
+                    {!collabDirty ? (
+                      historyScope === "cwd" && projectCheck && !projectCheck.error ? (
+                        <span
+                          className={`rounded px-1.5 py-0.2 text-[10px] font-medium ${
+                            projectCheck.collaboration_enabled
+                              ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
+                              : "bg-[var(--bg-surface)] text-[var(--text-muted)]"
+                          }`}
+                        >
+                          {projectCheck.collaboration_enabled
+                            ? "当前目录 .agents/hub.json 已启用"
+                            : "当前目录未启用"}
+                        </span>
+                      ) : (
+                        <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.2 text-[10px] text-[var(--text-muted)]">
+                          沿用会话目录 .agents/hub.json
+                        </span>
+                      )
+                    ) : collabEnabled ? (
+                      <span className="rounded bg-indigo-500/15 px-1.5 py-0.2 font-mono text-[10px] font-medium text-indigo-600 dark:text-indigo-300">
+                        {collabMode} · D{collabMaxDepth} · ×{collabMaxFanOut}
+                      </span>
+                    ) : (
+                      <span className="rounded bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-medium text-amber-600 dark:text-amber-300">
+                        本次覆盖
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="flex items-center rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => resetCollabToProject()}
+                        className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
+                          !collabDirty
+                            ? "bg-indigo-600 text-white"
+                            : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        }`}
+                        title="按历史会话所属项目目录的 .agents/hub.json 决定是否注入 MCP"
+                      >
+                        按项目
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCollabEnabled(true);
+                          setCollabDirty(true);
+                          setCollabNotice(null);
+                          setCollabError(null);
+                        }}
+                        className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
+                          collabDirty && collabEnabled
+                            ? "bg-indigo-600 text-white"
+                            : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        }`}
+                        title="恢复历史会话时强制通过 ACP session/load 或 session/resume 注入 hmux Loopback MCP"
+                      >
+                        注入 MCP
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCollabEnabled(false);
+                          setCollabDirty(true);
+                          setCollabNotice(null);
+                          setCollabError(null);
+                        }}
+                        className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
+                          collabDirty && !collabEnabled
+                            ? "bg-indigo-600 text-white"
+                            : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        }`}
+                        title="恢复历史会话时不注入 MCP（即使项目 .agents/hub.json 已启用）"
+                      >
+                        不注入
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setCollabExpanded((v) => !v)}
+                      className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    >
+                      {collabExpanded ? "收起参数" : "调整参数"}
+                    </button>
+                  </div>
+                </div>
+
+                {collabExpanded && (
+                  <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-2.5">
+                    <CollaborationConfigFields
+                      value={{
+                        enabled: collabEnabled,
+                        allowedSubAgents: collabAllowedAgents,
+                        maxDepth: collabMaxDepth,
+                        maxFanOut: collabMaxFanOut,
+                        maxIdleSubSessions: collabMaxIdle,
+                        subAgentMode: collabMode,
+                        agentModels: collabAgentModels,
+                      }}
+                      onChange={(next) => {
+                        setCollabEnabled(Boolean(next.enabled));
+                        setCollabMaxDepth(next.maxDepth);
+                        setCollabMaxFanOut(next.maxFanOut);
+                        setCollabMaxIdle(next.maxIdleSubSessions ?? 6);
+                        setCollabMode(
+                          next.subAgentMode === "read-write" ? "read-write" : "read-only"
+                        );
+                        setCollabAllowedAgents(next.allowedSubAgents ?? null);
+                        setCollabAgentModels(next.agentModels ?? {});
+                        setCollabDirty(true);
+                      }}
+                      agents={state.agents}
+                      allowedModelInputs={collabAllowedModelInputs}
+                      onAllowedModelInputChange={(id, raw) =>
+                        setCollabAllowedModelInputs((prev) => ({
+                          ...prev,
+                          [id]: raw,
+                        }))
+                      }
+                      enableLabel="恢复该历史会话时注入 Sub-Agent Loopback MCP 工具"
+                    />
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
+                      <span className="text-[10px] text-[var(--text-muted)]">
+                        提示：此配置仅覆盖本次恢复的历史会话（需底层 Agent 支持恢复时挂载 mcpServers）。
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {collabDirty && (
+                          <button
+                            type="button"
+                            onClick={() => resetCollabToProject()}
+                            className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          >
+                            恢复按项目配置
+                          </button>
+                        )}
+                        {(historyScope === "cwd" || manualOpen) &&
+                          cwd.trim() &&
+                          projectCheck?.exists &&
+                          projectCheck?.is_dir && (
+                            <button
+                              type="button"
+                              disabled={collabSaving}
+                              onClick={() => void handleSaveProjectCollab()}
+                              className="rounded-lg border border-indigo-500/50 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-semibold text-indigo-600 hover:bg-indigo-500/20 disabled:opacity-45 dark:text-indigo-300"
+                            >
+                              {collabSaving ? "保存中..." : "保存到当前目录 .agents/hub.json"}
+                            </button>
+                          )}
+                      </div>
+                    </div>
+
+                    {collabError && (
+                      <div className="text-[11px] text-rose-500">⚠ {collabError}</div>
+                    )}
+                    {collabNotice && (
+                      <div className="text-[11px] text-emerald-600 dark:text-emerald-300">
+                        ✓ {collabNotice}
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
 

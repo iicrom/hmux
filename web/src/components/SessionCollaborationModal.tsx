@@ -1,12 +1,12 @@
 import React, { useEffect, useState } from "react";
 import { useHub } from "../store/hubStore";
-import type { CollaborationConfig } from "../types/protocol";
+import type { CollaborationConfig, SessionSnapshot } from "../types/protocol";
 import {
   CollaborationConfigFields,
   buildCleanCollaborationConfig,
   initAllowedModelInputs,
 } from "./CollaborationConfigFields";
-import { IconNetwork, IconX } from "./Icons";
+import { IconNetwork, IconRefresh, IconX } from "./Icons";
 
 export const SessionCollaborationModal: React.FC = () => {
   const {
@@ -14,11 +14,14 @@ export const SessionCollaborationModal: React.FC = () => {
     setSessionCollabModalTabId,
     updateSessionCollaboration,
     saveProjectCollaboration,
+    loadHistoricalSession,
     appendLocalAssistantMessage,
   } = useHub();
 
   const tabId = state.sessionCollabModalTabId;
-  const session = tabId ? state.sessions[tabId] : undefined;
+  const liveSession = tabId ? state.sessions[tabId] : undefined;
+  const [cachedSession, setCachedSession] = useState<SessionSnapshot | null>(null);
+  const session = liveSession ?? cachedSession ?? undefined;
 
   const [draft, setDraft] = useState<CollaborationConfig>({
     enabled: false,
@@ -34,20 +37,27 @@ export const SessionCollaborationModal: React.FC = () => {
   >({});
   const [alsoSaveProject, setAlsoSaveProject] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [reloading, setReloading] = useState(false);
   const [savingProject, setSavingProject] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!tabId || !session) return;
-    const base = session.collaboration ?? {
-      enabled: session.collaboration_enabled,
+    if (!tabId) {
+      setCachedSession(null);
+      setReloading(false);
+      return;
+    }
+    if (!liveSession) return;
+    setCachedSession(null);
+    const base = liveSession.collaboration ?? {
+      enabled: liveSession.collaboration_enabled,
       allowedSubAgents: null,
-      maxDepth: session.max_depth ?? 1,
+      maxDepth: liveSession.max_depth ?? 1,
       maxFanOut: 3,
       maxIdleSubSessions: 6,
       subAgentMode:
-        session.sub_agent_mode === "read-write" ? "read-write" : "read-only",
+        liveSession.sub_agent_mode === "read-write" ? "read-write" : "read-only",
       agentSessionModes: {},
       agentModels: {},
     };
@@ -56,7 +66,7 @@ export const SessionCollaborationModal: React.FC = () => {
     setAlsoSaveProject(false);
     setError(null);
     setNotice(null);
-  }, [tabId, session?.tab_id]);
+  }, [tabId, liveSession?.tab_id]);
 
   if (!tabId || !session) return null;
 
@@ -64,30 +74,104 @@ export const SessionCollaborationModal: React.FC = () => {
     session.mcp_injected ?? session.collaboration_enabled
   );
   const isChildSession = session.depth > 0;
+  const canRestoreSession = Boolean(
+    session.acp_session_id &&
+      (session.session_capabilities?.load_session ||
+        session.session_capabilities?.resume_session)
+  );
+  const isSessionBusy = Boolean(
+    liveSession &&
+      (liveSession.status === "running" ||
+        liveSession.status === "starting" ||
+        liveSession.status === "waiting_permission" ||
+        liveSession.status === "waiting_elicitation")
+  );
   const canApplyLive =
     !isChildSession && (mcpInjected || !draft.enabled);
+  const shouldReloadToInject =
+    !isChildSession && !mcpInjected && Boolean(draft.enabled) && canRestoreSession;
 
   const handleClose = () => {
+    if (reloading) return;
+    setCachedSession(null);
     setSessionCollabModalTabId(null);
+  };
+
+  const handleReloadWithMcp = async () => {
+    if (!shouldReloadToInject || !session.acp_session_id || isSessionBusy) return;
+    const snapshot = liveSession ?? cachedSession;
+    if (!snapshot || !snapshot.acp_session_id) return;
+
+    setReloading(true);
+    setCachedSession(snapshot);
+    setError(null);
+    setNotice(null);
+    try {
+      const payload = buildCleanCollaborationConfig(draft);
+      if (alsoSaveProject) {
+        await saveProjectCollaboration(snapshot.cwd, payload);
+      }
+
+      const targetPane =
+        state.secondaryTabId === snapshot.tab_id ? "secondary" : "primary";
+
+      if (liveSession) {
+        const closeRes = await fetch(
+          `/api/sessions/${encodeURIComponent(snapshot.tab_id)}`,
+          { method: "DELETE" }
+        );
+        if (!closeRes.ok && closeRes.status !== 404) {
+          const body = (await closeRes.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          throw new Error(
+            body.error ?? `关闭旧会话失败 (${closeRes.status})`
+          );
+        }
+      }
+
+      await loadHistoricalSession(
+        {
+          agent_id: snapshot.agent_id,
+          session_id: snapshot.acp_session_id,
+          cwd: snapshot.cwd,
+          title: snapshot.title,
+          updated_at: snapshot.updated_at,
+          mode: "auto",
+          collaboration_override: payload,
+        },
+        targetPane
+      );
+      setCachedSession(null);
+      setSessionCollabModalTabId(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReloading(false);
+    }
   };
 
   const handleApplyLive = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canApplyLive) return;
+    if (shouldReloadToInject) {
+      await handleReloadWithMcp();
+      return;
+    }
+    if (!canApplyLive || !liveSession) return;
     setSubmitting(true);
     setError(null);
     setNotice(null);
     try {
       const payload = buildCleanCollaborationConfig(draft);
-      const updated = await updateSessionCollaboration(session.tab_id, payload);
+      const updated = await updateSessionCollaboration(liveSession.tab_id, payload);
       if (alsoSaveProject) {
-        await saveProjectCollaboration(session.cwd, payload);
+        await saveProjectCollaboration(liveSession.cwd, payload);
       }
       const allowedLabel = updated.collaboration?.allowedSubAgents
         ? updated.collaboration.allowedSubAgents.join(", ") || "(无)"
         : "全部合规 Agent";
       appendLocalAssistantMessage(
-        session.tab_id,
+        liveSession.tab_id,
         `已更新当前会话 Sub-Agent 协作配置：**${
           updated.collaboration_enabled ? "已启用" : "已暂停"
         }** · 模式 \`${
@@ -179,9 +263,19 @@ export const SessionCollaborationModal: React.FC = () => {
                 </div>
                 <div className="mt-0.5 text-[11px] leading-relaxed opacity-95">
                   ACP 协议仅在创建/恢复会话时声明 MCP 服务器，无法向已在运行的独立进程热注入 MCP。
-                  您可以先将协作配置写入{" "}
-                  <code className="font-mono font-semibold">.agents/hub.json</code>{" "}
-                  （或开启参数），并在“新建/恢复会话”中启动新主会话生效。
+                  {canRestoreSession ? (
+                    <>
+                      勾选下方启用开关后，可直接点击右下角
+                      <strong>「重载会话并注入 MCP」</strong>
+                      ，自动通过 ACP 历史恢复协议续接当前对话并注入 Loopback MCP。
+                    </>
+                  ) : (
+                    <>
+                      您可以先将协作配置写入{" "}
+                      <code className="font-mono font-semibold">.agents/hub.json</code>{" "}
+                      （或开启参数），并在“新建/恢复会话”中启动新主会话生效。
+                    </>
+                  )}
                 </div>
               </>
             )}
@@ -207,7 +301,9 @@ export const SessionCollaborationModal: React.FC = () => {
                 enableLabel={
                   mcpInjected
                     ? "允许当前会话委派 Sub-Agent（取消勾选可临时暂停委派）"
-                    : "为项目配置启用 Sub-Agent MCP 注入（需新建会话生效）"
+                    : canRestoreSession
+                      ? "为当前会话启用 Sub-Agent MCP 注入（需重载会话生效）"
+                      : "为项目配置启用 Sub-Agent MCP 注入（需新建会话生效）"
                 }
                 maxDepthNote={
                   mcpInjected
@@ -218,7 +314,7 @@ export const SessionCollaborationModal: React.FC = () => {
             </div>
           )}
 
-          {!isChildSession && mcpInjected && (
+          {!isChildSession && (mcpInjected || canRestoreSession) && (
             <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
               <input
                 type="checkbox"
@@ -248,7 +344,7 @@ export const SessionCollaborationModal: React.FC = () => {
           {!isChildSession ? (
             <button
               type="button"
-              disabled={savingProject || submitting}
+              disabled={savingProject || submitting || reloading}
               onClick={() => void handleSaveProjectOnly()}
               className="rounded-xl border border-indigo-500/45 bg-indigo-500/12 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-500/20 disabled:opacity-45 dark:text-indigo-200"
             >
@@ -261,25 +357,46 @@ export const SessionCollaborationModal: React.FC = () => {
           <div className="flex items-center gap-2">
             <button
               type="button"
+              disabled={reloading}
               onClick={handleClose}
-              className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+              className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] disabled:opacity-45"
             >
               取消
             </button>
-            {!isChildSession && (
-              <button
-                type="submit"
-                disabled={submitting || !canApplyLive}
-                title={
-                  !canApplyLive
-                    ? "当前会话未注入 Loopback MCP，无法热启用；可点击左侧“保存到 .agents/hub.json”后新建会话"
-                    : "立即应用到当前运行中的会话"
-                }
-                className="rounded-xl bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                {submitting ? "应用中..." : "应用到当前会话"}
-              </button>
-            )}
+            {!isChildSession &&
+              (shouldReloadToInject ? (
+                <button
+                  type="submit"
+                  disabled={reloading || savingProject || isSessionBusy}
+                  title={
+                    isSessionBusy
+                      ? "请等待当前对话轮次完成后再重载会话"
+                      : "关闭当前独立进程并通过 ACP session/load 或 session/resume 重新挂载 Loopback MCP"
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <IconRefresh
+                    size={13}
+                    className={reloading ? "animate-spin" : ""}
+                  />
+                  <span>
+                    {reloading ? "正在重载并注入 MCP..." : "重载会话并注入 MCP"}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={submitting || reloading || !canApplyLive || !liveSession}
+                  title={
+                    !canApplyLive
+                      ? "当前会话未注入 Loopback MCP，且 Agent 未声明历史恢复能力，无法热启用；可点击左侧“仅保存到 .agents/hub.json”后新建会话"
+                      : "立即应用到当前运行中的会话"
+                  }
+                  className="rounded-xl bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  {submitting ? "应用中..." : "应用到当前会话"}
+                </button>
+              ))}
           </div>
         </div>
       </form>
