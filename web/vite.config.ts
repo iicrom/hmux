@@ -5,23 +5,27 @@ import tailwindcss from "@tailwindcss/vite";
 /**
  * Hmux web console dev/build configuration.
  *
- * The Rust `agent-hub serve` daemon binds to 127.0.0.1:4321 and serves the built
- * assets from `web/dist`. During development Vite proxies both the REST API and
- * the `/ws` data plane to that daemon, so the browser always talks to a single
- * origin (required for the relative WebSocket URL).
+ * The Rust `hmux serve` daemon binds to 127.0.0.1:4321 by default (or 0.0.0.0:4321
+ * with `--lan`) and serves built assets from `web/dist`. During development Vite
+ * proxies both the REST API and the `/ws` data plane so the browser talks to a
+ * single origin (required for the relative WebSocket URL). Pass `--host` or set
+ * `HMUX_DEV_HOST=0.0.0.0` to test the Vite dev server over LAN.
  */
+const apiTarget = process.env.HMUX_API_TARGET || "http://127.0.0.1:4321";
+const wsTarget = apiTarget.replace(/^http/i, "ws");
+
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
-    host: "127.0.0.1",
+    host: process.env.HMUX_DEV_HOST || "127.0.0.1",
     port: 5173,
     proxy: {
       "/api": {
-        target: "http://127.0.0.1:4321",
+        target: apiTarget,
         changeOrigin: false,
       },
       "/ws": {
-        target: "ws://127.0.0.1:4321",
+        target: wsTarget,
         ws: true,
         changeOrigin: false,
       },

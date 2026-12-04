@@ -727,6 +727,7 @@ async fn start_test_server(
 ) {
     let cfg = HubConfig {
         bind: "127.0.0.1:0".to_string(),
+        auth_token: None,
         agents,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2554,6 +2555,7 @@ async fn daemon_start_ls_and_kill_server_lifecycle() {
 
     let cfg = HubConfig {
         bind: "127.0.0.1:0".to_string(),
+        auth_token: None,
         agents: vec![AgentDefinition {
             id: "claude".to_string(),
             name: "Claude Code".to_string(),
@@ -4761,4 +4763,255 @@ sys.exit(3)
 
     manager.shutdown_all().await;
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn e2e_optional_auth_token_protects_api_ws_and_cookie_login() {
+    use hmux::daemon::connect_remote_server;
+    use hmux::server::{ServerControl, build_router_with_control};
+    use hmux::tui::client::{HubApiClient, WsStreamEvent};
+    use tokio::sync::{Notify, mpsc};
+
+    let cfg = HubConfig {
+        bind: "0.0.0.0:0".to_string(),
+        auth_token: Some("lan-secret-42".to_string()),
+        agents: vec![AgentDefinition {
+            id: "claude".to_string(),
+            name: "Claude Code".to_string(),
+            command: "/bin/echo".to_string(),
+            ..Default::default()
+        }],
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let ws_url = format!("ws://{addr}/ws");
+
+    let manager = SessionManager::new(cfg, format!("{base_url}/internal/mcp"));
+    let control = ServerControl {
+        bind_addr: format!("0.0.0.0:{}", addr.port()),
+        lan_urls: vec![format!("http://192.168.1.42:{}", addr.port())],
+        auth_token: Some("lan-secret-42".to_string()),
+        started_at: hmux::protocol::now_millis(),
+        control_token: None,
+        shutdown_notify: Arc::new(Notify::new()),
+    };
+    let app = build_router_with_control(manager.clone(), None, control);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. /api/auth/status is accessible unauthenticated and reports auth_required=true, authenticated=false.
+    let status_unauth: Value = client
+        .get(format!("{base_url}/api/auth/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_unauth["auth_required"], true);
+    assert_eq!(status_unauth["authenticated"], false);
+
+    // 2. Protected REST endpoints & WebSocket reject unauthenticated requests with 401.
+    for path in ["/api/server/info", "/api/agents", "/api/sessions"] {
+        let resp = client.get(format!("{base_url}{path}")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED, "path {path}");
+    }
+    assert!(connect_async(&ws_url).await.is_err());
+
+    // 3. Bearer token and X-Hmux-Token headers grant access and return LAN metadata.
+    let info_resp: Value = client
+        .get(format!("{base_url}/api/server/info"))
+        .header("Authorization", "Bearer lan-secret-42")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info_resp["auth_required"], true);
+    assert_eq!(
+        info_resp["lan_urls"][0].as_str().unwrap(),
+        format!("http://192.168.1.42:{}", addr.port())
+    );
+
+    let x_header_resp = client
+        .get(format!("{base_url}/api/agents"))
+        .header("X-Hmux-Token", "lan-secret-42")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(x_header_resp.status(), reqwest::StatusCode::OK);
+
+    // 4. Web login endpoint rejects wrong token and sets HttpOnly cookie for valid token.
+    let bad_login = client
+        .post(format!("{base_url}/api/auth/login"))
+        .json(&json!({ "token": "wrong-token" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_login.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let good_login = client
+        .post(format!("{base_url}/api/auth/login"))
+        .json(&json!({ "token": "lan-secret-42" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(good_login.status(), reqwest::StatusCode::OK);
+    let set_cookie = good_login
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    assert!(set_cookie.contains("hmux_token="));
+    assert!(set_cookie.contains("HttpOnly"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+    let cookie_status: Value = client
+        .get(format!("{base_url}/api/auth/status"))
+        .header("Cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cookie_status["authenticated"], true);
+
+    let cookie_agents = client
+        .get(format!("{base_url}/api/agents"))
+        .header("Cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cookie_agents.status(), reqwest::StatusCode::OK);
+
+    // 5. connect_remote_server + HubApiClient with token work over HTTP and WebSocket.
+    assert!(connect_remote_server(&base_url, None).await.is_err());
+    assert!(
+        connect_remote_server(&base_url, Some("wrong-token"))
+            .await
+            .is_err()
+    );
+    let (remote_rt, remote_info) = connect_remote_server(&base_url, Some("lan-secret-42"))
+        .await
+        .unwrap();
+    assert!(remote_info.auth_required);
+    assert_eq!(remote_rt.auth_token.as_deref(), Some("lan-secret-42"));
+
+    let api_client = HubApiClient::with_auth_token(
+        &remote_rt.http_base_url,
+        &remote_rt.ws_url,
+        remote_rt.auth_token.clone(),
+    )
+    .unwrap();
+    let agents = api_client.list_agents().await.unwrap();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].id, "claude");
+
+    let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
+    let ws_handle = api_client.spawn_ws_listener(ws_tx);
+    let first_ev = tokio::time::timeout(Duration::from_secs(3), ws_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(first_ev, WsStreamEvent::Connected));
+
+    ws_handle.abort();
+    manager.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn e2e_lan_daemon_bind_0_0_0_0_and_remote_ls_cli() {
+    use std::process::Command;
+
+    let temp = TempDir::new().unwrap();
+    let cfg_dir = temp.path().join("cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg_path = cfg_dir.join("agents.json");
+    let state_path = cfg_dir.join("server.json");
+
+    let cfg = HubConfig {
+        bind: "127.0.0.1:0".to_string(),
+        auth_token: None,
+        agents: vec![],
+    };
+    hmux::config::save_global_config(&cfg_path, &cfg).unwrap();
+
+    let hmux_bin = env!("CARGO_BIN_EXE_hmux");
+
+    // Start background daemon with --lan and --token; --lan upgrades 127.0.0.1:0 -> 0.0.0.0:0.
+    let start_out = Command::new(hmux_bin)
+        .args([
+            "start-server",
+            "--config",
+            &cfg_path.display().to_string(),
+            "--lan",
+            "--token",
+            "lan-e2e-tok",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        start_out.status.success(),
+        "start-server --lan failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_out.stdout),
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let start_stdout = String::from_utf8_lossy(&start_out.stdout);
+    assert!(start_stdout.contains("0.0.0.0:"), "stdout={start_stdout}");
+    assert!(start_stdout.contains("auth=token"), "stdout={start_stdout}");
+
+    // Verify server.json uses local connectable loopback URL (not 0.0.0.0) while bind_addr is 0.0.0.0:<port>.
+    let runtime: hmux::protocol::ServerRuntimeInfo =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert!(runtime.bind_addr.starts_with("0.0.0.0:"));
+    assert!(runtime.http_base_url.starts_with("http://127.0.0.1:"));
+    assert!(runtime.ws_url.starts_with("ws://127.0.0.1:"));
+    assert!(runtime.auth_required);
+
+    // Remote `hmux ls --server <url>` without token must fail with authentication error.
+    let ls_unauth = Command::new(hmux_bin)
+        .args(["ls", "--server", &runtime.http_base_url])
+        .output()
+        .unwrap();
+    assert!(!ls_unauth.status.success());
+    let unauth_err = String::from_utf8_lossy(&ls_unauth.stderr);
+    assert!(
+        unauth_err.contains("requires authentication"),
+        "stderr={unauth_err}"
+    );
+
+    // Remote `hmux ls --server <url> --token lan-e2e-tok` succeeds.
+    let ls_auth = Command::new(hmux_bin)
+        .args([
+            "ls",
+            "--server",
+            &runtime.http_base_url,
+            "--token",
+            "lan-e2e-tok",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ls_auth.status.success(),
+        "remote ls failed: stderr={}",
+        String::from_utf8_lossy(&ls_auth.stderr)
+    );
+    let ls_stdout = String::from_utf8_lossy(&ls_auth.stdout);
+    assert!(ls_stdout.contains("hmux-server running"), "stdout={ls_stdout}");
+    assert!(ls_stdout.contains("0.0.0.0:"), "stdout={ls_stdout}");
+
+    // Cleanly stop daemon.
+    let kill_out = Command::new(hmux_bin)
+        .args(["kill-server", "--config", &cfg_path.display().to_string()])
+        .output()
+        .unwrap();
+    assert!(kill_out.status.success());
 }

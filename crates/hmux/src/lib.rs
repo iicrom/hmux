@@ -4,6 +4,7 @@ pub mod daemon;
 pub mod discovery;
 pub mod manager;
 pub mod mcp_relay;
+pub mod net;
 pub mod protocol;
 pub mod quota;
 pub mod server;

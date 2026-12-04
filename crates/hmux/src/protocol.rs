@@ -647,9 +647,25 @@ pub struct ServerInfoResponse {
     pub version: String,
     pub pid: u32,
     pub bind_addr: String,
+    #[serde(default)]
+    pub lan_urls: Vec<String>,
+    #[serde(default)]
+    pub auth_required: bool,
     pub started_at: u64,
     pub active_sessions: usize,
     pub root_sessions: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthStatusResponse {
+    pub service: String,
+    pub auth_required: bool,
+    pub authenticated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthLoginRequest {
+    pub token: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -658,6 +674,12 @@ pub struct ServerRuntimeInfo {
     pub bind_addr: String,
     pub http_base_url: String,
     pub ws_url: String,
+    #[serde(default)]
+    pub lan_urls: Vec<String>,
+    #[serde(default)]
+    pub auth_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
     pub control_token: String,
     pub config_path: PathBuf,
     pub started_at: u64,

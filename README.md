@@ -69,7 +69,7 @@ It brings all your locally installed ACP-compatible coding agents—such as **Cl
 +-----------------------------------------+-----------------------------------------+
                                           |
                      REST API (/api/*) & WebSocket (/ws)
-                          (Strict Loopback 127.0.0.1)
+                          (Loopback by default · Optional LAN)
                                           |
 +-----------------------------------------v-----------------------------------------+
 |                       Hmux Daemon (`hmux serve`)                                |
@@ -170,12 +170,15 @@ hmux -a claude           # Launch TUI and immediately start a `claude` session i
 hmux ls                  # Show running hmux-server status and active session tree
 hmux kill-server         # Stop background hmux-server and clean up all ACP sessions
 hmux serve               # Run hmux-server in foreground on http://127.0.0.1:4321
+hmux serve --lan         # Listen on 0.0.0.0:4321 for LAN access (prints LAN URLs)
+hmux start-server --lan --token my-secret  # LAN background daemon with optional token auth
+hmux --server http://192.168.1.42:4321 --token my-secret  # Connect TUI to a LAN hmux-server
 ```
 
 By default, Hmux:
 - Creates `~/.hmux/agents.json` with sample agent definitions if it does not exist yet (and stores daemon runtime metadata in `~/.hmux/server.json` & logs in `~/.hmux/hmux-server.log`).
-- Binds strictly to `http://127.0.0.1:4321`.
-- Serves the web console at **[http://127.0.0.1:4321](http://127.0.0.1:4321)** in sync with all attached TUI clients.
+- Binds to `http://127.0.0.1:4321` by default (loopback-only). Pass `--lan` or `--bind 0.0.0.0:4321` (or set `"bind": "0.0.0.0:4321"` in `agents.json`) to enable LAN access.
+- Serves the web console at **[http://127.0.0.1:4321](http://127.0.0.1:4321)** (and detected LAN URLs when `--lan` / non-loopback bind is enabled) in sync with all attached TUI clients.
 
 ### CLI Options
 
@@ -198,7 +201,10 @@ Global options (`hmux`, `hmux tui`, `hmux serve`, `hmux ls`, `hmux kill-server`)
 | `-C, --cwd <DIR>` | Initial working directory for TUI / `-a` quick launch | `$PWD` |
 | `--collab` | Enable Sub-Agent Loopback MCP collaboration temporarily for this TUI launch without writing `.agents/hub.json` | Disabled |
 | `--sub-agent-mode <MODE>` | Logical Sub-Agent mode ceiling (`read-only` \| `read-write`) when using `--collab` | `read-only` |
-| `--bind <ADDR>` | Override listen address (must be a loopback IP such as `127.0.0.1:4321` or `[::1]:4321`) | Value in `agents.json` (`127.0.0.1:4321`) |
+| `--bind <ADDR>` | Override listen address (e.g. `127.0.0.1:4321`, `0.0.0.0:4321`, `192.168.1.10:4321`, or `[::]:4321`) | Value in `agents.json` (`127.0.0.1:4321`) |
+| `--lan` | Shortcut to listen on all interfaces (`0.0.0.0`, preserving configured port) for LAN access | Disabled |
+| `--server <URL>` | Connect TUI / `ls` / `quota` to a remote `hmux-server` (e.g. `http://192.168.1.42:4321`; env: `HMUX_SERVER`) | Local daemon |
+| `--token <TOKEN>` | Optional access token: protects REST/WS on server, or authenticates remote CLI/TUI (env: `HMUX_AUTH_TOKEN`) | Value in `agents.json` (`auth_token`, disabled by default) |
 | `--config <PATH>` | Path to global agent registry JSON file | `~/.hmux/agents.json` |
 | `--web-dir <DIR>` | Directory containing built frontend assets (`index.html`) | Auto-detected (`$HMUX_WEB_DIR` or `./web/dist`) |
 
@@ -226,6 +232,7 @@ Loaded on startup (and editable live from the Web Console via the **Agents** con
 ```json
 {
   "bind": "127.0.0.1:4321",
+  "auth_token": null,
   "agents": [
     {
       "id": "claude",
@@ -417,7 +424,7 @@ Broadcasts real-time JSON envelopes to all connected browser clients:
 
 ## Security & V0.1 Design Boundaries
 
-- **Strict Loopback Binding**: `hmux serve` refuses to start if `--bind` or `agents.json` specifies a non-loopback IP address (such as `0.0.0.0`).
+- **Loopback by Default + Optional LAN & Token Auth**: Hmux binds to `127.0.0.1:4321` by default. Enabling LAN access via `--lan`, `--bind 0.0.0.0:4321`, or `agents.json` exposes the Web UI and API on your local network; configure an optional access token via `--token`, `HMUX_AUTH_TOKEN`, or `auth_token` in `agents.json` to protect all REST and WebSocket endpoints (Web Console prompts for token unlock via HttpOnly cookie; CLI/TUI authenticate via `Authorization: Bearer <token>`). Internal MCP callbacks continue to use per-session `X-Hub-Token` over the local loopback address.
 - **Native Agent Tooling Isolation**: During ACP `initialize`, Hmux intentionally omits client `fs` and `terminal` capabilities (declaring only `elicitation` form & URL capabilities) so each agent uses its own native file and terminal tools.
 - **In-Memory Session State**: All session trees and event buffers (up to 10,000 events per tab) live purely in memory for fast, zero-database operation.
 - **No Unsolicited Host Scanning**: Hmux never scans arbitrary disk directories or process tables (`ps` / `lsof`) to discover agents. Only agents explicitly listed in `~/.hmux/agents.json` are resolved against `PATH`.

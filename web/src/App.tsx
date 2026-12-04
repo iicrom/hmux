@@ -1,4 +1,5 @@
 import React, { Suspense, useEffect, useRef, useState } from "react";
+import { AuthGate } from "./components/AuthGate";
 import { GlobalApprovalCenter } from "./components/GlobalApprovalCenter";
 import { LogDrawer } from "./components/LogDrawer";
 import { SessionPane } from "./components/SessionPane";
@@ -37,6 +38,7 @@ const QuotaOverviewModal = React.lazy(() =>
 );
 
 interface AppLayoutSlice {
+  authStatus: HubState["authStatus"];
   splitMode: boolean;
   activeTabId: string | null;
   secondaryTabId: string | null;
@@ -48,6 +50,7 @@ interface AppLayoutSlice {
 }
 
 const selectAppLayout = (s: HubState): AppLayoutSlice => ({
+  authStatus: s.authStatus,
   splitMode: s.splitMode,
   activeTabId: s.activeTabId,
   secondaryTabId: s.secondaryTabId,
@@ -72,10 +75,11 @@ export default function App() {
   // Flags are read from the store snapshot inside the handler, so this listener registers once.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const s = store.getState();
+      if (s.authStatus !== "authenticated") return;
       const inEditable = isEditableElement(e.target);
       const keyLower = e.key.toLowerCase();
       const code = e.code;
-      const s = store.getState();
 
       // Cmd+K (macOS) or Ctrl+Shift+K (anytime) or Ctrl+K when NOT in an editable input -> Command Palette.
       // Inside inputs/textareas, Ctrl+K is strictly preserved as Emacs Readline `kill-line`.
@@ -188,6 +192,18 @@ export default function App() {
     window.addEventListener("mousemove", onMouseMove);
     window.addEventListener("mouseup", onMouseUp);
   };
+
+  if (layout.authStatus === "checking") {
+    return (
+      <div className="hmux-app-bg flex h-full w-full items-center justify-center text-xs text-[var(--text-secondary)]">
+        Connecting to Hmux...
+      </div>
+    );
+  }
+
+  if (layout.authStatus === "required") {
+    return <AuthGate />;
+  }
 
   return (
     <div className="hmux-app-bg flex h-full w-full flex-col overflow-hidden">

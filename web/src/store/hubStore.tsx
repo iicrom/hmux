@@ -105,6 +105,8 @@ export interface HubState {
   pendingElicitations: Record<string, ElicitationRequestPayload[]>;
   activeUrlElicitations: Record<string, ActiveUrlElicitation[]>;
   logs: Record<string, DebugLogEntry[]>;
+  authStatus: "checking" | "required" | "authenticated";
+  authRequired: boolean;
   wsConnected: boolean;
   drawerOpen: boolean;
   drawerHeight: number;
@@ -141,6 +143,8 @@ const initialState: HubState = {
   pendingElicitations: {},
   activeUrlElicitations: {},
   logs: {},
+  authStatus: "checking",
+  authRequired: false,
   wsConnected: false,
   drawerOpen: false,
   drawerHeight: loadNumberPref(STORAGE_KEYS.DRAWER_HEIGHT, 240, 150, 560),
@@ -171,6 +175,11 @@ type Action =
   | { type: "SET_SPLIT_MODE"; enabled: boolean }
   | { type: "SWAP_PANES" }
   | { type: "SET_FOCUSED_PANE"; pane: PaneTarget }
+  | {
+      type: "SET_AUTH_STATE";
+      authStatus: HubState["authStatus"];
+      authRequired: boolean;
+    }
   | { type: "SET_WS_CONNECTED"; connected: boolean }
   | { type: "SET_DRAWER_OPEN"; open: boolean }
   | { type: "SET_DRAWER_HEIGHT"; height: number }
@@ -1463,6 +1472,14 @@ function reducer(state: HubState, action: Action): HubState {
     case "WS_EVENT":
       return applyWsEnvelope(state, action.envelope, false);
 
+    case "SET_AUTH_STATE":
+      return {
+        ...state,
+        authStatus: action.authStatus,
+        authRequired: action.authRequired,
+        wsConnected: action.authStatus === "authenticated" ? state.wsConnected : false,
+      };
+
     case "WS_EVENT_BATCH": {
       let next = state;
       for (const envelope of action.envelopes) {
@@ -1558,6 +1575,8 @@ export interface HubActions {
   clearLogs: (tabId: string) => void;
   clearTimeline: (tabId: string) => void;
   appendLocalAssistantMessage: (tabId: string, text: string) => void;
+  loginWithToken: (token: string) => Promise<void>;
+  logout: () => Promise<void>;
 }
 
 export interface HubContextValue extends HubActions {
@@ -1778,6 +1797,52 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
   const store = storeRef.current as HubStoreApi;
   const dispatch = store.dispatch;
   const hydratedTabsRef = useRef<Set<string>>(new Set());
+  const authStatus = useSyncExternalStore(
+    store.subscribe,
+    () => store.getState().authStatus,
+    () => store.getState().authStatus
+  );
+
+  const checkAuthStatus = useCallback(async (): Promise<boolean> => {
+    try {
+      const res = await fetch("/api/auth/status");
+      if (!res.ok) return false;
+      const data = (await res.json()) as {
+        auth_required?: boolean;
+        authenticated?: boolean;
+      };
+      const authRequired = Boolean(data.auth_required);
+      const authenticated = !authRequired || Boolean(data.authenticated);
+      dispatch({
+        type: "SET_AUTH_STATE",
+        authStatus: authenticated ? "authenticated" : "required",
+        authRequired,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }, [dispatch]);
+
+  useEffect(() => {
+    let active = true;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const run = async () => {
+      const ok = await checkAuthStatus();
+      if (!ok && active) {
+        retryTimer = setTimeout(() => {
+          void run();
+        }, 1000);
+      }
+    };
+
+    void run();
+    return () => {
+      active = false;
+      if (retryTimer !== null) clearTimeout(retryTimer);
+    };
+  }, [checkAuthStatus]);
 
   const hydrateTabEvents = useCallback(
     async (tabId: string) => {
@@ -1785,6 +1850,15 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       hydratedTabsRef.current.add(tabId);
       try {
         const res = await fetch(`/api/sessions/${encodeURIComponent(tabId)}/events`);
+        if (res.status === 401) {
+          hydratedTabsRef.current.delete(tabId);
+          dispatch({
+            type: "SET_AUTH_STATE",
+            authStatus: "required",
+            authRequired: true,
+          });
+          return;
+        }
         if (res.ok) {
           const events = (await res.json()) as WsEnvelope[];
           dispatch({ type: "HYDRATE_TAB_EVENTS", tabId, events });
@@ -1797,6 +1871,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
   );
 
   useEffect(() => {
+    if (authStatus !== "authenticated") return;
     let active = true;
     (async () => {
       try {
@@ -1805,6 +1880,14 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
           fetch("/api/sessions"),
         ]);
         if (!active) return;
+        if (agentsRes.status === 401 || sessionsRes.status === 401) {
+          dispatch({
+            type: "SET_AUTH_STATE",
+            authStatus: "required",
+            authRequired: true,
+          });
+          return;
+        }
         if (agentsRes.ok) {
           const agents = (await agentsRes.json()) as AgentInfo[];
           dispatch({ type: "SET_AGENTS", agents });
@@ -1824,9 +1907,10 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     return () => {
       active = false;
     };
-  }, [hydrateTabEvents, dispatch]);
+  }, [authStatus, hydrateTabEvents, dispatch]);
 
   useEffect(() => {
+    if (authStatus !== "authenticated") return;
     let closedByCleanup = false;
     let ws: WebSocket | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1907,6 +1991,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         flush();
         dispatch({ type: "SET_WS_CONNECTED", connected: false });
         if (!closedByCleanup) {
+          void checkAuthStatus();
           retryTimer = setTimeout(connect, retryMs);
           retryMs = Math.min(retryMs * 2, 5000);
         }
@@ -1926,7 +2011,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       if (retryTimer) clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [dispatch]);
+  }, [authStatus, checkAuthStatus, dispatch]);
 
   const selectTab = useCallback(
     (tabId: string, pane: PaneTarget = "primary") => {
@@ -2459,6 +2544,38 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     dispatch({ type: "APPEND_ASSISTANT_MESSAGE", tabId, text });
   }, []);
 
+  const loginWithToken = useCallback(
+    async (token: string) => {
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error ?? `Authentication failed (${res.status})`);
+      }
+      const data = (await res.json().catch(() => ({}))) as { auth_required?: boolean };
+      hydratedTabsRef.current.clear();
+      dispatch({
+        type: "SET_AUTH_STATE",
+        authStatus: "authenticated",
+        authRequired: Boolean(data.auth_required ?? true),
+      });
+    },
+    [dispatch]
+  );
+
+  const logout = useCallback(async () => {
+    await fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+    hydratedTabsRef.current.clear();
+    dispatch({
+      type: "SET_AUTH_STATE",
+      authStatus: "required",
+      authRequired: true,
+    });
+  }, [dispatch]);
+
   const actions = useMemo<HubActions>(
     () => ({
       selectTab,
@@ -2505,6 +2622,8 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       clearLogs,
       clearTimeline,
       appendLocalAssistantMessage,
+      loginWithToken,
+      logout,
     }),
     [
       selectTab,
@@ -2551,6 +2670,8 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       clearLogs,
       clearTimeline,
       appendLocalAssistantMessage,
+      loginWithToken,
+      logout,
     ]
   );
 

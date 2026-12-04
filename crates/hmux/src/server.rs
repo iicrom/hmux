@@ -4,22 +4,26 @@ use crate::config::{
 };
 use crate::discovery::resolve_executable_in_path;
 use crate::manager::SessionManager;
+use crate::net::constant_time_eq;
 use crate::protocol::{
-    AgentUpsertRequest, CreateSessionRequest, ElicitationDecisionRequest, FsBreadcrumb,
-    FsBrowseEntry, FsBrowseResponse, FsMkdirRequest, FsRootShortcut, InternalCancelDelegateRequest,
-    InternalDelegateRequest, InternalDelegateStreamItem, InternalWaitSubAgentsRequest,
-    LoadHistoricalSessionRequest, PermissionDecisionRequest, ProbeAgentModesRequest,
-    ProjectCheckResponse, SaveProjectCollaborationRequest, SendPromptRequest, ServerInfoResponse,
-    SetConfigOptionRequest, SetSessionModePayload, TestAgentQuotaRequest,
-    UpdateSessionCollaborationRequest, now_millis,
+    AgentUpsertRequest, AuthLoginRequest, AuthStatusResponse, CreateSessionRequest,
+    ElicitationDecisionRequest, FsBreadcrumb, FsBrowseEntry, FsBrowseResponse, FsMkdirRequest,
+    FsRootShortcut, InternalCancelDelegateRequest, InternalDelegateRequest, InternalDelegateStreamItem,
+    InternalWaitSubAgentsRequest, LoadHistoricalSessionRequest, PermissionDecisionRequest,
+    ProbeAgentModesRequest, ProjectCheckResponse, SaveProjectCollaborationRequest,
+    SendPromptRequest, ServerInfoResponse, SetConfigOptionRequest, SetSessionModePayload,
+    TestAgentQuotaRequest, UpdateSessionCollaborationRequest, now_millis,
 };
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{Path, Query, State, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{Path, Query, Request, State, WebSocketUpgrade};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Router;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -34,6 +38,8 @@ use tower_http::services::{ServeDir, ServeFile};
 #[derive(Clone)]
 pub struct ServerControl {
     pub bind_addr: String,
+    pub lan_urls: Vec<String>,
+    pub auth_token: Option<String>,
     pub started_at: u64,
     pub control_token: Option<String>,
     pub shutdown_notify: Arc<Notify>,
@@ -43,12 +49,17 @@ impl Default for ServerControl {
     fn default() -> Self {
         Self {
             bind_addr: "127.0.0.1:0".to_string(),
+            lan_urls: Vec::new(),
+            auth_token: None,
             started_at: now_millis(),
             control_token: None,
             shutdown_notify: Arc::new(Notify::new()),
         }
     }
 }
+
+const AUTH_COOKIE_NAME: &str = "hmux_token";
+const AUTH_COOKIE_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -67,9 +78,8 @@ pub fn build_router_with_control(
 ) -> Router {
     let state = AppState { manager, control };
 
-    let api = Router::new()
+    let protected_api = Router::new()
         .route("/api/server/info", get(get_server_info))
-        .route("/api/server/shutdown", post(shutdown_server))
         .route("/api/agents", get(list_agents).post(create_agent))
         .route("/api/agents/quotas", get(list_agent_quotas))
         .route("/api/agents/quota/test", post(test_agent_quota))
@@ -97,6 +107,16 @@ pub fn build_router_with_control(
         .route("/api/permissions/{request_id}", post(resolve_permission))
         .route("/api/elicitations/{request_id}", post(resolve_elicitation))
         .route("/ws", get(ws_handler))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_auth_middleware,
+        ));
+
+    let public_and_internal = Router::new()
+        .route("/api/auth/status", get(get_auth_status))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/logout", post(auth_logout))
+        .route("/api/server/shutdown", post(shutdown_server))
         .route("/internal/mcp/agents", get(internal_mcp_agents))
         .route("/internal/mcp/delegate", post(internal_mcp_delegate))
         .route("/internal/mcp/cancel_request", post(internal_mcp_cancel_request))
@@ -111,7 +131,11 @@ pub fn build_router_with_control(
         .route(
             "/internal/mcp/sub_sessions/{sub_session_id}/close",
             post(internal_mcp_close_sub_agent),
-        )
+        );
+
+    let api = Router::new()
+        .merge(protected_api)
+        .merge(public_and_internal)
         .layer(CorsLayer::permissive())
         .with_state(state);
 
@@ -164,6 +188,182 @@ fn json_error(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<V
     (status, Json(json!({ "error": msg.into() })))
 }
 
+fn percent_decode_query_value(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(h), Some(l)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_cookie_token(headers: &HeaderMap) -> Option<String> {
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else { continue };
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            if let Some((name, value)) = trimmed.split_once('=')
+                && name.trim() == AUTH_COOKIE_NAME
+            {
+                let v = value.trim();
+                if v.is_empty() {
+                    continue;
+                }
+                if let Ok(decoded) = URL_SAFE_NO_PAD.decode(v)
+                    && let Ok(s) = String::from_utf8(decoded)
+                {
+                    return Some(s);
+                }
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_query_token(uri: &Uri) -> Option<String> {
+    let query = uri.query()?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "token"
+            && !v.is_empty()
+        {
+            return Some(percent_decode_query_value(v));
+        }
+    }
+    None
+}
+
+fn is_request_authenticated(state: &AppState, headers: &HeaderMap, uri: &Uri) -> bool {
+    let Some(expected) = state.control.auth_token.as_deref() else {
+        return true;
+    };
+
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = auth.trim();
+        if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            let candidate = trimmed[7..].trim();
+            if constant_time_eq(candidate.as_bytes(), expected.as_bytes()) {
+                return true;
+            }
+        }
+    }
+
+    if let Some(candidate) = headers.get("X-Hmux-Token").and_then(|v| v.to_str().ok())
+        && constant_time_eq(candidate.trim().as_bytes(), expected.as_bytes())
+    {
+        return true;
+    }
+
+    if let Some(cookie_token) = extract_cookie_token(headers)
+        && constant_time_eq(cookie_token.as_bytes(), expected.as_bytes())
+    {
+        return true;
+    }
+
+    if let Some(query_token) = extract_query_token(uri)
+        && constant_time_eq(query_token.as_bytes(), expected.as_bytes())
+    {
+        return true;
+    }
+
+    false
+}
+
+async fn require_auth_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if is_request_authenticated(&state, req.headers(), req.uri()) {
+        return next.run(req).await;
+    }
+    json_error(
+        StatusCode::UNAUTHORIZED,
+        "Authentication required. Provide Authorization: Bearer <token>, X-Hmux-Token header, or sign in via /api/auth/login.",
+    )
+    .into_response()
+}
+
+async fn get_auth_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Json<AuthStatusResponse> {
+    let auth_required = state.control.auth_token.is_some();
+    let authenticated = is_request_authenticated(&state, &headers, &uri);
+    Json(AuthStatusResponse {
+        service: "hmux".to_string(),
+        auth_required,
+        authenticated,
+    })
+}
+
+async fn auth_login(
+    State(state): State<AppState>,
+    Json(req): Json<AuthLoginRequest>,
+) -> Response {
+    let Some(expected) = state.control.auth_token.as_deref() else {
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "auth_required": false })),
+        )
+            .into_response();
+    };
+
+    if !constant_time_eq(req.token.trim().as_bytes(), expected.as_bytes()) {
+        return json_error(StatusCode::UNAUTHORIZED, "Invalid access token").into_response();
+    }
+
+    let encoded = URL_SAFE_NO_PAD.encode(expected.as_bytes());
+    let cookie = format!(
+        "{AUTH_COOKIE_NAME}={encoded}; HttpOnly; SameSite=Lax; Path=/; Max-Age={AUTH_COOKIE_MAX_AGE_SECS}"
+    );
+    let mut resp = (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "auth_required": true })),
+    )
+        .into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn auth_logout() -> Response {
+    let cookie = format!("{AUTH_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+    let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
 async fn get_server_info(State(state): State<AppState>) -> Json<ServerInfoResponse> {
     let sessions = state.manager.list_sessions().await;
     let active_sessions = sessions.len();
@@ -177,6 +377,8 @@ async fn get_server_info(State(state): State<AppState>) -> Json<ServerInfoRespon
         version: env!("CARGO_PKG_VERSION").to_string(),
         pid: std::process::id(),
         bind_addr: state.control.bind_addr.clone(),
+        lan_urls: state.control.lan_urls.clone(),
+        auth_required: state.control.auth_token.is_some(),
         started_at: state.control.started_at,
         active_sessions,
         root_sessions,

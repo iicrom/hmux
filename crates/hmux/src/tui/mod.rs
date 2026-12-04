@@ -189,9 +189,10 @@ pub async fn run_tui(opts: TuiLaunchOptions) -> Result<()> {
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("/"));
 
-    let api = Arc::new(HubApiClient::new(
+    let api = Arc::new(HubApiClient::with_auth_token(
         &opts.runtime.http_base_url,
         &opts.runtime.ws_url,
+        opts.runtime.auth_token.clone(),
     )?);
 
     let mut guard = TerminalGuard::enter()?;

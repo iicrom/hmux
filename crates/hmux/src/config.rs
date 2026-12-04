@@ -488,6 +488,8 @@ impl AgentDefinition {
 pub struct HubConfig {
     #[serde(default = "default_bind")]
     pub bind: String,
+    #[serde(default, alias = "authToken", skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
     #[serde(default)]
     pub agents: Vec<AgentDefinition>,
 }
@@ -500,6 +502,7 @@ impl Default for HubConfig {
     fn default() -> Self {
         Self {
             bind: default_bind(),
+            auth_token: None,
             agents: vec![
                 AgentDefinition {
                     id: "claude".to_string(),
@@ -552,18 +555,48 @@ impl Default for HubConfig {
 }
 
 impl HubConfig {
-    /// Validate and parse the bind address, enforcing loopback-only binding (`127.0.0.1` / `::1`).
-    pub fn validated_bind_addr(&self, override_bind: Option<&str>) -> Result<SocketAddr> {
-        let raw = override_bind.unwrap_or(&self.bind);
-        let addr: SocketAddr = raw
-            .parse()
-            .with_context(|| format!("Invalid bind address '{raw}' (expected host:port, e.g. 127.0.0.1:4321)"))?;
-        if !addr.ip().is_loopback() {
-            bail!(
-                "Refusing to bind non-loopback address '{addr}'. V0.1 strictly requires loopback binding (e.g. 127.0.0.1:4321)."
-            );
+    /// Parse and resolve the bind address (`127.0.0.1:4321`, `0.0.0.0:4321`,
+    /// `192.168.x.x:4321`, `[::]:4321`, etc.).
+    ///
+    /// When `lan` is `true` and the resolved address is loopback (`127.0.0.1` / `::1`),
+    /// upgrades the host to the unspecified address (`0.0.0.0` / `::`) while preserving the port.
+    pub fn resolve_bind_addr(&self, override_bind: Option<&str>, lan: bool) -> Result<SocketAddr> {
+        let raw = override_bind.unwrap_or(&self.bind).trim();
+        let addr: SocketAddr = raw.parse().with_context(|| {
+            format!(
+                "Invalid bind address '{raw}' (expected host:port, e.g. 127.0.0.1:4321 or 0.0.0.0:4321)"
+            )
+        })?;
+        if lan && addr.ip().is_loopback() {
+            let upgraded = match addr {
+                SocketAddr::V4(v4) => SocketAddr::new(
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                    v4.port(),
+                ),
+                SocketAddr::V6(v6) => SocketAddr::new(
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                    v6.port(),
+                ),
+            };
+            return Ok(upgraded);
         }
         Ok(addr)
+    }
+
+    /// Parse and validate the bind address without forcing LAN mode.
+    pub fn validated_bind_addr(&self, override_bind: Option<&str>) -> Result<SocketAddr> {
+        self.resolve_bind_addr(override_bind, false)
+    }
+
+    /// Resolve optional access token with precedence: explicit CLI/env override > config `auth_token`.
+    pub fn resolve_auth_token(&self, override_token: Option<&str>) -> Option<String> {
+        let raw = override_token.or(self.auth_token.as_deref())?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
     }
 
     pub fn find_agent(&self, agent_id: &str) -> Option<&AgentDefinition> {
@@ -623,6 +656,11 @@ pub fn save_global_config(path: &Path, cfg: &HubConfig) -> Result<()> {
     let tmp_path = path.with_extension("json.tmp");
     std::fs::write(&tmp_path, &json)
         .with_context(|| format!("Failed to write temp config {}", tmp_path.display()))?;
+    #[cfg(unix)]
+    if cfg.auth_token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
     std::fs::rename(&tmp_path, path)
         .with_context(|| format!("Failed to persist config {}", path.display()))?;
     Ok(())
@@ -1162,11 +1200,48 @@ mod tests {
     }
 
     #[test]
-    fn bind_address_rejects_non_loopback() {
+    fn bind_address_supports_loopback_lan_and_override() {
         let mut cfg = HubConfig::default();
-        assert!(cfg.validated_bind_addr(None).is_ok());
+        assert_eq!(
+            cfg.validated_bind_addr(None).unwrap(),
+            "127.0.0.1:4321".parse::<SocketAddr>().unwrap()
+        );
+        // --lan upgrades loopback host while preserving port
+        assert_eq!(
+            cfg.resolve_bind_addr(None, true).unwrap(),
+            "0.0.0.0:4321".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            cfg.resolve_bind_addr(Some("127.0.0.1:5050"), true).unwrap(),
+            "0.0.0.0:5050".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            cfg.resolve_bind_addr(Some("[::1]:5050"), true).unwrap(),
+            "[::]:5050".parse::<SocketAddr>().unwrap()
+        );
+        // Explicit LAN IP or 0.0.0.0 is accepted directly
         cfg.bind = "0.0.0.0:4321".to_string();
-        assert!(cfg.validated_bind_addr(None).is_err());
+        assert_eq!(
+            cfg.validated_bind_addr(None).unwrap(),
+            "0.0.0.0:4321".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            cfg.resolve_bind_addr(Some("192.168.1.42:4321"), true)
+                .unwrap(),
+            "192.168.1.42:4321".parse::<SocketAddr>().unwrap()
+        );
+        // Invalid syntax still errors
+        assert!(cfg.validated_bind_addr(Some("not-an-addr")).is_err());
+
+        // Optional auth_token resolution
+        assert_eq!(cfg.resolve_auth_token(None), None);
+        cfg.auth_token = Some("  cfg-secret  ".to_string());
+        assert_eq!(cfg.resolve_auth_token(None).as_deref(), Some("cfg-secret"));
+        assert_eq!(
+            cfg.resolve_auth_token(Some("cli-secret")).as_deref(),
+            Some("cli-secret")
+        );
+        assert_eq!(cfg.resolve_auth_token(Some("   ")), None);
     }
 
     #[test]
@@ -1240,6 +1315,7 @@ mod tests {
         let path = dir.path().join("agents.json");
         let cfg = HubConfig {
             bind: DEFAULT_BIND_ADDR.to_string(),
+            auth_token: None,
             agents: vec![valid],
         };
         save_global_config(&path, &cfg).unwrap();

@@ -1,6 +1,9 @@
 use crate::config::{
-    load_or_create_global_config, runtime_dir_for_config, server_log_path, server_state_path,
-    HubConfig,
+    HubConfig, load_or_create_global_config, runtime_dir_for_config, server_log_path,
+    server_state_path,
+};
+use crate::net::{
+    format_http_base_url, format_ws_url, local_connect_addr, normalize_server_urls,
 };
 use crate::protocol::{
     AgentQuotaSnapshot, AgentQuotasListResponse, QuotaBucket, QuotaStatus, ServerInfoResponse,
@@ -9,19 +12,27 @@ use crate::protocol::{
 use crate::quota::QuotaManager;
 use anyhow::{Context, Result, bail};
 use std::fs::OpenOptions;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
+pub fn build_http_client(timeout: Duration, auth_token: Option<&str>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().no_proxy().timeout(timeout);
+    if let Some(token) = auth_token.map(str::trim).filter(|t| !t.is_empty()) {
+        let mut headers = reqwest::header::HeaderMap::new();
+        let val = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .context("Invalid auth token header characters")?;
+        headers.insert(reqwest::header::AUTHORIZATION, val);
+        builder = builder.default_headers(headers);
+    }
+    builder.build().context("Failed to build HTTP client")
+}
+
 pub fn build_loopback_http_client(timeout: Duration) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .no_proxy()
-        .timeout(timeout)
-        .build()
-        .context("Failed to build loopback HTTP client")
+    build_http_client(timeout, None)
 }
 
 pub fn is_pid_alive(pid: u32) -> bool {
@@ -73,53 +84,154 @@ pub fn remove_server_runtime_info_if_matches(path: &Path, pid: u32) {
     let _ = std::fs::remove_file(path);
 }
 
+pub enum ProbeOutcome {
+    Ok(ServerInfoResponse),
+    Unauthorized,
+    Unreachable,
+}
+
+pub async fn probe_server_with_auth(
+    client: &reqwest::Client,
+    http_base_url: &str,
+    auth_token: Option<&str>,
+) -> ProbeOutcome {
+    let url = format!("{}/api/server/info", http_base_url.trim_end_matches('/'));
+    let mut req = client.get(url);
+    if let Some(token) = auth_token.map(str::trim).filter(|t| !t.is_empty()) {
+        req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let Ok(resp) = req.send().await else {
+        return ProbeOutcome::Unreachable;
+    };
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return ProbeOutcome::Unauthorized;
+    }
+    if !resp.status().is_success() {
+        return ProbeOutcome::Unreachable;
+    }
+    let Ok(info) = resp.json::<ServerInfoResponse>().await else {
+        return ProbeOutcome::Unreachable;
+    };
+    if info.service != "hmux" {
+        return ProbeOutcome::Unreachable;
+    }
+    ProbeOutcome::Ok(info)
+}
+
 pub async fn probe_server(
     client: &reqwest::Client,
     http_base_url: &str,
 ) -> Option<ServerInfoResponse> {
-    let url = format!("{}/api/server/info", http_base_url.trim_end_matches('/'));
-    let resp = client.get(url).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
+    match probe_server_with_auth(client, http_base_url, None).await {
+        ProbeOutcome::Ok(info) => Some(info),
+        _ => None,
     }
-    let info = resp.json::<ServerInfoResponse>().await.ok()?;
-    if info.service != "hmux" {
-        return None;
+}
+
+pub async fn connect_remote_server(
+    raw_server_url: &str,
+    auth_token: Option<&str>,
+) -> Result<(ServerRuntimeInfo, ServerInfoResponse)> {
+    let (http_base_url, ws_url) = normalize_server_urls(raw_server_url)?;
+    let normalized_token = auth_token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
+    let client = build_http_client(Duration::from_secs(5), normalized_token.as_deref())?;
+
+    match probe_server_with_auth(&client, &http_base_url, None).await {
+        ProbeOutcome::Ok(info) => {
+            let runtime = ServerRuntimeInfo {
+                pid: info.pid,
+                bind_addr: info.bind_addr.clone(),
+                http_base_url,
+                ws_url,
+                lan_urls: info.lan_urls.clone(),
+                auth_required: info.auth_required,
+                auth_token: normalized_token,
+                control_token: String::new(),
+                config_path: PathBuf::new(),
+                started_at: info.started_at,
+                version: info.version.clone(),
+            };
+            Ok((runtime, info))
+        }
+        ProbeOutcome::Unauthorized => {
+            if normalized_token.is_some() {
+                bail!(
+                    "Authentication rejected by hmux-server at {http_base_url}. Check --token / HMUX_AUTH_TOKEN."
+                );
+            }
+            bail!(
+                "Remote hmux-server at {http_base_url} requires authentication. Pass --token <TOKEN> or set HMUX_AUTH_TOKEN."
+            );
+        }
+        ProbeOutcome::Unreachable => {
+            bail!(
+                "Could not connect to hmux-server at {http_base_url}. Verify the server is running and reachable on the network."
+            );
+        }
     }
-    Some(info)
 }
 
 pub async fn discover_running_server(
     config_path: &Path,
     bind_override: Option<&str>,
 ) -> Result<Option<(ServerRuntimeInfo, ServerInfoResponse)>> {
-    let client = build_loopback_http_client(Duration::from_millis(500))?;
-    let state_path = server_state_path(config_path);
+    discover_running_server_with_options(config_path, bind_override, false, None).await
+}
 
-    if let Some(runtime) = read_server_runtime_info(&state_path) {
-        if let Some(info) = probe_server(&client, &runtime.http_base_url).await {
-            if info.pid == runtime.pid || is_pid_alive(info.pid) {
-                return Ok(Some((runtime, info)));
-            }
-        }
-        if !is_pid_alive(runtime.pid) {
-            remove_server_runtime_info_if_matches(&state_path, runtime.pid);
-        }
-    }
+pub async fn discover_running_server_with_options(
+    config_path: &Path,
+    bind_override: Option<&str>,
+    lan: bool,
+    token_override: Option<&str>,
+) -> Result<Option<(ServerRuntimeInfo, ServerInfoResponse)>> {
+    let client = build_http_client(Duration::from_millis(500), None)?;
+    let state_path = server_state_path(config_path);
 
     let cfg = if config_path.exists() {
         load_or_create_global_config(config_path)?
     } else {
         HubConfig::default()
     };
-    let addr = cfg.validated_bind_addr(bind_override)?;
-    let http_base_url = format!("http://{addr}");
-    if let Some(info) = probe_server(&client, &http_base_url).await {
+    let configured_token = cfg.resolve_auth_token(token_override);
+
+    if let Some(mut runtime) = read_server_runtime_info(&state_path) {
+        let probe_token = runtime
+            .auth_token
+            .as_deref()
+            .or(configured_token.as_deref());
+        if let ProbeOutcome::Ok(info) =
+            probe_server_with_auth(&client, &runtime.http_base_url, probe_token).await
+            && (info.pid == runtime.pid || is_pid_alive(info.pid))
+        {
+            if runtime.auth_token.is_none() {
+                runtime.auth_token = probe_token.map(str::to_string);
+            }
+            runtime.lan_urls = info.lan_urls.clone();
+            runtime.auth_required = info.auth_required;
+            return Ok(Some((runtime, info)));
+        }
+        if !is_pid_alive(runtime.pid) {
+            remove_server_runtime_info_if_matches(&state_path, runtime.pid);
+        }
+    }
+
+    let requested_addr = cfg.resolve_bind_addr(bind_override, lan)?;
+    let connect_addr = local_connect_addr(requested_addr);
+    let http_base_url = format_http_base_url(connect_addr);
+    if let ProbeOutcome::Ok(info) =
+        probe_server_with_auth(&client, &http_base_url, configured_token.as_deref()).await
+    {
         let runtime = ServerRuntimeInfo {
             pid: info.pid,
             bind_addr: info.bind_addr.clone(),
             http_base_url: http_base_url.clone(),
-            ws_url: format!("ws://{addr}/ws"),
+            ws_url: format_ws_url(connect_addr),
+            lan_urls: info.lan_urls.clone(),
+            auth_required: info.auth_required,
+            auth_token: configured_token,
             control_token: String::new(),
             config_path: config_path.to_path_buf(),
             started_at: info.started_at,
@@ -145,10 +257,35 @@ pub async fn ensure_server_running(
     bind_override: Option<&str>,
     web_dir: Option<&Path>,
 ) -> Result<ServerRuntimeInfo> {
-    let cfg = load_or_create_global_config(config_path)?;
-    let _ = cfg.validated_bind_addr(bind_override)?;
+    ensure_server_running_with_options(config_path, bind_override, false, None, web_dir).await
+}
 
-    if let Some((runtime, _)) = discover_running_server(config_path, bind_override).await? {
+pub async fn ensure_server_running_with_options(
+    config_path: &Path,
+    bind_override: Option<&str>,
+    lan: bool,
+    token_override: Option<&str>,
+    web_dir: Option<&Path>,
+) -> Result<ServerRuntimeInfo> {
+    let cfg = load_or_create_global_config(config_path)?;
+    let requested_addr = cfg.resolve_bind_addr(bind_override, lan)?;
+    let explicit_network_request = lan || bind_override.is_some();
+
+    if let Some((runtime, info)) =
+        discover_running_server_with_options(config_path, bind_override, lan, token_override)
+            .await?
+    {
+        if explicit_network_request
+            && requested_addr.port() != 0
+            && info.bind_addr != requested_addr.to_string()
+        {
+            bail!(
+                "hmux-server is already running on {} (pid={}), which does not match requested listen address {}. Run `hmux kill-server` first and restart.",
+                info.bind_addr,
+                info.pid,
+                requested_addr
+            );
+        }
         return Ok(runtime);
     }
 
@@ -175,8 +312,15 @@ pub async fn ensure_server_running(
     if let Some(bind) = bind_override {
         cmd.arg("--bind").arg(bind);
     }
+    if lan {
+        cmd.arg("--lan");
+    }
     if let Some(dir) = web_dir {
         cmd.arg("--web-dir").arg(dir);
+    }
+    // Pass token override via environment variable rather than CLI args so it is not exposed in `ps`.
+    if let Some(token) = token_override {
+        cmd.env("HMUX_AUTH_TOKEN", token);
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
@@ -204,7 +348,10 @@ pub async fn ensure_server_running(
             bail!("hmux-server exited prematurely with status {status}:\n{tail}");
         }
 
-        if let Some((runtime, _)) = discover_running_server(config_path, bind_override).await? {
+        if let Some((runtime, _)) =
+            discover_running_server_with_options(config_path, bind_override, lan, token_override)
+                .await?
+        {
             return Ok(runtime);
         }
 
@@ -264,7 +411,15 @@ pub async fn kill_running_server(
         let deadline = Instant::now() + Duration::from_secs(4);
         while Instant::now() < deadline {
             if !is_pid_alive(target_pid)
-                && probe_server(&client, &runtime.http_base_url).await.is_none()
+                && matches!(
+                    probe_server_with_auth(
+                        &client,
+                        &runtime.http_base_url,
+                        runtime.auth_token.as_deref()
+                    )
+                    .await,
+                    ProbeOutcome::Unreachable
+                )
             {
                 remove_server_runtime_info_if_matches(&state_path, target_pid);
                 return Ok(true);
@@ -295,8 +450,11 @@ pub async fn kill_running_server(
     Ok(true)
 }
 
-pub async fn fetch_server_sessions(http_base_url: &str) -> Result<Vec<SessionSnapshot>> {
-    let client = build_loopback_http_client(Duration::from_secs(3))?;
+pub async fn fetch_server_sessions(
+    http_base_url: &str,
+    auth_token: Option<&str>,
+) -> Result<Vec<SessionSnapshot>> {
+    let client = build_http_client(Duration::from_secs(3), auth_token)?;
     let url = format!("{}/api/sessions", http_base_url.trim_end_matches('/'));
     let resp = client.get(url).send().await?;
     if !resp.status().is_success() {
@@ -321,17 +479,41 @@ fn format_status(status: TabStatus) -> &'static str {
 pub async fn print_server_status_and_sessions(
     config_path: &Path,
     bind_override: Option<&str>,
+    server_url: Option<&str>,
+    token_override: Option<&str>,
 ) -> Result<()> {
-    let Some((runtime, info)) = discover_running_server(config_path, bind_override).await? else {
-        println!("hmux-server: not running (config: {})", config_path.display());
-        return Ok(());
+    let (runtime, info) = if let Some(remote_url) = server_url {
+        connect_remote_server(remote_url, token_override).await?
+    } else {
+        let Some(found) =
+            discover_running_server_with_options(config_path, bind_override, false, token_override)
+                .await?
+        else {
+            println!("hmux-server: not running (config: {})", config_path.display());
+            return Ok(());
+        };
+        found
     };
 
-    let sessions = fetch_server_sessions(&runtime.http_base_url).await?;
+    let sessions =
+        fetch_server_sessions(&runtime.http_base_url, runtime.auth_token.as_deref()).await?;
+    let auth_tag = if info.auth_required {
+        " · auth=token"
+    } else {
+        ""
+    };
     println!(
-        "hmux-server running · pid={} · url={} · sessions={} ({} root)",
-        info.pid, runtime.http_base_url, info.active_sessions, info.root_sessions
+        "hmux-server running · pid={} · bind={} · url={}{} · sessions={} ({} root)",
+        info.pid,
+        info.bind_addr,
+        runtime.http_base_url,
+        auth_tag,
+        info.active_sessions,
+        info.root_sessions
     );
+    if !info.lan_urls.is_empty() {
+        println!("  LAN URLs: {}", info.lan_urls.join(" , "));
+    }
 
     if sessions.is_empty() {
         println!("  (no active ACP sessions)");
@@ -529,15 +711,23 @@ fn print_quota_snapshot_pretty(s: &AgentQuotaSnapshot) {
 pub async fn print_agent_quotas(
     config_path: &Path,
     bind_override: Option<&str>,
+    server_url: Option<&str>,
+    token_override: Option<&str>,
     agent_id: Option<&str>,
     refresh: bool,
     json_output: bool,
 ) -> Result<()> {
-    let server_opt = discover_running_server(config_path, bind_override).await?;
+    let server_opt = if let Some(remote_url) = server_url {
+        Some(connect_remote_server(remote_url, token_override).await?)
+    } else {
+        discover_running_server_with_options(config_path, bind_override, false, token_override)
+            .await?
+    };
 
     if let Some(target_id) = agent_id {
         let snapshot: AgentQuotaSnapshot = if let Some((runtime, _info)) = server_opt {
-            let client = build_loopback_http_client(Duration::from_secs(70))?;
+            let client =
+                build_http_client(Duration::from_secs(70), runtime.auth_token.as_deref())?;
             let url = format!(
                 "{}/api/agents/{}/quota?refresh={}",
                 runtime.http_base_url,
@@ -574,7 +764,7 @@ pub async fn print_agent_quotas(
     }
 
     let (resp, via_server): (AgentQuotasListResponse, bool) = if let Some((runtime, _info)) = server_opt {
-        let client = build_loopback_http_client(Duration::from_secs(70))?;
+        let client = build_http_client(Duration::from_secs(70), runtime.auth_token.as_deref())?;
         let url = format!(
             "{}/api/agents/quotas?refresh={}",
             runtime.http_base_url,

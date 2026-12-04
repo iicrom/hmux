@@ -1,15 +1,16 @@
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use hmux::config::{
     CollaborationConfig, default_global_config_path, load_or_create_global_config,
     server_state_path,
 };
 use hmux::daemon::{
-    ensure_server_running, kill_running_server, print_agent_quotas,
-    print_server_status_and_sessions, remove_server_runtime_info_if_matches,
+    connect_remote_server, ensure_server_running_with_options, kill_running_server,
+    print_agent_quotas, print_server_status_and_sessions, remove_server_runtime_info_if_matches,
     write_server_runtime_info,
 };
-use hmux::protocol::{now_millis, ServerRuntimeInfo};
+use hmux::net::{detect_lan_urls, format_http_base_url, format_ws_url, local_connect_addr};
+use hmux::protocol::{ServerRuntimeInfo, now_millis};
 use hmux::server::{ServerControl, build_router_with_control};
 use hmux::{manager, mcp_relay, tui};
 use std::path::PathBuf;
@@ -32,9 +33,18 @@ struct Cli {
     /// Override sub-agent mode (`read-only` or `read-write`) when launching with `--collab`
     #[arg(long, global = true)]
     sub_agent_mode: Option<String>,
-    /// Override listen address (must be loopback, e.g. 127.0.0.1:4321)
+    /// Override listen address (e.g. 127.0.0.1:4321, 0.0.0.0:4321, or 192.168.1.10:4321)
     #[arg(long, global = true)]
     bind: Option<String>,
+    /// Listen on all network interfaces (0.0.0.0) for LAN access, preserving configured port
+    #[arg(long, global = true)]
+    lan: bool,
+    /// Connect TUI / ls / quota to a remote hmux-server URL (e.g. http://192.168.1.42:4321; env: HMUX_SERVER)
+    #[arg(long, global = true)]
+    server: Option<String>,
+    /// Optional access token for server auth or authenticating to a remote server (env: HMUX_AUTH_TOKEN)
+    #[arg(long, global = true)]
+    token: Option<String>,
     /// Path to global agents.json config (defaults to ~/.hmux/agents.json)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
@@ -119,6 +129,13 @@ fn build_cli_collaboration(
     Ok(Some(cfg))
 }
 
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -126,17 +143,30 @@ async fn main() -> Result<()> {
         Some(p) => p,
         None => default_global_config_path()?,
     };
+    let server_url = cli.server.clone().or_else(|| env_non_empty("HMUX_SERVER"));
+    let auth_token = cli
+        .token
+        .clone()
+        .or_else(|| env_non_empty("HMUX_AUTH_TOKEN"));
 
     match cli.command {
         None => {
             let initial_collaboration =
                 build_cli_collaboration(cli.collab, cli.sub_agent_mode)?;
-            let runtime = ensure_server_running(
-                &config_path,
-                cli.bind.as_deref(),
-                cli.web_dir.as_deref(),
-            )
-            .await?;
+            let runtime = if let Some(remote_url) = server_url.as_deref() {
+                connect_remote_server(remote_url, auth_token.as_deref())
+                    .await?
+                    .0
+            } else {
+                ensure_server_running_with_options(
+                    &config_path,
+                    cli.bind.as_deref(),
+                    cli.lan,
+                    auth_token.as_deref(),
+                    cli.web_dir.as_deref(),
+                )
+                .await?
+            };
             tui::run_tui(tui::TuiLaunchOptions {
                 runtime,
                 config_path,
@@ -156,12 +186,20 @@ async fn main() -> Result<()> {
                 collab || cli.collab,
                 sub_agent_mode.or(cli.sub_agent_mode),
             )?;
-            let runtime = ensure_server_running(
-                &config_path,
-                cli.bind.as_deref(),
-                cli.web_dir.as_deref(),
-            )
-            .await?;
+            let runtime = if let Some(remote_url) = server_url.as_deref() {
+                connect_remote_server(remote_url, auth_token.as_deref())
+                    .await?
+                    .0
+            } else {
+                ensure_server_running_with_options(
+                    &config_path,
+                    cli.bind.as_deref(),
+                    cli.lan,
+                    auth_token.as_deref(),
+                    cli.web_dir.as_deref(),
+                )
+                .await?
+            };
             tui::run_tui(tui::TuiLaunchOptions {
                 runtime,
                 config_path,
@@ -172,19 +210,35 @@ async fn main() -> Result<()> {
             .await
         }
         Some(Commands::StartServer) => {
-            let runtime = ensure_server_running(
+            if server_url.is_some() {
+                bail!("`--server` cannot be used with `start-server` (only local daemons can be started)");
+            }
+            let runtime = ensure_server_running_with_options(
                 &config_path,
                 cli.bind.as_deref(),
+                cli.lan,
+                auth_token.as_deref(),
                 cli.web_dir.as_deref(),
             )
             .await?;
+            let auth_tag = if runtime.auth_required {
+                " · auth=token"
+            } else {
+                ""
+            };
             println!(
-                "hmux-server running · pid={} · url={}",
-                runtime.pid, runtime.http_base_url
+                "hmux-server running · pid={} · bind={} · url={}{}",
+                runtime.pid, runtime.bind_addr, runtime.http_base_url, auth_tag
             );
+            if !runtime.lan_urls.is_empty() {
+                println!("  LAN URLs: {}", runtime.lan_urls.join(" , "));
+            }
             Ok(())
         }
         Some(Commands::KillServer) => {
+            if server_url.is_some() {
+                bail!("`--server` cannot be used with `kill-server` (only local daemons can be stopped)");
+            }
             let stopped = kill_running_server(&config_path, cli.bind.as_deref()).await?;
             if stopped {
                 println!("hmux-server stopped");
@@ -194,7 +248,13 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Commands::Ls) => {
-            print_server_status_and_sessions(&config_path, cli.bind.as_deref()).await
+            print_server_status_and_sessions(
+                &config_path,
+                cli.bind.as_deref(),
+                server_url.as_deref(),
+                auth_token.as_deref(),
+            )
+            .await
         }
         Some(Commands::Quota {
             agent_id,
@@ -204,6 +264,8 @@ async fn main() -> Result<()> {
             print_agent_quotas(
                 &config_path,
                 cli.bind.as_deref(),
+                server_url.as_deref(),
+                auth_token.as_deref(),
                 agent_id.as_deref(),
                 refresh,
                 json,
@@ -211,8 +273,11 @@ async fn main() -> Result<()> {
             .await
         }
         Some(Commands::Serve { daemon: _ }) => {
+            if server_url.is_some() {
+                bail!("`--server` cannot be used with `serve`");
+            }
             init_tracing();
-            run_server(config_path, cli.bind, cli.web_dir).await
+            run_server(config_path, cli.bind, cli.lan, auth_token, cli.web_dir).await
         }
         Some(Commands::McpRelay) => {
             init_tracing();
@@ -224,16 +289,22 @@ async fn main() -> Result<()> {
 async fn run_server(
     config_path: PathBuf,
     bind: Option<String>,
+    lan: bool,
+    token_override: Option<String>,
     web_dir: Option<PathBuf>,
 ) -> Result<()> {
     let hub_config = load_or_create_global_config(&config_path)?;
-    let requested_addr = hub_config.validated_bind_addr(bind.as_deref())?;
+    let requested_addr = hub_config.resolve_bind_addr(bind.as_deref(), lan)?;
+    let auth_token = hub_config.resolve_auth_token(token_override.as_deref());
+    let auth_required = auth_token.is_some();
 
     let listener = tokio::net::TcpListener::bind(requested_addr).await?;
     let local_addr = listener.local_addr()?;
-    let internal_url = format!("http://{local_addr}/internal/mcp");
-    let http_base_url = format!("http://{local_addr}");
-    let ws_url = format!("ws://{local_addr}/ws");
+    let connect_addr = local_connect_addr(local_addr);
+    let http_base_url = format_http_base_url(connect_addr);
+    let internal_url = format!("{http_base_url}/internal/mcp");
+    let ws_url = format_ws_url(connect_addr);
+    let lan_urls = detect_lan_urls(local_addr);
 
     let control_token = uuid::Uuid::new_v4().to_string();
     let shutdown_notify = Arc::new(Notify::new());
@@ -245,6 +316,8 @@ async fn run_server(
 
     let control = ServerControl {
         bind_addr: local_addr.to_string(),
+        lan_urls: lan_urls.clone(),
+        auth_token: auth_token.clone(),
         started_at,
         control_token: Some(control_token.clone()),
         shutdown_notify: shutdown_notify.clone(),
@@ -255,8 +328,11 @@ async fn run_server(
     let runtime_info = ServerRuntimeInfo {
         pid,
         bind_addr: local_addr.to_string(),
-        http_base_url,
+        http_base_url: http_base_url.clone(),
         ws_url,
+        lan_urls: lan_urls.clone(),
+        auth_required,
+        auth_token,
         control_token,
         config_path: config_path.clone(),
         started_at,
@@ -264,7 +340,29 @@ async fn run_server(
     };
     write_server_runtime_info(&state_path, &runtime_info)?;
 
-    tracing::info!(%local_addr, pid, "hmux-server listening (loopback only)");
+    if local_addr.ip().is_loopback() {
+        tracing::info!(
+            %local_addr,
+            %http_base_url,
+            pid,
+            auth_required,
+            "hmux-server listening (loopback only)"
+        );
+    } else {
+        tracing::info!(
+            %local_addr,
+            %http_base_url,
+            lan_urls = %lan_urls.join(", "),
+            pid,
+            auth_required,
+            "hmux-server listening (LAN access enabled)"
+        );
+        if !auth_required {
+            tracing::warn!(
+                "LAN access is enabled without authentication token; set `--token`, `HMUX_AUTH_TOKEN`, or `auth_token` in agents.json to restrict access"
+            );
+        }
+    }
 
     let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal(shutdown_notify))

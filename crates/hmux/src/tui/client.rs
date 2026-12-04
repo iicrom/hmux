@@ -18,6 +18,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue as WsHeaderValue;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentInfo {
@@ -72,19 +74,38 @@ pub struct HubApiClient {
     http: reqwest::Client,
     base_url: String,
     ws_url: String,
+    auth_token: Option<String>,
 }
 
 impl HubApiClient {
     pub fn new(base_url: impl Into<String>, ws_url: impl Into<String>) -> Result<Self> {
-        let http = reqwest::Client::builder()
+        Self::with_auth_token(base_url, ws_url, None)
+    }
+
+    pub fn with_auth_token(
+        base_url: impl Into<String>,
+        ws_url: impl Into<String>,
+        auth_token: Option<String>,
+    ) -> Result<Self> {
+        let normalized_token = auth_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let mut builder = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .context("Failed to create loopback HTTP client")?;
+            .timeout(Duration::from_secs(30));
+        if let Some(ref token) = normalized_token {
+            let mut headers = reqwest::header::HeaderMap::new();
+            let val = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+                .context("Invalid auth token header characters")?;
+            headers.insert(reqwest::header::AUTHORIZATION, val);
+            builder = builder.default_headers(headers);
+        }
+        let http = builder.build().context("Failed to create HTTP client")?;
         Ok(Self {
             http,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             ws_url: ws_url.into(),
+            auth_token: normalized_token,
         })
     }
 
@@ -94,10 +115,23 @@ impl HubApiClient {
 
     pub fn spawn_ws_listener(&self, tx: mpsc::UnboundedSender<WsStreamEvent>) -> tokio::task::JoinHandle<()> {
         let ws_url = self.ws_url.clone();
+        let auth_token = self.auth_token.clone();
         tokio::spawn(async move {
             let mut backoff_ms = 250u64;
             loop {
-                match connect_async(&ws_url).await {
+                let req_res = ws_url.as_str().into_client_request().and_then(|mut req| {
+                    if let Some(ref token) = auth_token
+                        && let Ok(hv) = WsHeaderValue::from_str(&format!("Bearer {token}"))
+                    {
+                        req.headers_mut().insert("Authorization", hv);
+                    }
+                    Ok(req)
+                });
+                let connect_res = match req_res {
+                    Ok(req) => connect_async(req).await,
+                    Err(err) => Err(err),
+                };
+                match connect_res {
                     Ok((ws_stream, _)) => {
                         backoff_ms = 250;
                         let _ = tx.send(WsStreamEvent::Connected);

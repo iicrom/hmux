@@ -71,7 +71,7 @@
 +-----------------------------------------+-----------------------------------------+
                                           |
                      REST API (/api/*) & WebSocket (/ws)
-                          (严格绑定本地回环 127.0.0.1)
+                          (默认回环 127.0.0.1 · 可选局域网)
                                           |
 +-----------------------------------------v-----------------------------------------+
 |                       Hmux 守护进程 (`hmux serve`)                                  |
@@ -172,12 +172,15 @@ hmux -a claude           # 进入 TUI 并立即在当前目录启动 claude 会�
 hmux ls                  # 查看后台 hmux-server 状态与活跃 ACP 会话树
 hmux kill-server         # 关闭后台 hmux-server 并级联清理全部 ACP 会话
 hmux serve               # 前台运行 hmux-server (http://127.0.0.1:4321)
+hmux serve --lan         # 监听 0.0.0.0:4321 开放局域网访问（自动打印局域网 URL）
+hmux start-server --lan --token my-secret  # 后台启动局域网服务并启用可选令牌鉴权
+hmux --server http://192.168.1.42:4321 --token my-secret  # 远程 TUI 连接局域网中的 hmux-server
 ```
 
 服务启动后默认行为：
 - 若 `~/.hmux/agents.json` 不存在，自动生成包含示例 Agent 的全局配置文件（后台服务运行状态与日志写入 `~/.hmux/server.json` 与 `~/.hmux/hmux-server.log`）。
-- 严格监听本地回环地址 `http://127.0.0.1:4321`。
-- 使用浏览器访问 **[http://127.0.0.1:4321](http://127.0.0.1:4321)** 即可与所有 TUI 客户端实时共享同一份会话工作台。
+- 默认监听本地回环地址 `http://127.0.0.1:4321`；可通过 `--lan`、`--bind 0.0.0.0:4321` 或在 `agents.json` 中设置 `"bind": "0.0.0.0:4321"` 开启局域网访问。
+- 使用浏览器访问 **[http://127.0.0.1:4321](http://127.0.0.1:4321)**（开启局域网后可通过启动日志或 `hmux ls` 展示的局域网地址访问）即可与所有本地/远程 TUI 客户端实时共享同一份会话工作台。
 
 ### CLI 命令行参数
 
@@ -200,7 +203,10 @@ Commands:
 | `-C, --cwd <DIR>` | 指定 TUI 或 `-a` 快捷启动的默认工作目录 | `$PWD` |
 | `--collab` | 本次启动 TUI 临时开启 Sub-Agent 协作 MCP 注入（不写入 `.agents/hub.json`） | 关闭 |
 | `--sub-agent-mode <MODE>` | 与 `--collab` 搭配使用，指定逻辑 Sub-Agent 模式上限（`read-only` \| `read-write`） | `read-only` |
-| `--bind <ADDR>` | 覆盖监听地址（必须为本地回环 IP，如 `127.0.0.1:4321` 或 `[::1]:4321`） | `agents.json` 中的 `bind`（`127.0.0.1:4321`） |
+| `--bind <ADDR>` | 覆盖监听地址（支持回环与局域网地址，如 `127.0.0.1:4321`、`0.0.0.0:4321`、`192.168.1.10:4321`、`[::]:4321`） | `agents.json` 中的 `bind`（`127.0.0.1:4321`） |
+| `--lan` | 快捷开启局域网访问（监听 `0.0.0.0`，保留当前配置端口） | 关闭 |
+| `--server <URL>` | 连接远程/局域网中的 `hmux-server`（适用于 TUI、`ls`、`quota`，如 `http://192.168.1.42:4321`；环境变量 `HMUX_SERVER`） | 本地守护进程 |
+| `--token <TOKEN>` | 可选访问令牌：服务端启用 REST/WS 鉴权，或作为远程 TUI/CLI 认证凭据（环境变量 `HMUX_AUTH_TOKEN`） | `agents.json` 中的 `auth_token`（默认关闭） |
 | `--config <PATH>` | 指定全局 Agent 注册表 JSON 文件路径 | `~/.hmux/agents.json` |
 | `--web-dir <DIR>` | 指定前端静态构建产物目录（需包含 `index.html`） | 自动探测（`$HMUX_WEB_DIR` 或 `./web/dist`） |
 
@@ -228,6 +234,7 @@ npm run dev
 ```json
 {
   "bind": "127.0.0.1:4321",
+  "auth_token": null,
   "agents": [
     {
       "id": "claude",
@@ -419,7 +426,7 @@ npm run dev
 
 ## 安全机制与 V0.1 边界说明
 
-- **严格绑定本地回环地址**：`hmux serve` 强制校验监听地址必须为 Loopback IP（`127.0.0.1` 或 `::1`），拒绝绑定 `0.0.0.0` 等公网/局域网地址。
+- **默认回环监听 + 可选局域网访问与令牌鉴权**：默认仅绑定 `127.0.0.1:4321`；按需通过 `--lan`、`--bind 0.0.0.0:4321` 或 `agents.json` 开放局域网访问。支持通过 `--token`、`HMUX_AUTH_TOKEN` 或 `agents.json` 中的 `auth_token` 按需开启访问令牌鉴权（Web 端提供令牌解锁页并写入 `HttpOnly` Cookie，CLI/TUI 通过 `Authorization: Bearer <token>` 认证）；内部 MCP 回调仍通过本地回环地址与会话级 `X-Hub-Token` 隔离保护。
 - **原生工具集隔离**：在 ACP `initialize` 阶段显式留空客户端 `fs` 与 `terminal` 能力（仅声明 `elicitation` 的 `form` 与 `url` 能力），确保各 ACP Agent 直接使用其自身原生的文件与终端工具。
 - **纯内存态高性能运行**：V0.1 不引入外部数据库，所有会话树与事件流快照（单会话最多 10,000 条）均保存在内存中，轻量无残留。
 - **零侵入式 Agent 解析**：禁止全盘扫描二进制目录或扫描系统进程表（`ps` / `lsof`）；仅根据 `~/.hmux/agents.json` 注册表并在 `PATH` 中解析可执行文件。
