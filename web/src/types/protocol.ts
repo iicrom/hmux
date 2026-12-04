@@ -106,6 +106,8 @@ export type QuotaErrorKind =
   | "auth_required"
   | "unknown";
 
+export type QuotaDisplayMode = "remaining" | "used";
+
 export interface QuotaBucket {
   id: string;
   label: string;
@@ -120,6 +122,7 @@ export interface QuotaBucket {
   resets_at?: string | null;
   resets_at_ms?: number | null;
   primary?: boolean;
+  display_mode?: QuotaDisplayMode;
 }
 
 export interface AgentQuotaSnapshot {

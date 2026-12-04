@@ -14,6 +14,7 @@ import {
   useHubSelector,
   useHubStore,
 } from "../store/hubStore";
+import { useArmedAction } from "../hooks/useArmedAction";
 import type { PaneTarget, SessionSnapshot, TimelineItem } from "../types/protocol";
 import { formatContextSize } from "../utils/agentFormat";
 import { ChatStream } from "./ChatStream";
@@ -36,6 +37,7 @@ import {
   IconX,
 } from "./Icons";
 import { PermissionBar } from "./PermissionBar";
+import { OverflowMenu } from "./OverflowMenu";
 import {
   SessionConfigBar,
   findEffortOption,
@@ -795,6 +797,31 @@ export const SessionPane = memo(function SessionPane({
   const [cwdCopied, setCwdCopied] = useState(false);
   const [ctxDetailOpen, setCtxDetailOpen] = useState(false);
   const composerRef = useRef<SessionComposerHandle | null>(null);
+  const ctxTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const ctxPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  const closeArmed = useArmedAction(() => {
+    if (session) void closeSession(session.tab_id);
+  });
+
+  useEffect(() => {
+    if (!ctxDetailOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (ctxPopoverRef.current?.contains(target)) return;
+      if (ctxTriggerRef.current?.contains(target)) return;
+      setCtxDetailOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setCtxDetailOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [ctxDetailOpen]);
 
   const handleQuickPrompt = useCallback((text: string) => {
     composerRef.current?.handleQuickPrompt(text);
@@ -872,7 +899,7 @@ export const SessionPane = memo(function SessionPane({
             <button
               type="button"
               onClick={() => setNewModalOpen(true, pane, null, "new")}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-medium text-white shadow-xs hover:bg-indigo-500"
+              className="hmux-btn hmux-btn-md hmux-btn-primary"
             >
               <IconPlus size={14} />
               <span>在此屏新建会话</span>
@@ -880,7 +907,7 @@ export const SessionPane = memo(function SessionPane({
             <button
               type="button"
               onClick={() => setNewModalOpen(true, pane, null, "history")}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-medium text-[var(--text-secondary)] hover:border-indigo-500/40 hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+              className="hmux-btn hmux-btn-md hmux-btn-secondary"
             >
               <IconHistory size={14} className="text-indigo-500" />
               <span>恢复历史会话</span>
@@ -889,7 +916,7 @@ export const SessionPane = memo(function SessionPane({
               <button
                 type="button"
                 onClick={() => setSplitMode(false)}
-                className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
+                className="hmux-btn hmux-btn-md hmux-btn-secondary"
               >
                 关闭副屏
               </button>
@@ -926,6 +953,11 @@ export const SessionPane = memo(function SessionPane({
           ? "bg-amber-500"
           : "bg-emerald-500";
 
+  const canStop =
+    session.status === "running" ||
+    session.status === "waiting_permission" ||
+    session.status === "waiting_elicitation";
+
   return (
     <section
       onMouseDownCapture={() => {
@@ -933,13 +965,14 @@ export const SessionPane = memo(function SessionPane({
           setFocusedPane(pane);
         }
       }}
-      className={`flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden transition-colors ${
+      className={`flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto transition-colors ${
         splitMode && isFocused ? "ring-1 ring-inset ring-indigo-500/30" : ""
       }`}
     >
-      {/* Session Header Bar */}
-      <div className="hmux-panel-alt relative z-20 flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-1.5">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
+      {/* Session Header Bar — row 1: identity + primary actions, row 2: metadata rail */}
+      <div className="hmux-panel-alt relative z-20 flex shrink-0 flex-col border-b">
+        <div className="flex min-h-11 items-center justify-between gap-2 px-3 py-1.5 sm:px-4">
+          <div className="flex min-w-0 items-center gap-2">
           {splitMode && (
             <span
               className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
@@ -958,7 +991,7 @@ export const SessionPane = memo(function SessionPane({
 
           {session.title && (
             <span
-              className="max-w-[220px] truncate rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-xs font-medium text-[var(--text-primary)]"
+              className="hidden min-w-0 truncate text-xs text-[var(--text-muted)] sm:inline"
               title={`会话标题: ${session.title}${
                 session.acp_session_id ? ` (${session.acp_session_id})` : ""
               }`}
@@ -967,9 +1000,112 @@ export const SessionPane = memo(function SessionPane({
             </span>
           )}
 
+          <StatusPill status={session.status} />
+          </div>
+
+          {/* Primary actions */}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {!splitMode && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (childSessions.length > 0) {
+                    openInSplit(childSessions[0].tab_id);
+                  } else if (parentSession) {
+                    openInSplit(parentSession.tab_id);
+                  } else {
+                    setSplitMode(true);
+                  }
+                }}
+                className="hmux-btn hmux-btn-sm hmux-btn-secondary"
+                title="开启左右分屏并列视图"
+              >
+                <IconColumns size={13} />
+                <span className="hidden sm:inline">分屏对比</span>
+              </button>
+            )}
+
+            {splitMode && pane === "secondary" && (
+              <>
+                <button
+                  type="button"
+                  onClick={swapPanes}
+                  className="hmux-btn hmux-btn-icon hmux-btn-secondary"
+                  title="与主屏交换位置"
+                  aria-label="与主屏交换位置"
+                >
+                  <IconSwap size={13} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSplitMode(false)}
+                  className="hmux-btn hmux-btn-sm hmux-btn-secondary"
+                  title="退出分屏模式"
+                >
+                  退出分屏
+                </button>
+              </>
+            )}
+
+            {canStop && (
+              <button
+                type="button"
+                onClick={() => void cancelSession(session.tab_id)}
+                className="hmux-btn hmux-btn-sm border-amber-500/40 bg-amber-500/10 text-amber-600 hover:bg-amber-500/20 dark:text-amber-300"
+                title="发送 session/cancel (级联停止所有子会话)"
+              >
+                <IconStop size={11} />
+                <span className="hidden sm:inline">停止</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={closeArmed.trigger}
+              data-armed={closeArmed.armed}
+              className="hmux-btn hmux-btn-sm hmux-btn-danger"
+              title="关闭当前会话并销毁进程树（需二次确认）"
+            >
+              <IconX size={13} />
+              <span>{closeArmed.armed ? "确认关闭" : "关闭"}</span>
+            </button>
+
+            <OverflowMenu
+              className="lg:hidden"
+              label="更多会话操作"
+              items={[
+                {
+                  id: "cwd",
+                  label: cwdCopied ? "已复制工作目录" : "复制工作目录",
+                  icon: <IconFolder size={14} />,
+                  onSelect: () => void handleCopyCwd(),
+                },
+                {
+                  id: "ctx",
+                  label: "Context 用量详情",
+                  icon: <IconGauge size={14} />,
+                  onSelect: () => setCtxDetailOpen(true),
+                },
+                {
+                  id: "collab",
+                  label: parentSession ? "切换到父会话" : "协作配置",
+                  icon: <IconNetwork size={14} />,
+                  onSelect: () => {
+                    if (parentSession) selectTab(parentSession.tab_id, pane);
+                    else setSessionCollabModalTabId(session.tab_id);
+                  },
+                },
+              ]}
+            />
+          </div>
+        </div>
+
+        {/* Metadata rail — horizontally scrollable so narrow panes never wrap into a wall of pills */}
+        <div className="relative">
+          <div className="hmux-scroll-x flex items-center gap-1.5 px-3 pb-1.5 sm:px-4">
           {(session.origin === "loaded" || session.origin === "resumed") && (
             <span
-              className="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-300"
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-300"
               title={
                 session.origin === "resumed"
                   ? `通过 ACP session/resume 恢复${
@@ -985,11 +1121,9 @@ export const SessionPane = memo(function SessionPane({
             </span>
           )}
 
-          <StatusPill status={session.status} />
-
           {activeModelLabel && (
             <span
-              className="hidden items-center gap-1 rounded-md border border-indigo-500/25 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-600 md:inline-flex dark:text-indigo-300"
+              className="hidden shrink-0 items-center gap-1 rounded-md border border-indigo-500/25 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-600 md:inline-flex dark:text-indigo-300"
               title={`当前模型: ${activeModelLabel}${
                 activeEffortLabel ? ` · Effort: ${activeEffortLabel}` : ""
               }`}
@@ -1003,7 +1137,7 @@ export const SessionPane = memo(function SessionPane({
 
           {/* Parent Session Breadcrumb if this is a sub-agent */}
           {parentSession ? (
-            <div className="flex items-center gap-1">
+            <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
                 onClick={() => selectTab(parentSession.tab_id, pane)}
@@ -1028,7 +1162,7 @@ export const SessionPane = memo(function SessionPane({
             <button
               type="button"
               onClick={() => setSessionCollabModalTabId(session.tab_id)}
-              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+              className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
                 session.collaboration_enabled
                   ? "border-indigo-500/30 bg-indigo-500/10 text-indigo-600 hover:bg-indigo-500/20 dark:text-indigo-300"
                   : (session.mcp_injected ?? false)
@@ -1059,7 +1193,7 @@ export const SessionPane = memo(function SessionPane({
           <button
             type="button"
             onClick={() => void handleCopyCwd()}
-            className="inline-flex max-w-xs items-center gap-1.5 truncate rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+            className="inline-flex max-w-xs shrink-0 items-center gap-1.5 truncate rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
             title={`点击复制工作目录: ${session.cwd}`}
           >
             <IconFolder size={11} className="shrink-0 opacity-70" />
@@ -1071,9 +1205,10 @@ export const SessionPane = memo(function SessionPane({
             )}
           </button>
 
-          {/* Context Window Pill & Popover */}
-          <div className="relative">
+          {/* Context Window Pill — its detail popover renders outside the rail below */}
+          <div className="shrink-0">
             <button
+              ref={ctxTriggerRef}
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
@@ -1107,184 +1242,119 @@ export const SessionPane = memo(function SessionPane({
               )}
             </button>
 
-            {ctxDetailOpen && (
-              <div
-                onClick={(e) => e.stopPropagation()}
-                className="hmux-float absolute top-full left-0 z-40 mt-1.5 w-72 rounded-xl border p-3.5 text-xs"
-              >
-                <div className="mb-2 flex items-center justify-between">
-                  <span className="flex items-center gap-1.5 font-bold text-[var(--text-primary)]">
-                    <IconGauge size={13} className="text-indigo-500" />
-                    <span>Context Window</span>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setCtxDetailOpen(false)}
-                    className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                  >
-                    <IconX size={13} />
-                  </button>
-                </div>
-
-                {contextWindow ? (
-                  <>
-                    <div className="mb-1 flex items-center justify-between font-mono text-[11px]">
-                      <span className="text-[var(--text-secondary)]">
-                        {(contextUsed ?? 0).toLocaleString()} /{" "}
-                        {contextWindow.toLocaleString()} tokens
-                      </span>
-                      <span className="font-semibold text-[var(--text-primary)]">
-                        {contextPct ?? 0}%
-                      </span>
-                    </div>
-                    <div className="mb-2.5 h-2 w-full overflow-hidden rounded-full bg-[var(--bg-surface)]">
-                      <div
-                        className={`h-full transition-all duration-300 ${contextBarColor}`}
-                        style={{ width: `${contextPct ?? 0}%` }}
-                      />
-                    </div>
-                    <div className="text-[11px] text-[var(--text-muted)]">
-                      剩余可用:{" "}
-                      <span className="font-mono text-[var(--text-secondary)]">
-                        {Math.max(0, contextWindow - (contextUsed ?? 0)).toLocaleString()}
-                      </span>{" "}
-                      tokens
-                    </div>
-                  </>
-                ) : (
-                  <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
-                    尚未收到 ACP <code className="font-mono">usage_update</code>{" "}
-                    且当前 Agent 未配置默认 Context Window 上限。
-                  </p>
-                )}
-
-                {session.token_usage && (
-                  <div className="mt-2.5 space-y-1 border-t border-[var(--border-subtle)] pt-2 text-[11px]">
-                    <div className="font-semibold text-[var(--text-secondary)]">
-                      累计 Token 明细
-                    </div>
-                    <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 font-mono text-[var(--text-muted)]">
-                      <span>Input: {session.token_usage.input_tokens.toLocaleString()}</span>
-                      <span>Output: {session.token_usage.output_tokens.toLocaleString()}</span>
-                      {session.token_usage.thought_tokens != null && (
-                        <span>
-                          Thought: {session.token_usage.thought_tokens.toLocaleString()}
-                        </span>
-                      )}
-                      {session.token_usage.cached_read_tokens != null && (
-                        <span>
-                          Cache Read:{" "}
-                          {session.token_usage.cached_read_tokens.toLocaleString()}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {session.session_cost && (
-                  <div className="mt-2 flex items-center justify-between border-t border-[var(--border-subtle)] pt-2 text-[11px]">
-                    <span className="text-[var(--text-muted)]">会话累计费用</span>
-                    <span className="font-mono font-semibold text-[var(--text-primary)]">
-                      {session.session_cost.amount.toFixed(4)}{" "}
-                      {session.session_cost.currency}
-                    </span>
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCtxDetailOpen(false);
-                    setAgentsModalOpen(true, session.agent_id);
-                  }}
-                  className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <IconSliders size={12} />
-                  <span>在 Agents 配置中调整窗口大小</span>
-                </button>
-              </div>
-            )}
           </div>
 
           {session.error_message && (
             <span
-              className="max-w-xs truncate rounded bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-500"
+              className="max-w-xs shrink-0 truncate rounded bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-500"
               title={session.error_message}
             >
               {session.error_message}
             </span>
           )}
-        </div>
-
-        {/* Right Pane Actions */}
-        <div className="flex shrink-0 items-center gap-1.5">
-          {!splitMode && (
-            <button
-              type="button"
-              onClick={() => {
-                if (childSessions.length > 0) {
-                  openInSplit(childSessions[0].tab_id);
-                } else if (parentSession) {
-                  openInSplit(parentSession.tab_id);
-                } else {
-                  setSplitMode(true);
-                }
-              }}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
-              title="开启左右分屏并列视图"
+          </div>
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-[var(--bg-panel-alt)] to-transparent lg:hidden"
+          />
+          {ctxDetailOpen && (
+            <div
+              ref={ctxPopoverRef}
+              onClick={(e) => e.stopPropagation()}
+              className="hmux-float absolute top-full left-0 z-[var(--z-popover)] mt-1.5 w-72 max-w-[calc(100vw-1.5rem)] rounded-xl border p-3.5 text-xs"
             >
-              <IconColumns size={13} />
-              <span>分屏对比</span>
-            </button>
-          )}
+              <div className="mb-2 flex items-center justify-between">
+                <span className="flex items-center gap-1.5 font-bold text-[var(--text-primary)]">
+                  <IconGauge size={13} className="text-indigo-500" />
+                  <span>Context Window</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCtxDetailOpen(false)}
+                  className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  <IconX size={13} />
+                </button>
+              </div>
 
-          {splitMode && pane === "secondary" && (
-            <>
+              {contextWindow ? (
+                <>
+                  <div className="mb-1 flex items-center justify-between font-mono text-[11px]">
+                    <span className="text-[var(--text-secondary)]">
+                      {(contextUsed ?? 0).toLocaleString()} /{" "}
+                      {contextWindow.toLocaleString()} tokens
+                    </span>
+                    <span className="font-semibold text-[var(--text-primary)]">
+                      {contextPct ?? 0}%
+                    </span>
+                  </div>
+                  <div className="mb-2.5 h-2 w-full overflow-hidden rounded-full bg-[var(--bg-surface)]">
+                    <div
+                      className={`h-full transition-all duration-300 ${contextBarColor}`}
+                      style={{ width: `${contextPct ?? 0}%` }}
+                    />
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    剩余可用:{" "}
+                    <span className="font-mono text-[var(--text-secondary)]">
+                      {Math.max(0, contextWindow - (contextUsed ?? 0)).toLocaleString()}
+                    </span>{" "}
+                    tokens
+                  </div>
+                </>
+              ) : (
+                <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                  尚未收到 ACP <code className="font-mono">usage_update</code>{" "}
+                  且当前 Agent 未配置默认 Context Window 上限。
+                </p>
+              )}
+
+              {session.token_usage && (
+                <div className="mt-2.5 space-y-1 border-t border-[var(--border-subtle)] pt-2 text-[11px]">
+                  <div className="font-semibold text-[var(--text-secondary)]">
+                    累计 Token 明细
+                  </div>
+                  <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 font-mono text-[var(--text-muted)]">
+                    <span>Input: {session.token_usage.input_tokens.toLocaleString()}</span>
+                    <span>Output: {session.token_usage.output_tokens.toLocaleString()}</span>
+                    {session.token_usage.thought_tokens != null && (
+                      <span>
+                        Thought: {session.token_usage.thought_tokens.toLocaleString()}
+                      </span>
+                    )}
+                    {session.token_usage.cached_read_tokens != null && (
+                      <span>
+                        Cache Read:{" "}
+                        {session.token_usage.cached_read_tokens.toLocaleString()}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {session.session_cost && (
+                <div className="mt-2 flex items-center justify-between border-t border-[var(--border-subtle)] pt-2 text-[11px]">
+                  <span className="text-[var(--text-muted)]">会话累计费用</span>
+                  <span className="font-mono font-semibold text-[var(--text-primary)]">
+                    {session.session_cost.amount.toFixed(4)}{" "}
+                    {session.session_cost.currency}
+                  </span>
+                </div>
+              )}
+
               <button
                 type="button"
-                onClick={swapPanes}
-                className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
-                title="与主屏交换位置"
+                onClick={() => {
+                  setCtxDetailOpen(false);
+                  setAgentsModalOpen(true, session.agent_id);
+                }}
+                className="hmux-btn hmux-btn-md hmux-btn-secondary mt-3 w-full"
               >
-                <IconSwap size={13} />
+                <IconSliders size={12} />
+                <span>在 Agents 配置中调整窗口大小</span>
               </button>
-              <button
-                type="button"
-                onClick={() => setSplitMode(false)}
-                className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
-                title="退出分屏模式"
-              >
-                退出分屏
-              </button>
-            </>
+            </div>
           )}
-
-          <button
-            type="button"
-            onClick={() => void cancelSession(session.tab_id)}
-            disabled={
-              !(
-                session.status === "running" ||
-                session.status === "waiting_permission" ||
-                session.status === "waiting_elicitation"
-              )
-            }
-            className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-600 transition-colors hover:bg-amber-500/20 disabled:opacity-35 dark:text-amber-300"
-            title="发送 session/cancel (级联停止所有子会话)"
-          >
-            <IconStop size={11} />
-            <span>停止</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void closeSession(session.tab_id)}
-            className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-600 transition-colors hover:bg-rose-500/20 dark:text-rose-300"
-            title="关闭当前会话并销毁进程树"
-          >
-            <IconX size={13} />
-            <span>关闭</span>
-          </button>
         </div>
       </div>
 

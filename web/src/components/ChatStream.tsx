@@ -229,7 +229,7 @@ const UserBubble = memo<{ text: string }>(({ text }) => (
         color: "var(--user-bubble-text)",
         borderColor: "var(--user-bubble-border)",
       }}
-      className="max-w-3xl rounded-2xl rounded-br-sm border px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap select-text shadow-2xs"
+      className="max-w-[85%] rounded-2xl rounded-br-sm border px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap select-text shadow-2xs sm:max-w-[46rem]"
     >
       {text}
     </div>
@@ -249,7 +249,7 @@ const AssistantBubble = memo<{ text: string; isStreaming: boolean }>(
     const deferredTail = useDeferredValue(split ? split.tail : "");
 
     return (
-      <div className="group max-w-4xl">
+      <div className="group w-full">
         <div className="hmux-elevated markdown-body rounded-2xl rounded-tl-sm border px-4 py-3 text-sm select-text">
           {split ? (
             <>
@@ -405,7 +405,7 @@ const ThoughtBlock = memo<{
     <div
       data-open={open ? "true" : "false"}
       data-streaming={isStreaming ? "true" : "false"}
-      className="hmux-thought-card group/thought max-w-4xl overflow-hidden rounded-xl border text-xs"
+      className="hmux-thought-card group/thought overflow-hidden rounded-xl border text-xs"
     >
       <div className="flex items-center justify-between gap-2 pr-2.5">
         <button
@@ -772,7 +772,7 @@ const SubAgentEventCard = memo<{
               <button
                 type="button"
                 onClick={() => setApprovalCenterOpen(true)}
-                className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 shadow-xs hover:bg-amber-400"
+                className="hmux-btn hmux-btn-sm bg-amber-500 font-semibold text-slate-950 hover:bg-amber-400"
               >
                 <IconShieldAlert size={12} />
                 <span>待处理 ({pendingCount})</span>
@@ -781,7 +781,7 @@ const SubAgentEventCard = memo<{
             <button
               type="button"
               onClick={() => openInSplit(childTabId)}
-              className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-xs hover:bg-indigo-500"
+              className="hmux-btn hmux-btn-sm hmux-btn-primary"
             >
               <IconColumns size={12} />
               <span>分屏查看</span>
@@ -789,7 +789,7 @@ const SubAgentEventCard = memo<{
             <button
               type="button"
               onClick={() => selectTab(childTabId, "primary")}
-              className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
+              className="hmux-btn hmux-btn-sm hmux-btn-secondary"
             >
               跳转
             </button>
@@ -797,7 +797,7 @@ const SubAgentEventCard = memo<{
               <button
                 type="button"
                 onClick={() => void cancelSession(childTabId)}
-                className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-600 hover:bg-amber-500/20 dark:text-amber-300"
+                className="hmux-btn hmux-btn-sm border-amber-500/40 bg-amber-500/10 text-amber-600 hover:bg-amber-500/20 dark:text-amber-300"
                 title="中断当前子代理轮次"
               >
                 <IconStop size={10} />
@@ -807,7 +807,7 @@ const SubAgentEventCard = memo<{
             <button
               type="button"
               onClick={() => void closeSession(childTabId)}
-              className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-500/20 dark:text-rose-300"
+              className="hmux-btn hmux-btn-sm hmux-btn-danger"
               title="关闭子代理会话进程（保留卡片摘要）"
             >
               <IconX size={11} />
@@ -912,11 +912,15 @@ export const ChatStream = memo(function ChatStream({
   const [showScrollBottom, setShowScrollBottom] = useState(false);
 
   useEffect(() => {
-    const onMouseUp = () => {
+    const onPointerUp = () => {
       isPointerSelectingRef.current = false;
     };
-    window.addEventListener("mouseup", onMouseUp);
-    return () => window.removeEventListener("mouseup", onMouseUp);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+    return () => {
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+    };
   }, []);
 
   const updateShowScrollBottom = (next: boolean) => {
@@ -1007,7 +1011,7 @@ export const ChatStream = memo(function ChatStream({
         ];
 
     return (
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto overscroll-contain px-6 py-8 text-center">
+      <div className="flex min-h-[4.5rem] flex-1 flex-col items-center justify-center overflow-y-auto overscroll-contain px-4 py-8 text-center sm:px-6">
         <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl border border-indigo-500/30 bg-indigo-500/10 text-indigo-500">
           <IconSparkles size={20} />
         </div>
@@ -1062,15 +1066,16 @@ export const ChatStream = memo(function ChatStream({
   }
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+    <div className="relative flex min-h-[4.5rem] flex-1 flex-col overflow-hidden">
       <div
         ref={containerRef}
         onScroll={handleScroll}
-        onMouseDown={() => {
+        onPointerDown={() => {
           isPointerSelectingRef.current = true;
         }}
-        className="min-h-0 flex-1 space-y-3.5 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5"
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-3 sm:px-5 sm:py-4"
       >
+        <div className="mx-auto flex w-full max-w-[var(--measure-chat)] flex-col gap-3.5">
         {items.map((item, idx) => {
           const isLast = idx === items.length - 1;
           const streaming = isLast && session.status === "running";
@@ -1120,6 +1125,7 @@ export const ChatStream = memo(function ChatStream({
             </div>
           );
         })}
+        </div>
       </div>
 
       {showScrollBottom && (

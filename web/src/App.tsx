@@ -2,9 +2,11 @@ import React, { Suspense, useEffect, useRef, useState } from "react";
 import { AuthGate } from "./components/AuthGate";
 import { GlobalApprovalCenter } from "./components/GlobalApprovalCenter";
 import { LogDrawer } from "./components/LogDrawer";
+import { PaneSwitcher } from "./components/PaneSwitcher";
 import { SessionPane } from "./components/SessionPane";
 import { SidebarTree } from "./components/SidebarTree";
 import { TopWorkspaceBar } from "./components/TopWorkspaceBar";
+import { useViewport } from "./hooks/useViewport";
 import {
   shallowEqual,
   useHubActions,
@@ -36,17 +38,23 @@ const AgentsConfigModal = React.lazy(() =>
 const QuotaOverviewModal = React.lazy(() =>
   import("./components/QuotaOverviewModal").then((m) => ({ default: m.QuotaOverviewModal }))
 );
+const ShortcutsHelpModal = React.lazy(() =>
+  import("./components/ShortcutsHelpModal").then((m) => ({ default: m.ShortcutsHelpModal }))
+);
 
 interface AppLayoutSlice {
   authStatus: HubState["authStatus"];
   splitMode: boolean;
   activeTabId: string | null;
   secondaryTabId: string | null;
+  focusedPane: HubState["focusedPane"];
   commandPaletteOpen: boolean;
   newModalOpen: boolean;
   agentsModalOpen: boolean;
   quotaModalOpen: boolean;
   sessionCollabModalTabId: string | null;
+  mobileSidebarOpen: boolean;
+  shortcutsHelpOpen: boolean;
 }
 
 const selectAppLayout = (s: HubState): AppLayoutSlice => ({
@@ -54,22 +62,34 @@ const selectAppLayout = (s: HubState): AppLayoutSlice => ({
   splitMode: s.splitMode,
   activeTabId: s.activeTabId,
   secondaryTabId: s.secondaryTabId,
+  focusedPane: s.focusedPane,
   commandPaletteOpen: s.commandPaletteOpen,
   newModalOpen: s.newModalOpen,
   agentsModalOpen: s.agentsModalOpen,
   quotaModalOpen: s.quotaModalOpen,
   sessionCollabModalTabId: s.sessionCollabModalTabId,
+  mobileSidebarOpen: s.mobileSidebarOpen,
+  shortcutsHelpOpen: s.shortcutsHelpOpen,
 });
+
+const SPLIT_MIN = 0.25;
+const SPLIT_MAX = 0.75;
 
 export default function App() {
   const layout = useHubSelector(selectAppLayout, shallowEqual);
   const actions = useHubActions();
   const store = useHubStore();
+  const viewport = useViewport();
 
   const [splitRatio, setSplitRatio] = useState(0.5);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const primaryPaneRef = useRef<HTMLDivElement | null>(null);
   const secondaryPaneRef = useRef<HTMLDivElement | null>(null);
+
+  // The keydown listener is registered once and reads viewport from a ref so a
+  // breakpoint change never re-registers it.
+  const viewportRef = useRef(viewport);
+  viewportRef.current = viewport;
 
   // Global keyboard shortcuts (preserving all Emacs-style Readline bindings in editable controls).
   // Flags are read from the store snapshot inside the handler, so this listener registers once.
@@ -91,6 +111,31 @@ export default function App() {
         e.preventDefault();
         actions.setCommandPaletteOpen(!s.commandPaletteOpen);
         return;
+      }
+
+      // `?` opens the shortcut reference. Gated on !inEditable so it can never
+      // swallow a character while typing, and Shift+Slash is untouched by the
+      // Readline Ctrl branch (which bails on shiftKey).
+      if (
+        !inEditable &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        (e.key === "?" || (e.shiftKey && code === "Slash"))
+      ) {
+        const otherOverlayOpen =
+          s.commandPaletteOpen ||
+          s.newModalOpen ||
+          s.agentsModalOpen ||
+          s.quotaModalOpen ||
+          s.sessionCollabModalTabId !== null ||
+          s.approvalCenterOpen ||
+          s.mobileSidebarOpen;
+        if (!otherOverlayOpen) {
+          e.preventDefault();
+          actions.setShortcutsHelpOpen(!s.shortcutsHelpOpen);
+          return;
+        }
       }
 
       // When focused inside an editable input/textarea, preserve all plain Alt+<key> (Meta) & Ctrl+<key>
@@ -133,7 +178,13 @@ export default function App() {
         }
         if (code === "KeyB" || keyLower === "b") {
           e.preventDefault();
-          actions.setSidebarCollapsed(!s.sidebarCollapsed);
+          // The overlay drawer and the docked sidebar keep separate state so a
+          // phone visit never rewrites the desktop preference.
+          if (viewportRef.current.isDrawerLayout) {
+            actions.setMobileSidebarOpen(!s.mobileSidebarOpen);
+          } else {
+            actions.setSidebarCollapsed(!s.sidebarCollapsed);
+          }
           return;
         }
         if (code === "KeyT" || keyLower === "t") {
@@ -151,12 +202,19 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [store, actions]);
 
+  // Leaving drawer layout must not leave an overlay covering the stage.
+  useEffect(() => {
+    actions.setMobileSidebarOpen(false);
+  }, [viewport.isDrawerLayout, actions]);
+
   // Split resize: mutate pane DOM widths directly via rAF during the drag and
-  // commit the final ratio to React state only once on mouseup (zero re-renders while dragging).
-  const startSplitResize = (e: React.MouseEvent) => {
+  // commit the final ratio to React state only once on release (zero re-renders while dragging).
+  const startSplitResize = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     const container = stageRef.current;
     if (!container) return;
+    const handle = e.currentTarget;
+    handle.setPointerCapture(e.pointerId);
 
     let rafId: number | null = null;
     let latestRatio = splitRatio;
@@ -171,17 +229,18 @@ export default function App() {
       }
     };
 
-    const onMouseMove = (moveEvent: MouseEvent) => {
+    const onPointerMove = (moveEvent: PointerEvent) => {
       const rect = container.getBoundingClientRect();
       if (rect.width <= 0) return;
       const ratio = (moveEvent.clientX - rect.left) / rect.width;
-      latestRatio = Math.max(0.25, Math.min(0.75, ratio));
+      latestRatio = Math.max(SPLIT_MIN, Math.min(SPLIT_MAX, ratio));
       if (rafId === null) rafId = requestAnimationFrame(apply);
     };
 
-    const onMouseUp = () => {
-      window.removeEventListener("mousemove", onMouseMove);
-      window.removeEventListener("mouseup", onMouseUp);
+    const finish = () => {
+      handle.removeEventListener("pointermove", onPointerMove);
+      handle.removeEventListener("pointerup", finish);
+      handle.removeEventListener("pointercancel", finish);
       if (rafId !== null) {
         cancelAnimationFrame(rafId);
         rafId = null;
@@ -189,8 +248,13 @@ export default function App() {
       setSplitRatio(latestRatio);
     };
 
-    window.addEventListener("mousemove", onMouseMove);
-    window.addEventListener("mouseup", onMouseUp);
+    handle.addEventListener("pointermove", onPointerMove);
+    handle.addEventListener("pointerup", finish);
+    handle.addEventListener("pointercancel", finish);
+  };
+
+  const nudgeSplit = (delta: number) => {
+    setSplitRatio((prev) => Math.max(SPLIT_MIN, Math.min(SPLIT_MAX, prev + delta)));
   };
 
   if (layout.authStatus === "checking") {
@@ -205,6 +269,11 @@ export default function App() {
     return <AuthGate />;
   }
 
+  // Narrow layouts show one pane at a time and let the switcher flip between
+  // them, instead of squeezing two transcripts into ~180px each.
+  const showBothPanes = layout.splitMode && viewport.isSplitCapable;
+  const visiblePane = layout.splitMode ? layout.focusedPane : "primary";
+
   return (
     <div className="hmux-app-bg flex h-full w-full flex-col overflow-hidden">
       {/* Top Global Workbench Bar */}
@@ -212,29 +281,51 @@ export default function App() {
 
       {/* Main Middle Area: Sidebar + Primary/Secondary Split Stage */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <SidebarTree />
+        <SidebarTree variant={viewport.isDrawerLayout ? "drawer" : "docked"} />
 
         <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           <div ref={stageRef} className="flex min-h-0 flex-1 overflow-hidden">
-            {/* Primary Pane */}
-            <div
-              ref={primaryPaneRef}
-              style={{
-                width: layout.splitMode ? `${splitRatio * 100}%` : "100%",
-              }}
-              className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden"
-            >
-              <SessionPane tabId={layout.activeTabId} pane="primary" />
-            </div>
-
-            {/* Split Divider & Secondary Pane */}
-            {layout.splitMode && (
+            {showBothPanes ? (
               <>
+                {/* Primary Pane */}
                 <div
-                  onMouseDown={startSplitResize}
-                  className="w-1.5 shrink-0 cursor-col-resize border-x border-[var(--border-subtle)] bg-[var(--bg-surface)] transition-colors hover:bg-indigo-500/60"
-                  title="拖拽调节左右分屏比例"
+                  ref={primaryPaneRef}
+                  style={{ width: `${splitRatio * 100}%` }}
+                  className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden"
+                >
+                  <SessionPane tabId={layout.activeTabId} pane="primary" />
+                </div>
+
+                {/* Split Divider */}
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label="左右分屏比例"
+                  aria-valuenow={Math.round(splitRatio * 100)}
+                  aria-valuemin={SPLIT_MIN * 100}
+                  aria-valuemax={SPLIT_MAX * 100}
+                  tabIndex={0}
+                  onPointerDown={startSplitResize}
+                  onKeyDown={(e) => {
+                    if (e.key === "ArrowLeft") {
+                      e.preventDefault();
+                      nudgeSplit(-0.02);
+                    } else if (e.key === "ArrowRight") {
+                      e.preventDefault();
+                      nudgeSplit(0.02);
+                    } else if (e.key === "Home") {
+                      e.preventDefault();
+                      setSplitRatio(SPLIT_MIN);
+                    } else if (e.key === "End") {
+                      e.preventDefault();
+                      setSplitRatio(SPLIT_MAX);
+                    }
+                  }}
+                  className="relative w-1.5 shrink-0 cursor-col-resize touch-none border-x border-[var(--border-subtle)] bg-[var(--bg-surface)] transition-colors after:absolute after:inset-y-0 after:-inset-x-1.5 after:content-[''] hover:bg-indigo-500/60 focus-visible:bg-indigo-500/60"
+                  title="拖拽或使用 ←/→ 调节左右分屏比例"
                 />
+
+                {/* Secondary Pane */}
                 <div
                   ref={secondaryPaneRef}
                   style={{ width: `${(1 - splitRatio) * 100}%` }}
@@ -243,6 +334,16 @@ export default function App() {
                   <SessionPane tabId={layout.secondaryTabId} pane="secondary" />
                 </div>
               </>
+            ) : (
+              <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+                {layout.splitMode && <PaneSwitcher />}
+                <SessionPane
+                  tabId={
+                    visiblePane === "secondary" ? layout.secondaryTabId : layout.activeTabId
+                  }
+                  pane={visiblePane}
+                />
+              </div>
             )}
           </div>
 
@@ -267,6 +368,9 @@ export default function App() {
       </Suspense>
       <Suspense fallback={null}>
         {layout.quotaModalOpen && <QuotaOverviewModal />}
+      </Suspense>
+      <Suspense fallback={null}>
+        {layout.shortcutsHelpOpen && <ShortcutsHelpModal />}
       </Suspense>
     </div>
   );

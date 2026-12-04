@@ -4,6 +4,7 @@ import {
   IconColumns,
   IconGauge,
   IconHistory,
+  IconKeyboard,
   IconMoon,
   IconNetwork,
   IconPlus,
@@ -44,6 +45,7 @@ export const CommandPalette: React.FC = () => {
     setSessionCollabModalTabId,
     setApprovalCenterOpen,
     setDrawerOpen,
+    setShortcutsHelpOpen,
     cycleThemeMode,
     setSidebarCollapsed,
     sendPrompt,
@@ -137,6 +139,15 @@ export const CommandPalette: React.FC = () => {
       subtitle: "管理本地 ACP Agent 命令、参数、环境变量与 Context Window (Alt+G)",
       icon: <IconSliders size={15} className="text-indigo-500" />,
       action: () => setAgentsModalOpen(true),
+    });
+
+    list.push({
+      id: "shortcuts-help",
+      category: "工作台命令",
+      title: "查看键盘快捷键",
+      subtitle: "列出全局、工作台与输入框的全部快捷键 (?)",
+      icon: <IconKeyboard size={15} className="text-indigo-500" />,
+      action: () => setShortcutsHelpOpen(true),
     });
 
     list.push({
@@ -303,7 +314,7 @@ export const CommandPalette: React.FC = () => {
   return (
     <div
       onClick={() => setCommandPaletteOpen(false)}
-      className="fixed inset-0 z-50 flex items-start justify-center bg-[var(--bg-backdrop)] pt-20 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-[var(--bg-backdrop)] p-3 pt-[max(0.75rem,var(--safe-top))] backdrop-blur-xs max-sm:backdrop-blur-none sm:p-4 sm:pt-20"
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -331,24 +342,22 @@ export const CommandPalette: React.FC = () => {
             setCommandPaletteOpen(false);
           }
         }}
-        className="hmux-float w-full max-w-xl overflow-hidden rounded-2xl border"
+        className="hmux-float flex max-h-[calc(100dvh-1.5rem)] w-full max-w-xl flex-col overflow-hidden rounded-2xl border"
       >
-        <div className="flex items-center border-b border-[var(--border-subtle)] px-3.5 py-2.5">
-          <IconSearch size={16} className="mr-2.5 text-[var(--text-muted)]" />
+        <div className="flex shrink-0 items-center border-b border-[var(--border-subtle)] px-3.5 py-2.5">
+          <IconSearch size={16} className="mr-2.5 shrink-0 text-[var(--text-muted)]" />
           <input
             type="text"
             autoFocus
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="输入命令、Agent 名称或工作目录快速跳转..."
-            className="w-full bg-transparent text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none"
+            className="min-w-0 flex-1 bg-transparent text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none"
           />
-          <kbd className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-            ESC
-          </kbd>
+          <kbd className="hmux-kbd ml-2 shrink-0">ESC</kbd>
         </div>
 
-        <div className="max-h-80 overflow-y-auto p-2">
+        <div className="min-h-0 flex-1 overflow-y-auto p-2">
           {filtered.length === 0 ? (
             <div className="py-8 text-center text-xs text-[var(--text-muted)]">
               未找到匹配的命令或会话

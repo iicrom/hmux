@@ -1,4 +1,4 @@
-import React, { memo, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useHubActions } from "../store/hubStore";
 import type {
   SessionConfigOption,
@@ -92,7 +92,9 @@ const SelectPopover: React.FC<SelectPopoverProps> = ({
 }) => {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [maxHeight, setMaxHeight] = useState<number | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const flat = useMemo(
@@ -113,7 +115,7 @@ const SelectPopover: React.FC<SelectPopoverProps> = ({
       searchInputRef.current?.focus();
     }, 0);
 
-    const onPointerDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setOpen(false);
       }
@@ -124,13 +126,26 @@ const SelectPopover: React.FC<SelectPopoverProps> = ({
       }
     };
 
-    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
     return () => {
       clearTimeout(timer);
-      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
+  }, [open]);
+
+  // The popover opens upward from the composer; cap its height so a long option
+  // list can never run off the top of the viewport (or behind the mobile keyboard).
+  useLayoutEffect(() => {
+    if (!open) {
+      setMaxHeight(null);
+      return;
+    }
+    const el = popoverRef.current;
+    if (!el) return;
+    const available = el.getBoundingClientRect().bottom - 12;
+    setMaxHeight(Math.max(180, Math.floor(available)));
   }, [open]);
 
   const normalizedQuery = query.trim().toLowerCase();
@@ -242,11 +257,13 @@ const SelectPopover: React.FC<SelectPopoverProps> = ({
 
       {open && (
         <div
-          className={`hmux-float absolute bottom-full z-40 mb-1.5 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border ${
+          ref={popoverRef}
+          style={maxHeight ? { maxHeight } : undefined}
+          className={`hmux-float absolute bottom-full z-[var(--z-popover)] mb-1.5 flex w-80 max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-xl border ${
             align === "right" ? "right-0" : "left-0"
           }`}
         >
-          <div className="border-b border-[var(--border-subtle)] px-3 py-2">
+          <div className="shrink-0 border-b border-[var(--border-subtle)] px-3 py-2">
             <div className="flex items-center justify-between text-[11px] font-semibold text-[var(--text-secondary)]">
               <span>{option.name}</span>
               <span className="font-mono text-[10px] font-normal text-[var(--text-muted)]">
@@ -399,10 +416,10 @@ export const SessionConfigBar = memo(function SessionConfigBar({
     if (!isGroupedOptions(opt.options) && opt.options.length <= 5) {
       return (
         <div
-          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-0.5"
+          className="hmux-scroll-x inline-flex max-w-full items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-0.5"
           title={disabledReason ?? opt.description ?? opt.name}
         >
-          <span className="inline-flex items-center gap-1 px-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+          <span className="inline-flex shrink-0 items-center gap-1 px-1.5 text-[11px] font-medium text-[var(--text-muted)]">
             <IconBrain size={12} className="text-indigo-500" />
             <span className="hidden sm:inline">{opt.name}</span>
           </span>
@@ -420,7 +437,7 @@ export const SessionConfigBar = memo(function SessionConfigBar({
                   }
                 }}
                 title={choice.description ?? choice.value}
-                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-55 ${
+                className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-55 ${
                   active
                     ? "bg-indigo-600 text-white shadow-xs"
                     : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"

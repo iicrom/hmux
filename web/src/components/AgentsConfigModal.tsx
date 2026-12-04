@@ -9,6 +9,7 @@ import type {
   SubAgentModelConfig,
 } from "../types/protocol";
 import { QuotaBucketRow } from "./QuotaOverviewModal";
+import { Modal } from "./Modal";
 import {
   IconCheck,
   IconCpu,
@@ -19,7 +20,6 @@ import {
   IconSliders,
   IconSparkles,
   IconTrash,
-  IconX,
 } from "./Icons";
 import { findModelOption, flattenSelectOptions } from "./SessionConfigBar";
 import { formatContextSize, parseModelList } from "../utils/agentFormat";
@@ -234,17 +234,6 @@ export const AgentsConfigModal: React.FC = () => {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.agentsModalOpen, state.agentsModalInitialAgentId]);
-
-  useEffect(() => {
-    if (!state.agentsModalOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setAgentsModalOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [state.agentsModalOpen, setAgentsModalOpen]);
 
   const selectedAgent = useMemo(
     () => (mode === "new" ? null : state.agents.find((a) => a.id === mode) ?? null),
@@ -494,163 +483,201 @@ export const AgentsConfigModal: React.FC = () => {
   };
 
   return (
-    <div
-      onClick={() => setAgentsModalOpen(false)}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-backdrop)] p-4 backdrop-blur-xs"
-    >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="hmux-float flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border"
-      >
-        {/* Modal Header */}
-        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
-          <div className="flex items-center gap-2.5">
-            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-500">
-              <IconSliders size={16} />
-            </span>
-            <div>
-              <h2 className="text-sm font-bold text-[var(--text-primary)]">
-                Agents 配置管理
-              </h2>
-              <p className="text-[11px] text-[var(--text-muted)]">
-                新增、编辑或移除本地 ACP 编程 Agent，配置将实时写入{" "}
-                <code className="font-mono">~/.hmux/agents.json</code>
-              </p>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setAgentsModalOpen(false)}
-            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-          >
-            <IconX size={16} />
-          </button>
-        </div>
-
-        {/* Body: Left Agent List + Right Form */}
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
-          {/* Left Master List */}
-          <div className="flex w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg-panel-alt)] md:w-72 md:border-r md:border-b-0">
-            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3.5 py-2.5">
-              <span className="text-xs font-semibold text-[var(--text-secondary)]">
-                已注册 ({state.agents.length})
-              </span>
-              <button
-                type="button"
-                onClick={resetToNewForm}
-                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
-                  isCreating
-                    ? "bg-indigo-600 text-white shadow-xs"
-                    : "bg-indigo-500/15 text-indigo-600 hover:bg-indigo-500/25 dark:text-indigo-300"
-                }`}
-              >
-                <IconPlus size={13} />
-                <span>添加 Agent</span>
-              </button>
-            </div>
-
-            <div className="max-h-48 flex-1 space-y-1.5 overflow-y-auto p-2.5 md:max-h-none">
-              {state.agents.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-[var(--border-default)] p-4 text-center text-xs text-[var(--text-muted)]">
-                  暂无已配置的 Agent，点击上方「添加 Agent」新建
+    <Modal
+      onClose={() => setAgentsModalOpen(false)}
+      title="Agents 配置管理"
+      description={
+        <>
+          新增、编辑或移除本地 ACP 编程 Agent，配置将实时写入{" "}
+          <code className="font-mono">~/.hmux/agents.json</code>
+        </>
+      }
+      icon={<IconSliders size={16} />}
+      size="xl"
+      footer={
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            {!isCreating &&
+              (confirmDelete ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-medium text-rose-500">
+                    确认移除 {mode}？
+                  </span>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void handleDelete()}
+                    className="hmux-btn hmux-btn-sm hmux-btn-danger"
+                    data-armed="true"
+                  >
+                    确认删除
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(false)}
+                    className="hmux-btn hmux-btn-sm hmux-btn-secondary"
+                  >
+                    取消
+                  </button>
                 </div>
               ) : (
-                state.agents.map((a) => {
-                  const active = mode === a.id;
-                  const installed = a.installed !== false;
-                  return (
-                    <button
-                      key={a.id}
-                      type="button"
-                      onClick={() => loadAgentIntoForm(a)}
-                      className={`w-full rounded-xl border p-2.5 text-left transition-all ${
-                        active
-                          ? "border-indigo-500 bg-[var(--bg-active)] ring-1 ring-indigo-500/40"
-                          : "border-[var(--border-default)] bg-[var(--bg-panel)] hover:border-[var(--border-strong)]"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <span className="truncate text-xs font-bold text-[var(--text-primary)]">
-                          {a.name}
-                        </span>
-                        <span
-                          className={`shrink-0 rounded px-1.5 py-0.2 text-[10px] font-medium ${
-                            installed
-                              ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
-                              : "bg-amber-500/15 text-amber-600 dark:text-amber-300"
-                          }`}
-                        >
-                          {installed ? "已就绪" : "未安装"}
-                        </span>
-                      </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                        <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
-                          {a.id}
-                        </span>
-                        {a.allow_as_sub_agent === false && (
-                          <span className="rounded bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-medium text-amber-600 dark:text-amber-300">
-                            禁子代理
-                          </span>
-                        )}
-                        {(a.sub_agent_models?.defaultModel ||
-                          (a.sub_agent_models?.allowedModels?.length ?? 0) > 0) && (
-                          <span
-                            className="rounded bg-emerald-500/10 px-1.5 py-0.2 font-mono text-[10px] text-emerald-600 dark:text-emerald-300"
-                            title={`默认模型: ${a.sub_agent_models?.defaultModel ?? "未指定"} | 白名单: ${
-                              a.sub_agent_models?.allowedModels?.join(", ") ?? "未限制"
-                            }`}
-                          >
-                            {a.sub_agent_models?.defaultModel
-                              ? `模型:${a.sub_agent_models.defaultModel}`
-                              : `白名单:${a.sub_agent_models?.allowedModels?.length ?? 0}`}
-                          </span>
-                        )}
-                        {a.context_window && a.context_window > 0 && (
-                          <span className="inline-flex items-center gap-0.5 rounded bg-indigo-500/10 px-1.5 py-0.2 font-mono text-[10px] text-indigo-600 dark:text-indigo-300">
-                            <IconGauge size={10} />
-                            <span>{formatContextSize(a.context_window)}</span>
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-1 truncate font-mono text-[10px] text-[var(--text-muted)]">
-                        {a.command} {joinArgs(a.args)}
-                      </div>
-                    </button>
-                  );
-                })
-              )}
-            </div>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(true)}
+                  className="hmux-btn hmux-btn-sm hmux-btn-danger"
+                >
+                  <IconTrash size={13} />
+                  <span>删除此 Agent</span>
+                </button>
+              ))}
           </div>
 
-          {/* Right Form Editor */}
-          <form
-            onSubmit={(e) => void handleSubmit(e)}
-            className="flex min-h-0 flex-1 flex-col overflow-y-auto p-5"
-          >
-            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <IconCpu size={15} className="text-indigo-500" />
-                <h3 className="text-sm font-bold text-[var(--text-primary)]">
-                  {isCreating ? "添加新的 ACP Agent" : `编辑 Agent: ${selectedAgent?.name ?? mode}`}
-                </h3>
-              </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setAgentsModalOpen(false)}
+              className="hmux-btn hmux-btn-md hmux-btn-secondary"
+            >
+              关闭
+            </button>
+            <button
+              type="submit"
+              form="hmux-agent-form"
+              disabled={saving}
+              className="hmux-btn hmux-btn-md hmux-btn-primary"
+            >
+              {saving ? "保存中..." : isCreating ? "添加 Agent" : "保存修改"}
+            </button>
+          </div>
+        </div>
+      }
+    >
+      {/* Body: Agent List (stacked on narrow screens) + Form (side-by-side at lg+) */}
+      <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:gap-5">
+        {/* Left Master List */}
+        <div className="flex w-full shrink-0 flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel-alt)] lg:w-72">
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3.5 py-2.5">
+            <span className="text-xs font-semibold text-[var(--text-secondary)]">
+              已注册 ({state.agents.length})
+            </span>
+            <button
+              type="button"
+              onClick={resetToNewForm}
+              className={`hmux-btn hmux-btn-sm ${
+                isCreating
+                  ? "hmux-btn-primary"
+                  : "bg-indigo-500/15 text-indigo-600 hover:bg-indigo-500/25 dark:text-indigo-300"
+              }`}
+            >
+              <IconPlus size={13} />
+              <span>添加 Agent</span>
+            </button>
+          </div>
 
-              {!isCreating && selectedAgent && (
-                <div className="flex items-center gap-1.5 text-[11px]">
-                  {selectedAgent.installed !== false ? (
-                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-600 dark:text-emerald-300">
-                      <IconCheck size={11} />
-                      <span>已找到: {selectedAgent.resolved_path ?? selectedAgent.command}</span>
-                    </span>
-                  ) : (
-                    <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-medium text-amber-600 dark:text-amber-300">
-                      未在 PATH 中找到命令: {selectedAgent.command}
-                    </span>
-                  )}
-                </div>
-              )}
+          <div className="max-h-48 flex-1 space-y-1.5 overflow-y-auto p-2.5 lg:max-h-[60dvh]">
+            {state.agents.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-[var(--border-default)] p-4 text-center text-xs text-[var(--text-muted)]">
+                暂无已配置的 Agent，点击上方「添加 Agent」新建
+              </div>
+            ) : (
+              state.agents.map((a) => {
+                const active = mode === a.id;
+                const installed = a.installed !== false;
+                return (
+                  <button
+                    key={a.id}
+                    type="button"
+                    onClick={() => loadAgentIntoForm(a)}
+                    className={`w-full rounded-xl border p-2.5 text-left transition-all ${
+                      active
+                        ? "border-indigo-500 bg-[var(--bg-active)] ring-1 ring-indigo-500/40"
+                        : "border-[var(--border-default)] bg-[var(--bg-panel)] hover:border-[var(--border-strong)]"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="min-w-0 truncate text-xs font-bold text-[var(--text-primary)]">
+                        {a.name}
+                      </span>
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.2 text-[10px] font-medium ${
+                          installed
+                            ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
+                            : "bg-amber-500/15 text-amber-600 dark:text-amber-300"
+                        }`}
+                      >
+                        {installed ? "已就绪" : "未安装"}
+                      </span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                      <span className="hmux-chip px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
+                        {a.id}
+                      </span>
+                      {a.allow_as_sub_agent === false && (
+                        <span className="rounded bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-medium text-amber-600 dark:text-amber-300">
+                          禁子代理
+                        </span>
+                      )}
+                      {(a.sub_agent_models?.defaultModel ||
+                        (a.sub_agent_models?.allowedModels?.length ?? 0) > 0) && (
+                        <span
+                          className="rounded bg-emerald-500/10 px-1.5 py-0.2 font-mono text-[10px] text-emerald-600 dark:text-emerald-300"
+                          title={`默认模型: ${a.sub_agent_models?.defaultModel ?? "未指定"} | 白名单: ${
+                            a.sub_agent_models?.allowedModels?.join(", ") ?? "未限制"
+                          }`}
+                        >
+                          {a.sub_agent_models?.defaultModel
+                            ? `模型:${a.sub_agent_models.defaultModel}`
+                            : `白名单:${a.sub_agent_models?.allowedModels?.length ?? 0}`}
+                        </span>
+                      )}
+                      {a.context_window && a.context_window > 0 && (
+                        <span className="hmux-chip px-1.5 py-0.2 font-mono text-[10px] text-indigo-600 dark:text-indigo-300">
+                          <IconGauge size={10} />
+                          <span>{formatContextSize(a.context_window)}</span>
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1 truncate font-mono text-[10px] text-[var(--text-muted)]">
+                      {a.command} {joinArgs(a.args)}
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        {/* Right Form Editor */}
+        <form
+          id="hmux-agent-form"
+          onSubmit={(e) => void handleSubmit(e)}
+          className="min-w-0 flex-1"
+        >
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <IconCpu size={15} className="shrink-0 text-indigo-500" />
+              <h3 className="min-w-0 truncate text-sm font-bold text-[var(--text-primary)]">
+                {isCreating ? "添加新的 ACP Agent" : `编辑 Agent: ${selectedAgent?.name ?? mode}`}
+              </h3>
             </div>
+
+            {!isCreating && selectedAgent && (
+              <div className="flex min-w-0 items-center gap-1.5 text-[11px]">
+                {selectedAgent.installed !== false ? (
+                  <span className="inline-flex max-w-full items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-600 dark:text-emerald-300">
+                    <IconCheck size={11} className="shrink-0" />
+                    <span className="min-w-0 truncate">
+                      已找到: {selectedAgent.resolved_path ?? selectedAgent.command}
+                    </span>
+                  </span>
+                ) : (
+                  <span className="max-w-full truncate rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-medium text-amber-600 dark:text-amber-300">
+                    未在 PATH 中找到命令: {selectedAgent.command}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
 
             <div className="space-y-3.5 text-xs">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -742,10 +769,10 @@ export const AgentsConfigModal: React.FC = () => {
                         key={preset.value}
                         type="button"
                         onClick={() => setContextWindowText(String(preset.value))}
-                        className={`rounded-md border px-2 py-0.5 font-mono text-[10px] transition-colors ${
+                        className={`hmux-btn hmux-btn-sm font-mono text-[10px] ${
                           contextWindowText === String(preset.value)
                             ? "border-indigo-500 bg-indigo-500/15 font-semibold text-indigo-600 dark:text-indigo-300"
-                            : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                            : "hmux-btn-secondary text-[var(--text-muted)]"
                         }`}
                       >
                         {preset.label}
@@ -754,7 +781,7 @@ export const AgentsConfigModal: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => setContextWindowText("")}
-                      className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      className="hmux-btn hmux-btn-sm hmux-btn-secondary text-[10px] text-[var(--text-muted)]"
                     >
                       自动
                     </button>
@@ -787,7 +814,7 @@ export const AgentsConfigModal: React.FC = () => {
                       type="button"
                       disabled={probingModes}
                       onClick={() => void handleProbeModes()}
-                      className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-medium text-indigo-600 transition-colors hover:bg-indigo-500/20 disabled:opacity-50 dark:text-indigo-300"
+                      className="hmux-btn hmux-btn-sm border-indigo-500/40 bg-indigo-500/10 text-[11px] text-indigo-600 hover:bg-indigo-500/20 dark:text-indigo-300"
                     >
                       <IconRefresh size={11} className={probingModes ? "animate-spin" : ""} />
                       <span>{probingModes ? "探测中..." : "探测 Mode 与模型"}</span>
@@ -865,7 +892,7 @@ export const AgentsConfigModal: React.FC = () => {
                         setReadOnlyMode(p.readOnly);
                         setReadWriteMode(p.readWrite);
                       }}
-                      className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[var(--text-secondary)] hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
+                      className="hmux-btn hmux-btn-sm hmux-btn-secondary font-mono text-[10px]"
                     >
                       {p.label}: {p.readOnly} / {p.readWrite}
                     </button>
@@ -876,7 +903,7 @@ export const AgentsConfigModal: React.FC = () => {
                       setReadOnlyMode("");
                       setReadWriteMode("");
                     }}
-                    className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    className="hmux-btn hmux-btn-sm hmux-btn-secondary text-[10px] text-[var(--text-muted)]"
                   >
                     清空 (回退人工审批)
                   </button>
@@ -909,7 +936,7 @@ export const AgentsConfigModal: React.FC = () => {
                               setSubDefaultModel("");
                               setSubAllowedModelsText("");
                             }}
-                            className="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                            className="hmux-btn hmux-btn-sm hmux-btn-ghost text-[10px] text-[var(--text-muted)]"
                           >
                             清空模型策略
                           </button>
@@ -1087,7 +1114,7 @@ export const AgentsConfigModal: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setEnvRows((rows) => [...rows, { key: "", value: "" }])}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
+                    className="hmux-btn hmux-btn-sm hmux-btn-secondary text-[11px]"
                   >
                     <IconPlus size={11} />
                     <span>添加变量</span>
@@ -1101,7 +1128,7 @@ export const AgentsConfigModal: React.FC = () => {
                 ) : (
                   <div className="space-y-1.5">
                     {envRows.map((row, idx) => (
-                      <div key={idx} className="flex items-center gap-2">
+                      <div key={idx} className="flex flex-wrap items-center gap-2">
                         <input
                           type="text"
                           value={row.key}
@@ -1112,9 +1139,9 @@ export const AgentsConfigModal: React.FC = () => {
                             );
                           }}
                           placeholder="KEY"
-                          className="hmux-input w-2/5 rounded-lg border px-2.5 py-1.5 font-mono text-xs"
+                          className="hmux-input w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs sm:w-2/5"
                         />
-                        <span className="text-[var(--text-muted)]">=</span>
+                        <span className="hidden text-[var(--text-muted)] sm:inline">=</span>
                         <input
                           type="text"
                           value={row.value}
@@ -1125,14 +1152,14 @@ export const AgentsConfigModal: React.FC = () => {
                             );
                           }}
                           placeholder="VALUE"
-                          className="hmux-input flex-1 rounded-lg border px-2.5 py-1.5 font-mono text-xs"
+                          className="hmux-input min-w-0 flex-1 rounded-lg border px-2.5 py-1.5 font-mono text-xs"
                         />
                         <button
                           type="button"
                           onClick={() =>
                             setEnvRows((prev) => prev.filter((_, i) => i !== idx))
                           }
-                          className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-rose-500/10 hover:text-rose-500"
+                          className="hmux-btn hmux-btn-icon hmux-btn-ghost hover:text-rose-500"
                           title="删除此环境变量"
                         >
                           <IconTrash size={13} />
@@ -1145,27 +1172,27 @@ export const AgentsConfigModal: React.FC = () => {
 
               {/* External Quota Query Command Section */}
               <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)]/45 p-3">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <button
                     type="button"
                     onClick={() => setQuotaExpanded((v) => !v)}
-                    className="flex items-center gap-2 text-left text-xs font-medium text-[var(--text-primary)]"
+                    className="flex min-w-0 items-center gap-2 text-left text-xs font-medium text-[var(--text-primary)]"
                   >
-                    <IconGauge size={14} className="text-indigo-500" />
-                    <span>额度查询命令（Quota，可选）</span>
+                    <IconGauge size={14} className="shrink-0 text-indigo-500" />
+                    <span className="min-w-0 truncate">额度查询命令（Quota，可选）</span>
                     {quotaCommand.trim() && (
-                      <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                      <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
                         已配置
                       </span>
                     )}
                   </button>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex shrink-0 items-center gap-1.5">
                     {quotaExpanded && (
                       <button
                         type="button"
                         disabled={testingQuota}
                         onClick={() => void handleTestQuota()}
-                        className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-medium text-indigo-600 hover:bg-indigo-500/20 disabled:opacity-50 dark:text-indigo-300"
+                        className="hmux-btn hmux-btn-sm border-indigo-500/35 bg-indigo-500/10 text-[11px] text-indigo-600 hover:bg-indigo-500/20 dark:text-indigo-300"
                       >
                         <IconRefresh size={11} className={testingQuota ? "animate-spin" : ""} />
                         <span>{testingQuota ? "测试中..." : "测试查询"}</span>
@@ -1174,7 +1201,7 @@ export const AgentsConfigModal: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => setQuotaExpanded((v) => !v)}
-                      className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] px-2 py-0.5 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      className="hmux-btn hmux-btn-sm hmux-btn-secondary text-[11px]"
                     >
                       {quotaExpanded ? "收起" : "展开"}
                     </button>
@@ -1244,7 +1271,7 @@ export const AgentsConfigModal: React.FC = () => {
                     </div>
 
                     <div>
-                      <div className="mb-1.5 flex items-center justify-between">
+                      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
                         <span className="text-[11px] font-medium text-[var(--text-secondary)]">
                           额度命令专属环境变量 (quota.env)
                         </span>
@@ -1253,7 +1280,7 @@ export const AgentsConfigModal: React.FC = () => {
                           onClick={() =>
                             setQuotaEnvRows((rows) => [...rows, { key: "", value: "" }])
                           }
-                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
+                          className="hmux-btn hmux-btn-sm hmux-btn-secondary text-[11px]"
                         >
                           <IconPlus size={11} />
                           <span>添加变量</span>
@@ -1262,7 +1289,7 @@ export const AgentsConfigModal: React.FC = () => {
                       {quotaEnvRows.length > 0 && (
                         <div className="space-y-1.5">
                           {quotaEnvRows.map((row, idx) => (
-                            <div key={idx} className="flex items-center gap-2">
+                            <div key={idx} className="flex flex-wrap items-center gap-2">
                               <input
                                 type="text"
                                 value={row.key}
@@ -1273,9 +1300,9 @@ export const AgentsConfigModal: React.FC = () => {
                                   );
                                 }}
                                 placeholder="KEY"
-                                className="hmux-input w-2/5 rounded-lg border px-2.5 py-1 font-mono text-xs"
+                                className="hmux-input w-full rounded-lg border px-2.5 py-1 font-mono text-xs sm:w-2/5"
                               />
-                              <span className="text-[var(--text-muted)]">=</span>
+                              <span className="hidden text-[var(--text-muted)] sm:inline">=</span>
                               <input
                                 type="text"
                                 value={row.value}
@@ -1286,14 +1313,14 @@ export const AgentsConfigModal: React.FC = () => {
                                   );
                                 }}
                                 placeholder="VALUE"
-                                className="hmux-input flex-1 rounded-lg border px-2.5 py-1 font-mono text-xs"
+                                className="hmux-input min-w-0 flex-1 rounded-lg border px-2.5 py-1 font-mono text-xs"
                               />
                               <button
                                 type="button"
                                 onClick={() =>
                                   setQuotaEnvRows((prev) => prev.filter((_, i) => i !== idx))
                                 }
-                                className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-rose-500/10 hover:text-rose-500"
+                                className="hmux-btn hmux-btn-icon hmux-btn-ghost hover:text-rose-500"
                               >
                                 <IconTrash size={12} />
                               </button>
@@ -1363,72 +1390,15 @@ export const AgentsConfigModal: React.FC = () => {
                       setAgentsModalOpen(false);
                       setNewModalOpen(true, "primary", targetAgentId);
                     }}
-                    className="shrink-0 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                    className="hmux-btn hmux-btn-sm shrink-0 bg-emerald-600 text-[11px] font-semibold text-white hover:bg-emerald-500"
                   >
                     立即启动会话
                   </button>
                 </div>
               )}
             </div>
-
-            {/* Footer Actions */}
-            <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-4">
-              <div>
-                {!isCreating && (
-                  confirmDelete ? (
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs font-medium text-rose-500">
-                        确认移除 {mode}？
-                      </span>
-                      <button
-                        type="button"
-                        disabled={saving}
-                        onClick={() => void handleDelete()}
-                        className="rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
-                      >
-                        确认删除
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDelete(false)}
-                        className="rounded-lg border border-[var(--border-default)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]"
-                      >
-                        取消
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDelete(true)}
-                      className="inline-flex items-center gap-1 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-500 hover:bg-rose-500/20"
-                    >
-                      <IconTrash size={13} />
-                      <span>删除此 Agent</span>
-                    </button>
-                  )
-                )}
-              </div>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setAgentsModalOpen(false)}
-                  className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
-                >
-                  关闭
-                </button>
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-indigo-500 disabled:opacity-50"
-                >
-                  {saving ? "保存中..." : isCreating ? "添加 Agent" : "保存修改"}
-                </button>
-              </div>
-            </div>
-          </form>
-        </div>
+        </form>
       </div>
-    </div>
+    </Modal>
   );
 };

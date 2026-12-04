@@ -335,6 +335,20 @@ pub enum QuotaErrorKind {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaDisplayMode {
+    #[default]
+    Remaining,
+    Used,
+}
+
+impl QuotaDisplayMode {
+    pub fn is_remaining(&self) -> bool {
+        matches!(self, Self::Remaining)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct QuotaBucket {
     pub id: String,
@@ -360,6 +374,8 @@ pub struct QuotaBucket {
     pub resets_at_ms: Option<u64>,
     #[serde(default)]
     pub primary: bool,
+    #[serde(default, skip_serializing_if = "QuotaDisplayMode::is_remaining")]
+    pub display_mode: QuotaDisplayMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

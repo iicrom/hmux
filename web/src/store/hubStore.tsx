@@ -112,6 +112,11 @@ export interface HubState {
   drawerHeight: number;
   sidebarWidth: number;
   sidebarCollapsed: boolean;
+  /** Overlay sidebar visibility on drawer layouts. Ephemeral, never persisted,
+   *  and independent of `sidebarCollapsed` so a phone visit cannot clobber the
+   *  desktop preference. */
+  mobileSidebarOpen: boolean;
+  shortcutsHelpOpen: boolean;
   newModalOpen: boolean;
   newModalTargetPane: PaneTarget;
   newModalInitialAgentId: string | null;
@@ -150,6 +155,8 @@ const initialState: HubState = {
   drawerHeight: loadNumberPref(STORAGE_KEYS.DRAWER_HEIGHT, 240, 150, 560),
   sidebarWidth: loadNumberPref(STORAGE_KEYS.SIDEBAR_WIDTH, 288, 220, 460),
   sidebarCollapsed: false,
+  mobileSidebarOpen: false,
+  shortcutsHelpOpen: false,
   newModalOpen: false,
   newModalTargetPane: "primary",
   newModalInitialAgentId: null,
@@ -185,6 +192,8 @@ type Action =
   | { type: "SET_DRAWER_HEIGHT"; height: number }
   | { type: "SET_SIDEBAR_WIDTH"; width: number }
   | { type: "SET_SIDEBAR_COLLAPSED"; collapsed: boolean }
+  | { type: "SET_MOBILE_SIDEBAR_OPEN"; open: boolean }
+  | { type: "SET_SHORTCUTS_HELP_OPEN"; open: boolean }
   | {
       type: "SET_NEW_MODAL_OPEN";
       open: boolean;
@@ -1301,6 +1310,14 @@ function reducer(state: HubState, action: Action): HubState {
     case "SET_SIDEBAR_COLLAPSED":
       return { ...state, sidebarCollapsed: action.collapsed };
 
+    case "SET_MOBILE_SIDEBAR_OPEN":
+      if (state.mobileSidebarOpen === action.open) return state;
+      return { ...state, mobileSidebarOpen: action.open };
+
+    case "SET_SHORTCUTS_HELP_OPEN":
+      if (state.shortcutsHelpOpen === action.open) return state;
+      return { ...state, shortcutsHelpOpen: action.open };
+
     case "SET_NEW_MODAL_OPEN":
       return {
         ...state,
@@ -1503,6 +1520,8 @@ export interface HubActions {
   setDrawerHeight: (height: number) => void;
   setSidebarWidth: (width: number) => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
+  setMobileSidebarOpen: (open: boolean) => void;
+  setShortcutsHelpOpen: (open: boolean) => void;
   setNewModalOpen: (
     open: boolean,
     targetPane?: PaneTarget,
@@ -2069,6 +2088,14 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     dispatch({ type: "SET_SIDEBAR_COLLAPSED", collapsed });
   }, []);
 
+  const setMobileSidebarOpen = useCallback((open: boolean) => {
+    dispatch({ type: "SET_MOBILE_SIDEBAR_OPEN", open });
+  }, []);
+
+  const setShortcutsHelpOpen = useCallback((open: boolean) => {
+    dispatch({ type: "SET_SHORTCUTS_HELP_OPEN", open });
+  }, []);
+
   const setNewModalOpen = useCallback(
     (
       open: boolean,
@@ -2587,6 +2614,8 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       setDrawerHeight,
       setSidebarWidth,
       setSidebarCollapsed,
+      setMobileSidebarOpen,
+      setShortcutsHelpOpen,
       setNewModalOpen,
       setAgentsModalOpen,
       setQuotaModalOpen,
@@ -2635,6 +2664,8 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       setDrawerHeight,
       setSidebarWidth,
       setSidebarCollapsed,
+      setMobileSidebarOpen,
+      setShortcutsHelpOpen,
       setNewModalOpen,
       setAgentsModalOpen,
       setQuotaModalOpen,

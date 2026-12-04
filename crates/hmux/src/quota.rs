@@ -2,7 +2,7 @@ use crate::acp::process::terminate_process_tree;
 use crate::config::{AgentDefinition, AgentQuotaConfig, MAX_QUOTA_STDOUT_BYTES};
 use crate::discovery::{discover_system_proxy_env, resolve_executable_in_path};
 use crate::protocol::{
-    AgentQuotaSnapshot, QuotaBucket, QuotaErrorKind, QuotaStatus, now_millis,
+    AgentQuotaSnapshot, QuotaBucket, QuotaDisplayMode, QuotaErrorKind, QuotaStatus, now_millis,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -71,6 +71,8 @@ struct RawQuotaBucket {
     resets_at: Option<RawTimestamp>,
     #[serde(default)]
     primary: bool,
+    #[serde(default, alias = "displayMode")]
+    display_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +81,8 @@ struct RawQuotaOutput {
     schema_version: Option<u32>,
     #[serde(default)]
     status: Option<String>,
+    #[serde(default, alias = "displayMode")]
+    display_mode: Option<String>,
     #[serde(default)]
     plan: Option<String>,
     #[serde(default)]
@@ -162,6 +166,14 @@ fn parse_raw_status(raw: &str) -> Option<QuotaStatus> {
         "exhausted" | "depleted" | "limit_reached" => Some(QuotaStatus::Exhausted),
         "auth_required" | "unauthenticated" | "unauthorized" => Some(QuotaStatus::AuthRequired),
         "error" | "failed" => Some(QuotaStatus::Error),
+        _ => None,
+    }
+}
+
+fn parse_raw_display_mode(raw: &str) -> Option<QuotaDisplayMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "remaining" => Some(QuotaDisplayMode::Remaining),
+        "used" => Some(QuotaDisplayMode::Used),
         _ => None,
     }
 }
@@ -330,11 +342,22 @@ pub fn format_epoch_ms_rfc3339(epoch_ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-fn normalize_bucket(raw: RawQuotaBucket) -> Option<QuotaBucket> {
+fn normalize_bucket(
+    raw: RawQuotaBucket,
+    default_display_mode: QuotaDisplayMode,
+) -> Result<Option<QuotaBucket>, String> {
     let id = raw.id.trim().to_string();
     if id.is_empty() {
-        return None;
+        return Ok(None);
     }
+    let display_mode = match raw.display_mode.as_deref() {
+        Some(m) if !m.trim().is_empty() => parse_raw_display_mode(m).ok_or_else(|| {
+            format!(
+                "Invalid quota display_mode '{m}' for bucket '{id}' (expected remaining/used)"
+            )
+        })?,
+        _ => default_display_mode,
+    };
     let label = non_empty_trimmed(raw.label).unwrap_or_else(|| id.clone());
     let window = non_empty_trimmed(raw.window);
     let models: Vec<String> = raw
@@ -394,7 +417,7 @@ fn normalize_bucket(raw: RawQuotaBucket) -> Option<QuotaBucket> {
 
     let (resets_at, resets_at_ms) = normalize_timestamp(raw.resets_at);
 
-    Some(QuotaBucket {
+    Ok(Some(QuotaBucket {
         id,
         label,
         window,
@@ -408,7 +431,8 @@ fn normalize_bucket(raw: RawQuotaBucket) -> Option<QuotaBucket> {
         resets_at,
         resets_at_ms,
         primary: raw.primary,
-    })
+        display_mode,
+    }))
 }
 
 fn derive_status_from_buckets(buckets: &[QuotaBucket]) -> QuotaStatus {
@@ -450,6 +474,38 @@ fn format_compact_number(val: f64) -> String {
 
 fn format_bucket_brief(b: &QuotaBucket) -> String {
     let unit_lower = b.unit.to_ascii_lowercase();
+    if b.display_mode == QuotaDisplayMode::Used {
+        if unit_lower != "percent"
+            && let (Some(used), Some(lim)) = (b.used, b.limit)
+        {
+            if unit_lower == "usd" || unit_lower == "$" {
+                return format!(
+                    "{}: ${}/${} 已用",
+                    b.label,
+                    format_compact_number(used),
+                    format_compact_number(lim)
+                );
+            }
+            return format!(
+                "{}: {}/{} {} 已用",
+                b.label,
+                format_compact_number(used),
+                format_compact_number(lim),
+                b.unit
+            );
+        }
+        if let Some(up) = b.used_percent {
+            return format!("{}: {}% 已用", b.label, format_compact_number(up));
+        }
+        if let Some(used) = b.used {
+            if unit_lower == "usd" || unit_lower == "$" {
+                return format!("{}: ${} 已用", b.label, format_compact_number(used));
+            }
+            return format!("{}: {} {} 已用", b.label, format_compact_number(used), b.unit);
+        }
+        return b.label.clone();
+    }
+
     if unit_lower != "percent"
         && let (Some(rem), Some(lim)) = (b.remaining, b.limit)
     {
@@ -513,11 +569,19 @@ fn normalize_raw_output(
         ));
     }
 
-    let buckets: Vec<QuotaBucket> = raw
-        .buckets
-        .into_iter()
-        .filter_map(normalize_bucket)
-        .collect();
+    let default_display_mode = match raw.display_mode.as_deref() {
+        Some(m) if !m.trim().is_empty() => parse_raw_display_mode(m).ok_or_else(|| {
+            format!("Invalid quota display_mode '{m}' (expected remaining/used)")
+        })?,
+        _ => QuotaDisplayMode::Remaining,
+    };
+
+    let mut buckets = Vec::with_capacity(raw.buckets.len());
+    for raw_bucket in raw.buckets {
+        if let Some(bucket) = normalize_bucket(raw_bucket, default_display_mode)? {
+            buckets.push(bucket);
+        }
+    }
 
     let explicit_status = match raw.status.as_deref() {
         Some(s) if !s.trim().is_empty() => match parse_raw_status(s) {
@@ -1154,5 +1218,38 @@ mod tests {
         .unwrap();
         let snap = normalize_raw_output(&ctx, raw, 10, false).unwrap();
         assert_eq!(snap.status, QuotaStatus::Exhausted);
+    }
+
+    #[test]
+    fn used_display_mode_formats_summary_and_allows_bucket_override() {
+        let ctx = QuotaQueryContext {
+            agent_id: "qoder-cn".to_string(),
+            agent_name: "Qoder CN".to_string(),
+            agent_command: "qoderclicn".to_string(),
+            agent_env: HashMap::new(),
+        };
+
+        let raw: RawQuotaOutput = serde_json::from_str(
+            r#"{
+                "display_mode": "used",
+                "plan": "Pro",
+                "buckets": [
+                    { "id": "plan_credits", "label": "Plan Credits", "unit": "credits", "used": 0, "limit": 2000, "primary": true },
+                    { "id": "addon_credits", "label": "Add-on Credits", "unit": "credits", "used": 75, "limit": 1200 },
+                    { "id": "override_rem", "label": "Window", "remaining_percent": 60, "display_mode": "remaining" }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let snap = normalize_raw_output(&ctx, raw, 25, false).unwrap();
+        assert_eq!(snap.status, QuotaStatus::Ok);
+        assert_eq!(snap.buckets[0].display_mode, QuotaDisplayMode::Used);
+        assert_eq!(snap.buckets[1].display_mode, QuotaDisplayMode::Used);
+        assert_eq!(snap.buckets[2].display_mode, QuotaDisplayMode::Remaining);
+        assert_eq!(
+            snap.summary.as_deref(),
+            Some("Plan Credits: 0/2000 credits 已用 · Add-on Credits: 75/1200 credits 已用")
+        );
     }
 }

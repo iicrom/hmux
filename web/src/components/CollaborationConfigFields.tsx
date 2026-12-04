@@ -131,7 +131,7 @@ export const CollaborationConfigFields: React.FC<
         </div>
       )}
 
-      <div className="grid grid-cols-3 gap-2">
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
         <label className="block">
           <span className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
             最大深度 maxDepth (1-3)

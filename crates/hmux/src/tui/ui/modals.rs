@@ -1,4 +1,4 @@
-use crate::protocol::{QuotaStatus, SessionRestoreMode, now_millis};
+use crate::protocol::{QuotaDisplayMode, QuotaStatus, SessionRestoreMode, now_millis};
 use crate::tui::markdown::{sanitize_terminal_text, truncate_to_width};
 use crate::tui::selection::{HitMap, HitTarget};
 use crate::tui::slash::normalize_command_name;
@@ -1948,15 +1948,22 @@ fn render_quota_overview(
                 if cur_y >= max_y {
                     break;
                 }
-                let bar = b
-                    .remaining_percent
-                    .map(|p| format!("{} {:>5.1}%", render_quota_bar(p, 10), p))
-                    .unwrap_or_default();
+                let is_used = b.display_mode == QuotaDisplayMode::Used;
+                let bar = if is_used {
+                    b.used_percent
+                        .map(|p| format!("{} {:>5.1}% 已用", render_quota_bar(p, 10), p))
+                        .unwrap_or_default()
+                } else {
+                    b.remaining_percent
+                        .map(|p| format!("{} {:>5.1}%", render_quota_bar(p, 10), p))
+                        .unwrap_or_default()
+                };
                 let mut extra_txt = String::new();
-                if b.unit.to_ascii_lowercase() != "percent"
-                    && let (Some(rem), Some(lim)) = (b.remaining, b.limit)
-                {
-                    extra_txt.push_str(&format!(" ({rem:.0}/{lim:.0} {})", b.unit));
+                if b.unit.to_ascii_lowercase() != "percent" {
+                    let amount = if is_used { b.used } else { b.remaining };
+                    if let (Some(val), Some(lim)) = (amount, b.limit) {
+                        extra_txt.push_str(&format!(" ({val:.0}/{lim:.0} {})", b.unit));
+                    }
                 }
                 if !b.models.is_empty() {
                     extra_txt.push_str(&format!(" [{}]", b.models.join(",")));
@@ -1964,7 +1971,10 @@ fn render_quota_overview(
                 if let Some(cd) = format_tui_reset_countdown(b.resets_at_ms, b.resets_at.as_deref()) {
                     extra_txt.push_str(&format!(" · {cd}"));
                 }
-                let bar_color = match b.remaining_percent {
+                let rem_pct = b
+                    .remaining_percent
+                    .or_else(|| b.used_percent.map(|u| (100.0 - u).clamp(0.0, 100.0)));
+                let bar_color = match rem_pct {
                     Some(p) if p <= 0.0 => state.theme.status_error,
                     Some(p) if p <= 20.0 => state.theme.status_warn,
                     _ => state.theme.status_idle,

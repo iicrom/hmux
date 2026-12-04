@@ -11,6 +11,7 @@ import {
   IconSearch,
   IconX,
 } from "./Icons";
+import { Modal } from "./Modal";
 
 interface DirectoryPickerModalProps {
   open: boolean;
@@ -82,18 +83,6 @@ export const DirectoryPickerModal: React.FC<DirectoryPickerModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
-
   const filteredEntries = useMemo(() => {
     const entries = browseData?.entries ?? [];
     const q = filterQuery.trim().toLowerCase();
@@ -150,74 +139,102 @@ export const DirectoryPickerModal: React.FC<DirectoryPickerModalProps> = ({
   };
 
   return (
-    <div
-      onClick={onClose}
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-[var(--bg-backdrop)] p-4 backdrop-blur-xs"
-    >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="hmux-float flex h-[78vh] max-h-[680px] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border"
-      >
-        {/* Header */}
-        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3">
-          <div className="flex items-center gap-2.5">
-            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-500/15 text-indigo-500">
-              <IconFolder size={15} />
-            </span>
-            <div>
-              <h3 className="text-sm font-bold text-[var(--text-primary)]">
-                选择项目工作目录
-              </h3>
-              <p className="text-[11px] text-[var(--text-muted)]">
-                浏览本机文件夹或从快捷位置进入目标项目目录
-              </p>
+    <Modal
+      onClose={onClose}
+      title="选择项目工作目录"
+      description="浏览本机文件夹或从快捷位置进入目标项目目录"
+      icon={<IconFolder size={15} />}
+      size="xl"
+      zIndex="nested"
+      mobileFullHeight={false}
+      className="sm:h-[min(78dvh,680px)]"
+      footer={
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="min-w-0 sm:flex-1">
+            <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+              <span>当前所在目录:</span>
+              {browseData?.is_git_repo && (
+                <span className="hmux-chip border-amber-500/30 bg-amber-500/15 py-0 font-mono text-[10px] text-amber-600 dark:text-amber-300">
+                  Git 仓库
+                </span>
+              )}
+              {browseData?.has_hub_config && (
+                <span className="hmux-chip border-indigo-500/30 bg-indigo-500/15 py-0 text-[10px] font-medium text-indigo-600 dark:text-indigo-300">
+                  <IconNetwork size={10} />
+                  <span>已启用协作</span>
+                </span>
+              )}
+            </div>
+            <div
+              className="truncate font-mono text-xs font-semibold text-[var(--text-primary)]"
+              title={browseData?.current_path}
+            >
+              {browseData?.current_path ?? "..."}
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-          >
-            <IconX size={16} />
-          </button>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="hmux-btn hmux-btn-md hmux-btn-secondary flex-1 sm:flex-none"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={!browseData?.current_path}
+              onClick={() => {
+                if (browseData?.current_path) {
+                  onSelect(browseData.current_path);
+                  onClose();
+                }
+              }}
+              className="hmux-btn hmux-btn-md hmux-btn-primary flex-1 sm:flex-none"
+            >
+              <IconCheck size={13} />
+              <span>选择此目录</span>
+            </button>
+          </div>
         </div>
-
+      }
+    >
+      <div className="flex min-h-0 flex-col gap-3">
         {/* Navigation & Breadcrumb Toolbar */}
-        <div className="space-y-2 border-b border-[var(--border-subtle)] bg-[var(--bg-panel-alt)] px-4 py-2.5">
-          <div className="flex items-center gap-2">
+        <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel-alt)] p-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               disabled={!browseData?.parent_path || loading}
               onClick={() =>
                 browseData?.parent_path && void loadDirectory(browseData.parent_path)
               }
-              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] disabled:opacity-40"
+              className="hmux-btn hmux-btn-icon hmux-btn-secondary shrink-0"
               title="返回上一级目录"
             >
               <IconArrowUp size={14} />
             </button>
 
             {editingPath ? (
-              <form onSubmit={handleJumpPath} className="flex flex-1 items-center gap-1.5">
+              <form
+                onSubmit={handleJumpPath}
+                className="order-3 flex w-full min-w-0 flex-wrap items-center gap-1.5 sm:order-none sm:w-auto sm:grow"
+              >
                 <input
                   type="text"
                   autoFocus
                   value={pathDraft}
                   onChange={(e) => setPathDraft(e.target.value)}
-                  className="hmux-input flex-1 rounded-lg border px-2.5 py-1 font-mono text-xs"
+                  className="hmux-input min-w-0 grow basis-full rounded-lg border px-2.5 py-1 font-mono text-xs sm:basis-auto"
                   placeholder="/Volumes/..."
                 />
-                <button
-                  type="submit"
-                  className="rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500"
-                >
+                <button type="submit" className="hmux-btn hmux-btn-sm hmux-btn-primary">
                   跳转
                 </button>
                 <button
                   type="button"
                   onClick={() => setEditingPath(false)}
-                  className="rounded-lg border border-[var(--border-default)] px-2 py-1 text-xs text-[var(--text-secondary)]"
+                  className="hmux-btn hmux-btn-sm hmux-btn-secondary"
                 >
                   取消
                 </button>
@@ -225,7 +242,7 @@ export const DirectoryPickerModal: React.FC<DirectoryPickerModalProps> = ({
             ) : (
               <div
                 onDoubleClick={() => setEditingPath(true)}
-                className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] px-2.5 py-1 text-xs"
+                className="hmux-scroll-x order-3 flex w-full min-w-0 items-center gap-0.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] px-2.5 py-1 text-xs sm:order-none sm:w-auto sm:grow"
                 title="双击可输入路径直接跳转"
               >
                 {(browseData?.breadcrumbs ?? []).map((crumb, idx) => (
@@ -255,7 +272,7 @@ export const DirectoryPickerModal: React.FC<DirectoryPickerModalProps> = ({
             <button
               type="button"
               onClick={() => setEditingPath((v) => !v)}
-              className="shrink-0 rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] px-2 py-1.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]"
+              className="hmux-btn hmux-btn-sm hmux-btn-secondary shrink-0"
               title="输入路径跳转"
             >
               路径跳转
@@ -263,7 +280,7 @@ export const DirectoryPickerModal: React.FC<DirectoryPickerModalProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="relative flex-1">
+            <div className="relative min-w-0 grow basis-full sm:basis-auto">
               <IconSearch
                 size={13}
                 className="pointer-events-none absolute top-2 left-2.5 text-[var(--text-muted)]"
@@ -286,14 +303,14 @@ export const DirectoryPickerModal: React.FC<DirectoryPickerModalProps> = ({
               )}
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={handleToggleHidden}
-                className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                className={`hmux-btn hmux-btn-sm ${
                   showHidden
-                    ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
-                    : "border-[var(--border-default)] bg-[var(--bg-panel)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-600 hover:bg-indigo-500/20 dark:text-indigo-300"
+                    : "hmux-btn-secondary"
                 }`}
               >
                 显示隐藏目录
@@ -305,7 +322,7 @@ export const DirectoryPickerModal: React.FC<DirectoryPickerModalProps> = ({
                   setCreatingFolder((v) => !v);
                   setNewFolderName("");
                 }}
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]"
+                className="hmux-btn hmux-btn-sm hmux-btn-secondary"
               >
                 <IconFolderPlus size={12} />
                 <span>新建文件夹</span>
@@ -316,28 +333,30 @@ export const DirectoryPickerModal: React.FC<DirectoryPickerModalProps> = ({
           {creatingFolder && (
             <form
               onSubmit={(e) => void handleCreateFolder(e)}
-              className="flex items-center gap-2 rounded-xl border border-indigo-500/30 bg-indigo-500/[0.06] px-3 py-2"
+              className="flex flex-wrap items-center gap-2 rounded-xl border border-indigo-500/30 bg-indigo-500/[0.06] px-3 py-2"
             >
-              <IconFolderPlus size={14} className="shrink-0 text-indigo-500" />
-              <input
-                type="text"
-                autoFocus
-                value={newFolderName}
-                onChange={(e) => setNewFolderName(e.target.value)}
-                placeholder="输入新文件夹名称..."
-                className="hmux-input flex-1 rounded-lg border px-2.5 py-1 text-xs"
-              />
+              <div className="flex min-w-0 grow basis-full items-center gap-2 sm:basis-auto">
+                <IconFolderPlus size={14} className="shrink-0 text-indigo-500" />
+                <input
+                  type="text"
+                  autoFocus
+                  value={newFolderName}
+                  onChange={(e) => setNewFolderName(e.target.value)}
+                  placeholder="输入新文件夹名称..."
+                  className="hmux-input min-w-0 grow rounded-lg border px-2.5 py-1 text-xs"
+                />
+              </div>
               <button
                 type="submit"
                 disabled={mkdirLoading || !newFolderName.trim()}
-                className="rounded-lg bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-45"
+                className="hmux-btn hmux-btn-sm hmux-btn-primary"
               >
                 {mkdirLoading ? "创建中..." : "创建并进入"}
               </button>
               <button
                 type="button"
                 onClick={() => setCreatingFolder(false)}
-                className="rounded-lg px-2 py-1 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                className="hmux-btn hmux-btn-sm hmux-btn-ghost"
               >
                 取消
               </button>
@@ -346,9 +365,9 @@ export const DirectoryPickerModal: React.FC<DirectoryPickerModalProps> = ({
         </div>
 
         {/* Main Content: Sidebar Quick Places + Folder List */}
-        <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className="flex min-h-0 gap-3">
           {/* Quick Shortcuts Sidebar */}
-          <aside className="hidden w-52 shrink-0 flex-col overflow-y-auto border-r border-[var(--border-subtle)] bg-[var(--bg-panel-alt)] p-2.5 sm:flex">
+          <aside className="hidden w-52 shrink-0 flex-col rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel-alt)] p-2.5 md:flex">
             <div className="mb-1.5 px-2 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
               常用位置
             </div>
@@ -406,7 +425,7 @@ export const DirectoryPickerModal: React.FC<DirectoryPickerModalProps> = ({
           </aside>
 
           {/* Directory Entries List */}
-          <div className="flex-1 overflow-y-auto p-3">
+          <div className="min-w-0 flex-1">
             {error && (
               <div className="mb-2.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-500">
                 {error}
@@ -454,13 +473,13 @@ export const DirectoryPickerModal: React.FC<DirectoryPickerModalProps> = ({
 
                     <div className="flex shrink-0 items-center gap-1">
                       {entry.has_hub_config && (
-                        <span className="inline-flex items-center gap-0.5 rounded bg-indigo-500/15 px-1.5 py-0.2 text-[10px] font-medium text-indigo-600 dark:text-indigo-300">
+                        <span className="hmux-chip border-indigo-500/30 bg-indigo-500/15 py-0 text-[10px] font-medium text-indigo-600 dark:text-indigo-300">
                           <IconNetwork size={9} />
                           <span>协作</span>
                         </span>
                       )}
                       {entry.is_git_repo && (
-                        <span className="rounded bg-amber-500/15 px-1.5 py-0.2 font-mono text-[10px] text-amber-600 dark:text-amber-300">
+                        <span className="hmux-chip border-amber-500/30 bg-amber-500/15 py-0 font-mono text-[10px] text-amber-600 dark:text-amber-300">
                           git
                         </span>
                       )}
@@ -475,57 +494,7 @@ export const DirectoryPickerModal: React.FC<DirectoryPickerModalProps> = ({
             )}
           </div>
         </div>
-
-        {/* Footer: Current Selection & Confirm */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] bg-[var(--bg-panel-alt)] px-5 py-3">
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-              <span>当前所在目录:</span>
-              {browseData?.is_git_repo && (
-                <span className="rounded bg-amber-500/15 px-1.5 py-0.2 font-mono text-[10px] text-amber-600 dark:text-amber-300">
-                  Git 仓库
-                </span>
-              )}
-              {browseData?.has_hub_config && (
-                <span className="inline-flex items-center gap-0.5 rounded bg-indigo-500/15 px-1.5 py-0.2 text-[10px] font-medium text-indigo-600 dark:text-indigo-300">
-                  <IconNetwork size={10} />
-                  <span>已启用协作</span>
-                </span>
-              )}
-            </div>
-            <div
-              className="truncate font-mono text-xs font-semibold text-[var(--text-primary)]"
-              title={browseData?.current_path}
-            >
-              {browseData?.current_path ?? "..."}
-            </div>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-panel)] px-3.5 py-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]"
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              disabled={!browseData?.current_path}
-              onClick={() => {
-                if (browseData?.current_path) {
-                  onSelect(browseData.current_path);
-                  onClose();
-                }
-              }}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-indigo-500 disabled:opacity-45"
-            >
-              <IconCheck size={13} />
-              <span>选择此目录</span>
-            </button>
-          </div>
-        </div>
       </div>
-    </div>
+    </Modal>
   );
 };

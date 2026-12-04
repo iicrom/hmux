@@ -1,4 +1,5 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useArmedAction } from "../hooks/useArmedAction";
 import {
   shallowEqual,
   useHubActions,
@@ -27,6 +28,28 @@ import { StatusDot } from "./StatusBadge";
 
 type FilterMode = "all" | "running" | "waiting";
 
+const RowCloseButton: React.FC<{ onConfirm: () => void }> = ({ onConfirm }) => {
+  const { armed, trigger } = useArmedAction(onConfirm);
+  return (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        trigger();
+      }}
+      className={`rounded p-1 transition-colors ${
+        armed
+          ? "bg-rose-500/20 text-rose-500"
+          : "text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-rose-500"
+      }`}
+      title={armed ? "再次点击确认关闭" : "关闭会话"}
+      aria-label="关闭会话"
+    >
+      <IconX size={13} />
+    </button>
+  );
+};
+
 interface TreeNodeMeta {
   matches: boolean;
   hasDescendantRunning: boolean;
@@ -52,38 +75,50 @@ const EMPTY_PERMS: Record<string, PermissionRequestPayload[]> = {};
 const EMPTY_ELICITS: Record<string, ElicitationRequestPayload[]> = {};
 const EMPTY_AGENTS: AgentInfo[] = [];
 
-const selectSidebar = (s: HubState): SidebarSlice => {
-  // While collapsed the tree is not rendered, so skip carrying heavy session/log
-  // state through the store subscription (avoids re-renders during streaming).
-  if (s.sidebarCollapsed) {
+// While hidden the tree is not rendered, so skip carrying heavy session/log
+// state through the store subscription (avoids re-renders during streaming).
+// The factory keeps that optimization intact for both the docked sidebar and
+// the overlay drawer.
+const makeSidebarSelector =
+  (hidden: boolean) =>
+  (s: HubState): SidebarSlice => {
+    if (hidden) {
+      return {
+        sessions: EMPTY_SESSIONS,
+        sessionOrder: EMPTY_ORDER,
+        pendingPermissions: EMPTY_PERMS,
+        pendingElicitations: EMPTY_ELICITS,
+        activeTabId: null,
+        secondaryTabId: null,
+        splitMode: false,
+        sidebarCollapsed: s.sidebarCollapsed,
+        sidebarWidth: s.sidebarWidth,
+        agents: EMPTY_AGENTS,
+      };
+    }
     return {
-      sessions: EMPTY_SESSIONS,
-      sessionOrder: EMPTY_ORDER,
-      pendingPermissions: EMPTY_PERMS,
-      pendingElicitations: EMPTY_ELICITS,
-      activeTabId: null,
-      secondaryTabId: null,
-      splitMode: false,
-      sidebarCollapsed: true,
+      sessions: s.sessions,
+      sessionOrder: s.sessionOrder,
+      pendingPermissions: s.pendingPermissions,
+      pendingElicitations: s.pendingElicitations,
+      activeTabId: s.activeTabId,
+      secondaryTabId: s.secondaryTabId,
+      splitMode: s.splitMode,
+      sidebarCollapsed: s.sidebarCollapsed,
       sidebarWidth: s.sidebarWidth,
-      agents: EMPTY_AGENTS,
+      agents: s.agents,
     };
-  }
-  return {
-    sessions: s.sessions,
-    sessionOrder: s.sessionOrder,
-    pendingPermissions: s.pendingPermissions,
-    pendingElicitations: s.pendingElicitations,
-    activeTabId: s.activeTabId,
-    secondaryTabId: s.secondaryTabId,
-    splitMode: s.splitMode,
-    sidebarCollapsed: false,
-    sidebarWidth: s.sidebarWidth,
-    agents: s.agents,
   };
-};
 
-const SidebarTreeInner: React.FC = () => {
+const selectSidebarFlags = (s: HubState) => ({
+  sidebarCollapsed: s.sidebarCollapsed,
+  mobileSidebarOpen: s.mobileSidebarOpen,
+});
+
+const SidebarTreeInner: React.FC<{ variant: "docked" | "drawer" }> = ({ variant }) => {
+  const flags = useHubSelector(selectSidebarFlags, shallowEqual);
+  const hidden = variant === "docked" ? flags.sidebarCollapsed : !flags.mobileSidebarOpen;
+  const selectSidebar = useMemo(() => makeSidebarSelector(hidden), [hidden]);
   const data = useHubSelector(selectSidebar, shallowEqual);
   const {
     selectTab,
@@ -93,11 +128,29 @@ const SidebarTreeInner: React.FC = () => {
     cancelSession,
     closeSession,
     setSidebarWidth,
+    setMobileSidebarOpen,
   } = useHubActions();
 
   const [query, setQuery] = useState("");
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
   const asideRef = useRef<HTMLElement | null>(null);
+
+  const isDrawer = variant === "drawer";
+
+  // Every "navigate away" action also dismisses the overlay, otherwise the
+  // destination would be hidden behind the drawer.
+  const closeDrawer = useCallback(() => {
+    if (isDrawer) setMobileSidebarOpen(false);
+  }, [isDrawer, setMobileSidebarOpen]);
+
+  useEffect(() => {
+    if (!isDrawer || hidden) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMobileSidebarOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isDrawer, hidden, setMobileSidebarOpen]);
 
   const {
     sessions,
@@ -107,7 +160,6 @@ const SidebarTreeInner: React.FC = () => {
     activeTabId,
     secondaryTabId,
     splitMode,
-    sidebarCollapsed,
     sidebarWidth,
     agents,
   } = data;
@@ -198,9 +250,11 @@ const SidebarTreeInner: React.FC = () => {
   const filteredRoots = rootNodes.filter((entry) => entry.info.matches);
 
   // Sidebar resize: directly mutate the aside DOM width via rAF while dragging,
-  // committing (and persisting) the final width once on mouseup.
-  const startResize = (e: React.MouseEvent) => {
+  // committing (and persisting) the final width once on release.
+  const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    const handle = e.currentTarget;
+    handle.setPointerCapture(e.pointerId);
     const startX = e.clientX;
     const startWidth = sidebarWidth;
     let rafId: number | null = null;
@@ -212,15 +266,16 @@ const SidebarTreeInner: React.FC = () => {
       if (el) el.style.width = `${latest}px`;
     };
 
-    const onMouseMove = (moveEvent: MouseEvent) => {
+    const onPointerMove = (moveEvent: PointerEvent) => {
       const delta = moveEvent.clientX - startX;
       latest = Math.max(220, Math.min(460, Math.round(startWidth + delta)));
       if (rafId === null) rafId = requestAnimationFrame(apply);
     };
 
-    const onMouseUp = () => {
-      window.removeEventListener("mousemove", onMouseMove);
-      window.removeEventListener("mouseup", onMouseUp);
+    const finish = () => {
+      handle.removeEventListener("pointermove", onPointerMove);
+      handle.removeEventListener("pointerup", finish);
+      handle.removeEventListener("pointercancel", finish);
       if (rafId !== null) {
         cancelAnimationFrame(rafId);
         rafId = null;
@@ -228,11 +283,16 @@ const SidebarTreeInner: React.FC = () => {
       setSidebarWidth(latest);
     };
 
-    window.addEventListener("mousemove", onMouseMove);
-    window.addEventListener("mouseup", onMouseUp);
+    handle.addEventListener("pointermove", onPointerMove);
+    handle.addEventListener("pointerup", finish);
+    handle.addEventListener("pointercancel", finish);
   };
 
-  if (sidebarCollapsed) {
+  const nudgeWidth = (delta: number) => {
+    setSidebarWidth(Math.max(220, Math.min(460, sidebarWidth + delta)));
+  };
+
+  if (hidden) {
     return null;
   }
 
@@ -255,9 +315,12 @@ const SidebarTreeInner: React.FC = () => {
     return (
       <div key={node.tab_id} className="select-none">
         <div
-          onClick={() => selectTab(node.tab_id, "primary")}
+          onClick={() => {
+            selectTab(node.tab_id, "primary");
+            closeDrawer();
+          }}
           style={{ paddingLeft: `${10 + indentLevel * 18}px` }}
-          className={`group relative flex cursor-pointer items-center justify-between gap-2 rounded-lg py-2 pr-2 transition-all ${
+          className={`group relative flex min-h-11 cursor-pointer items-center justify-between gap-2 rounded-lg py-2 pr-2 transition-all md:min-h-0 ${
             isPrimary
               ? "bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-indigo-500/40"
               : isSecondary
@@ -370,15 +433,17 @@ const SidebarTreeInner: React.FC = () => {
               </span>
             )}
 
-            <div className="hidden items-center gap-0.5 group-hover:flex">
+            <div className="flex items-center gap-0.5 opacity-100 transition-opacity md:opacity-0 md:group-focus-within:opacity-100 md:group-hover:opacity-100">
               <button
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   openInSplit(node.tab_id);
+                  closeDrawer();
                 }}
                 className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-indigo-500"
                 title="在右侧副屏并列打开"
+                aria-label="在右侧副屏并列打开"
               >
                 <IconColumns size={13} />
               </button>
@@ -399,17 +464,11 @@ const SidebarTreeInner: React.FC = () => {
                 </button>
               )}
 
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
+              <RowCloseButton
+                onConfirm={() => {
                   void closeSession(node.tab_id);
                 }}
-                className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)] hover:text-rose-500"
-                title="关闭会话"
-              >
-                <IconX size={13} />
-              </button>
+              />
             </div>
           </div>
         </div>
@@ -423,33 +482,44 @@ const SidebarTreeInner: React.FC = () => {
     );
   };
 
-  return (
-    <aside
-      ref={asideRef}
-      style={{ width: `${sidebarWidth}px` }}
-      className="hmux-panel relative flex h-full min-h-0 shrink-0 flex-col overflow-hidden border-r"
-    >
+  const body = (
+    <>
       {/* Search & Status Filter Bar */}
       <div className="shrink-0 space-y-2 border-b border-[var(--border-subtle)] p-2.5">
-        <div className="relative">
-          <IconSearch
-            size={13}
-            className="pointer-events-none absolute top-2.5 left-2.5 text-[var(--text-muted)]"
-          />
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="过滤会话、Agent 或目录..."
-            className="hmux-input w-full rounded-lg border py-1.5 pr-7 pl-8 text-xs placeholder-[var(--text-muted)]"
-          />
-          {query && (
+        <div className="flex items-center gap-1.5">
+          <div className="relative flex-1">
+            <IconSearch
+              size={13}
+              className="pointer-events-none absolute top-2.5 left-2.5 text-[var(--text-muted)]"
+            />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="过滤会话、Agent 或目录..."
+              className="hmux-input w-full rounded-lg border py-1.5 pr-7 pl-8 text-xs placeholder-[var(--text-muted)]"
+            />
+            {query && (
+              <button
+                type="button"
+                onClick={() => setQuery("")}
+                className="absolute top-2 right-2 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                aria-label="清空过滤条件"
+              >
+                <IconX size={13} />
+              </button>
+            )}
+          </div>
+
+          {isDrawer && (
             <button
               type="button"
-              onClick={() => setQuery("")}
-              className="absolute top-2 right-2 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              onClick={() => setMobileSidebarOpen(false)}
+              className="hmux-btn hmux-btn-icon hmux-btn-ghost shrink-0"
+              title="关闭会话侧栏 (Esc)"
+              aria-label="关闭会话侧栏"
             >
-              <IconX size={13} />
+              <IconX size={16} />
             </button>
           )}
         </div>
@@ -500,16 +570,22 @@ const SidebarTreeInner: React.FC = () => {
             <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
               <button
                 type="button"
-                onClick={() => setNewModalOpen(true, "primary", null, "new")}
-                className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-indigo-500"
+                onClick={() => {
+                  setNewModalOpen(true, "primary", null, "new");
+                  closeDrawer();
+                }}
+                className="hmux-btn hmux-btn-md hmux-btn-primary"
               >
                 <IconPlus size={13} />
                 <span>新建主会话</span>
               </button>
               <button
                 type="button"
-                onClick={() => setNewModalOpen(true, "primary", null, "history")}
-                className="flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
+                onClick={() => {
+                  setNewModalOpen(true, "primary", null, "history");
+                  closeDrawer();
+                }}
+                className="hmux-btn hmux-btn-md hmux-btn-secondary"
               >
                 <IconHistory size={13} className="text-indigo-500" />
                 <span>历史会话</span>
@@ -535,7 +611,10 @@ const SidebarTreeInner: React.FC = () => {
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => setAgentsModalOpen(true)}
+              onClick={() => {
+                setAgentsModalOpen(true);
+                closeDrawer();
+              }}
               className="inline-flex items-center gap-0.5 font-medium text-[var(--text-secondary)] hover:text-indigo-500"
               title="打开 Agents 配置菜单"
             >
@@ -544,7 +623,10 @@ const SidebarTreeInner: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => setNewModalOpen(true, "primary", null, "history")}
+              onClick={() => {
+                setNewModalOpen(true, "primary", null, "history");
+                closeDrawer();
+              }}
               className="inline-flex items-center gap-0.5 font-medium text-[var(--text-secondary)] hover:text-indigo-500"
               title="查看并恢复 ACP 历史会话 (Alt+H)"
             >
@@ -553,7 +635,10 @@ const SidebarTreeInner: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => setNewModalOpen(true, "primary", null, "new")}
+              onClick={() => {
+                setNewModalOpen(true, "primary", null, "new");
+                closeDrawer();
+              }}
               className="font-medium text-indigo-500 hover:underline"
             >
               + 启动
@@ -565,7 +650,10 @@ const SidebarTreeInner: React.FC = () => {
             <button
               key={agent.id}
               type="button"
-              onClick={() => setNewModalOpen(true, "primary", agent.id)}
+              onClick={() => {
+                setNewModalOpen(true, "primary", agent.id);
+                closeDrawer();
+              }}
               className="inline-flex items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-indigo-500/40 hover:text-[var(--text-primary)]"
               title={`${agent.name}: ${agent.description} (${agent.command})${agent.context_window ? ` · Context: ${agent.context_window.toLocaleString()}` : ""}${agent.allow_as_sub_agent === false ? " · 默认禁止作为 Sub-Agent" : ""}`}
             >
@@ -580,12 +668,57 @@ const SidebarTreeInner: React.FC = () => {
         </div>
       </div>
 
-      {/* Drag Handle to Resize Sidebar */}
-      <div
-        onMouseDown={startResize}
-        className="absolute top-0 right-0 bottom-0 z-20 w-1 cursor-col-resize transition-colors hover:bg-indigo-500/60"
-        title="拖拽调节侧栏宽度"
-      />
+      {/* Drag Handle to Resize Sidebar (docked layout only) */}
+      {!isDrawer && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="侧栏宽度"
+          aria-valuenow={sidebarWidth}
+          aria-valuemin={220}
+          aria-valuemax={460}
+          tabIndex={0}
+          onPointerDown={startResize}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowLeft") {
+              e.preventDefault();
+              nudgeWidth(-16);
+            } else if (e.key === "ArrowRight") {
+              e.preventDefault();
+              nudgeWidth(16);
+            }
+          }}
+          className="absolute top-0 right-0 bottom-0 z-20 w-1 cursor-col-resize touch-none transition-colors after:absolute after:inset-y-0 after:-inset-x-1 after:content-[''] hover:bg-indigo-500/60 focus-visible:bg-indigo-500/60"
+          title="拖拽或使用 ←/→ 调节侧栏宽度"
+        />
+      )}
+    </>
+  );
+
+  if (isDrawer) {
+    return (
+      <>
+        <div
+          onClick={() => setMobileSidebarOpen(false)}
+          className="fixed inset-0 z-[var(--z-drawer-backdrop)] bg-[var(--bg-backdrop)] backdrop-blur-xs max-sm:backdrop-blur-none"
+        />
+        <aside
+          ref={asideRef}
+          className="hmux-panel fixed inset-y-0 left-0 z-[var(--z-drawer)] flex w-[min(88vw,20rem)] flex-col overflow-hidden border-r pt-[var(--safe-top)] pb-[var(--safe-bottom)] animate-[hmux-drawer-in_200ms_ease-out]"
+        >
+          {body}
+        </aside>
+      </>
+    );
+  }
+
+  return (
+    <aside
+      ref={asideRef}
+      style={{ width: `${sidebarWidth}px` }}
+      className="hmux-panel relative flex h-full min-h-0 shrink-0 flex-col overflow-hidden border-r"
+    >
+      {body}
     </aside>
   );
 };

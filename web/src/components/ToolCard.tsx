@@ -53,7 +53,7 @@ function DiffBlock({
   const newLines = useMemo(() => newText.split("\n"), [newText]);
 
   return (
-    <div className="mt-2 overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] text-xs font-mono">
+    <div className="@container mt-2 overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] text-xs font-mono">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5">
         <div className="flex min-w-0 items-center gap-2">
           <span className="truncate font-semibold text-[var(--text-primary)]">{path}</span>
@@ -124,7 +124,7 @@ function DiffBlock({
           ))}
         </div>
       ) : (
-        <div className="grid max-h-72 grid-cols-2 divide-x divide-[var(--border-subtle)] overflow-auto text-[11px] leading-5">
+        <div className="grid max-h-72 grid-cols-1 divide-y divide-[var(--border-subtle)] overflow-auto text-[11px] leading-5 @[42rem]:grid-cols-2 @[42rem]:divide-x @[42rem]:divide-y-0">
           <div className="overflow-x-auto py-1.5">
             {oldLines.length === 0 ? (
               <div className="px-3 py-4 text-center font-sans text-[var(--text-muted)]">

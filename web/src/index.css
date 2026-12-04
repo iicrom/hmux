@@ -1,6 +1,14 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Additive breakpoints only — sm/md/lg/xl/2xl keep their stock values because
+   dozens of existing `hidden md:flex`-style classes depend on them. */
+@theme {
+  --breakpoint-xs: 30rem;
+  --breakpoint-3xl: 100rem;
+  --breakpoint-4xl: 160rem;
+}
+
 :root,
 html.light {
   --bg-app: #f4f6fb;
@@ -56,8 +64,40 @@ html.light {
 
   --shadow-card: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
   --shadow-float: 0 12px 32px -4px rgba(15, 23, 42, 0.16), 0 4px 12px -2px rgba(15, 23, 42, 0.08);
+  --shadow-modal: 0 24px 60px -12px rgba(15, 23, 42, 0.28), 0 10px 24px -8px rgba(15, 23, 42, 0.16);
   --selection-bg: rgba(79, 70, 229, 0.24);
   --selection-text: inherit;
+
+  --radius-xs: 0.375rem;
+  --radius-sm: 0.5rem;
+  --radius-md: 0.75rem;
+  --radius-lg: 1rem;
+  --radius-xl: 1.25rem;
+
+  --danger-fg: #e11d48;
+  --danger-bg: rgba(244, 63, 94, 0.12);
+  --danger-border: rgba(244, 63, 94, 0.35);
+  --success-fg: #059669;
+  --success-bg: rgba(16, 185, 129, 0.12);
+  --success-border: rgba(16, 185, 129, 0.35);
+  --warning-fg: #b45309;
+  --warning-bg: rgba(245, 158, 11, 0.14);
+  --warning-border: rgba(245, 158, 11, 0.4);
+
+  --measure-chat: 72rem;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+
+  --z-header: 20;
+  --z-topbar: 30;
+  --z-popover: 40;
+  --z-drawer-backdrop: 45;
+  --z-drawer: 46;
+  --z-modal: 50;
+  --z-modal-nested: 60;
+  --z-toast: 70;
 }
 
 html.dark {
@@ -114,8 +154,19 @@ html.dark {
 
   --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.35);
   --shadow-float: 0 20px 45px -10px rgba(0, 0, 0, 0.65), 0 8px 18px -6px rgba(0, 0, 0, 0.45);
+  --shadow-modal: 0 24px 60px -12px rgba(2, 6, 23, 0.7), 0 10px 24px -8px rgba(2, 6, 23, 0.5);
   --selection-bg: rgba(129, 140, 248, 0.36);
   --selection-text: #ffffff;
+
+  --danger-fg: #fda4af;
+  --danger-bg: rgba(244, 63, 94, 0.16);
+  --danger-border: rgba(244, 63, 94, 0.4);
+  --success-fg: #6ee7b7;
+  --success-bg: rgba(16, 185, 129, 0.16);
+  --success-border: rgba(16, 185, 129, 0.35);
+  --warning-fg: #fcd34d;
+  --warning-bg: rgba(245, 158, 11, 0.18);
+  --warning-border: rgba(245, 158, 11, 0.4);
 }
 
 @layer base {
@@ -141,6 +192,16 @@ html.dark {
       system-ui,
       sans-serif;
     -webkit-font-smoothing: antialiased;
+  }
+
+  /* Track the mobile URL bar so full-height shells do not overflow. */
+  #root {
+    height: 100dvh;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--border-accent);
+    outline-offset: 2px;
   }
 }
 
@@ -204,6 +265,13 @@ html.dark {
   box-shadow: var(--shadow-float);
 }
 
+.hmux-modal {
+  background-color: var(--bg-elevated);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-modal);
+}
+
 .hmux-card-subtle {
   background-color: var(--bg-panel-alt);
   border-color: var(--border-default);
@@ -229,6 +297,136 @@ html.dark {
   border-color: var(--border-accent);
   outline: none;
   box-shadow: 0 0 0 2px var(--accent-soft-bg);
+}
+
+/* Button hierarchy — one visual scale shared by every surface.
+   Declared in the components layer so responsive utilities (`hidden`, `lg:flex`, …)
+   can still override the base `display`/`height`/`width` values. */
+@layer components {
+.hmux-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.hmux-btn-sm {
+  height: 1.75rem;
+  padding: 0 0.625rem;
+}
+
+.hmux-btn-md {
+  height: 2rem;
+  padding: 0 0.875rem;
+}
+
+.hmux-btn-icon {
+  height: 2rem;
+  width: 2rem;
+  padding: 0;
+}
+
+.hmux-btn-primary {
+  background-color: var(--accent-primary);
+  color: #ffffff;
+}
+
+.hmux-btn-primary:hover {
+  background-color: var(--accent-primary-hover);
+}
+
+.hmux-btn-secondary {
+  background-color: var(--bg-surface);
+  border-color: var(--border-default);
+  color: var(--text-secondary);
+}
+
+.hmux-btn-secondary:hover {
+  background-color: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.hmux-btn-ghost {
+  background-color: transparent;
+  color: var(--text-secondary);
+}
+
+.hmux-btn-ghost:hover {
+  background-color: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.hmux-btn-danger {
+  background-color: transparent;
+  border-color: var(--danger-border);
+  color: var(--danger-fg);
+}
+
+.hmux-btn-danger:hover {
+  background-color: var(--danger-bg);
+}
+
+.hmux-btn-danger[data-armed="true"] {
+  background-color: var(--danger-fg);
+  border-color: transparent;
+  color: var(--bg-panel);
+}
+
+.hmux-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Keyboard key chip, used by the palette, top bar and shortcut help. */
+.hmux-kbd {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+  background-color: var(--bg-panel);
+  padding: 0.125rem 0.375rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10px;
+  line-height: 1.2;
+  color: var(--text-secondary);
+}
+
+/* Secondary metadata chip for de-noised headers. */
+.hmux-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+  background-color: var(--bg-surface);
+  padding: 0.125rem 0.5rem;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+/* Horizontally scrollable rail that never shows a scrollbar. */
+.hmux-scroll-x {
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.hmux-scroll-x::-webkit-scrollbar {
+  display: none;
+}
 }
 
 /* Markdown Typography & Accurate Text Selection */
@@ -428,8 +626,40 @@ html.dark {
 
   .animate-ping,
   .animate-pulse,
-  .animate-bounce {
+  .animate-bounce,
+  .animate-\[hmux-drawer-in\],
+  .animate-\[hmux-sheet-in\],
+  .animate-\[hmux-toast-in\] {
     animation: none !important;
+  }
+}
+
+@keyframes hmux-drawer-in {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: none;
+  }
+}
+
+@keyframes hmux-sheet-in {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: none;
+  }
+}
+
+@keyframes hmux-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(0.5rem);
+  }
+  to {
+    opacity: 1;
+    transform: none;
   }
 }
 

@@ -417,9 +417,9 @@ export const SlashCommandMenu: React.FC<{
         // Prevent textarea blur when clicking inside menu
         e.preventDefault();
       }}
-      className="hmux-float absolute right-0 bottom-full left-0 z-40 mb-2 overflow-hidden rounded-xl border shadow-lg"
+      className="hmux-float absolute right-0 bottom-full left-0 z-[var(--z-popover)] mb-2 flex max-h-[min(22rem,calc(100dvh-10rem))] flex-col overflow-hidden rounded-xl border shadow-lg"
     >
-      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-panel-alt)] px-3 py-1.5 text-[11px]">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-[var(--border-subtle)] bg-[var(--bg-panel-alt)] px-3 py-1.5 text-[11px]">
         <div className="flex items-center gap-2 font-semibold text-[var(--text-secondary)]">
           <span className="inline-flex h-5 w-5 items-center justify-center rounded-md border border-indigo-500/30 bg-indigo-500/15 text-indigo-500 shadow-2xs">
             <IconSlashCommand size={12} />
@@ -432,9 +432,9 @@ export const SlashCommandMenu: React.FC<{
           )}
         </div>
         <div className="flex items-center gap-2 text-[10px] text-[var(--text-muted)]">
-          <span>↑↓ 选择</span>
-          <span>Tab 补全</span>
-          <span>Enter 执行</span>
+          <span className="hidden sm:inline">↑↓ 选择</span>
+          <span className="hidden sm:inline">Tab 补全</span>
+          <span className="hidden sm:inline">Enter 执行</span>
           <button
             type="button"
             onClick={onClose}
@@ -447,7 +447,7 @@ export const SlashCommandMenu: React.FC<{
 
       <div
         ref={listRef}
-        className="max-h-64 space-y-0.5 overflow-y-auto p-1.5"
+        className="min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5"
       >
         {entries.map((entry, idx) => {
           const active = idx === selectedIndex;
@@ -458,7 +458,7 @@ export const SlashCommandMenu: React.FC<{
               data-slash-idx={idx}
               onMouseEnter={() => onHighlight(idx)}
               onClick={() => onSelect(entry)}
-              className={`flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+              className={`flex min-h-9 w-full items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
                 active
                   ? "bg-indigo-600 text-white"
                   : "text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
@@ -473,7 +473,8 @@ export const SlashCommandMenu: React.FC<{
                     </span>
                     {entry.hint && (
                       <span
-                        className={`font-mono text-[11px] ${
+                        title={entry.hint}
+                        className={`max-w-[16rem] truncate font-mono text-[11px] sm:max-w-[24rem] ${
                           active
                             ? "text-indigo-200"
                             : "text-[var(--text-muted)]"

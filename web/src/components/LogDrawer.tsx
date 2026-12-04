@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useArmedAction } from "../hooks/useArmedAction";
 import {
   shallowEqual,
   useHubActions,
@@ -84,6 +85,10 @@ const LogDrawerInner: React.FC = () => {
   const [autoScroll, setAutoScroll] = useState(true);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  const clearArmed = useArmedAction(() => {
+    if (effectiveTabId) clearLogs(effectiveTabId);
+  });
+
   const listRef = useRef<HTMLDivElement | null>(null);
 
   // Default to the currently focused pane's tabId unless overridden
@@ -140,9 +145,10 @@ const LogDrawerInner: React.FC = () => {
     };
   }, [filtered.length, meta.drawerOpen, autoScroll]);
 
-  // Drawer resize: rAF-mutate the list height during drag, commit once on mouseup.
-  const startResize = (e: React.MouseEvent) => {
+  // Drawer resize: rAF-mutate the list height during drag, commit once on release.
+  const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    const handle = e.currentTarget;
     const startY = e.clientY;
     const startHeight = meta.drawerHeight;
     let rafId: number | null = null;
@@ -154,15 +160,20 @@ const LogDrawerInner: React.FC = () => {
       if (el) el.style.height = `${latest}px`;
     };
 
-    const onMouseMove = (moveEvent: MouseEvent) => {
+    const onPointerMove = (moveEvent: PointerEvent) => {
       const delta = startY - moveEvent.clientY;
-      latest = Math.max(150, Math.min(560, Math.round(startHeight + delta)));
+      const max = Math.min(560, Math.round(window.innerHeight * 0.6));
+      latest = Math.max(150, Math.min(max, Math.round(startHeight + delta)));
       if (rafId === null) rafId = requestAnimationFrame(apply);
     };
 
-    const onMouseUp = () => {
-      window.removeEventListener("mousemove", onMouseMove);
-      window.removeEventListener("mouseup", onMouseUp);
+    const onPointerUp = () => {
+      handle.removeEventListener("pointermove", onPointerMove);
+      handle.removeEventListener("pointerup", onPointerUp);
+      handle.removeEventListener("pointercancel", onPointerUp);
+      if (handle.hasPointerCapture(e.pointerId)) {
+        handle.releasePointerCapture(e.pointerId);
+      }
       if (rafId !== null) {
         cancelAnimationFrame(rafId);
         rafId = null;
@@ -170,8 +181,10 @@ const LogDrawerInner: React.FC = () => {
       setDrawerHeight(latest);
     };
 
-    window.addEventListener("mousemove", onMouseMove);
-    window.addEventListener("mouseup", onMouseUp);
+    handle.setPointerCapture(e.pointerId);
+    handle.addEventListener("pointermove", onPointerMove);
+    handle.addEventListener("pointerup", onPointerUp);
+    handle.addEventListener("pointercancel", onPointerUp);
   };
 
   const handleCopyJson = async (id: string, raw: unknown) => {
@@ -190,8 +203,8 @@ const LogDrawerInner: React.FC = () => {
       {/* Top Resize Drag Handle when open */}
       {meta.drawerOpen && (
         <div
-          onMouseDown={startResize}
-          className="absolute -top-1 right-0 left-0 z-20 h-1.5 cursor-row-resize transition-colors hover:bg-indigo-500/60"
+          onPointerDown={startResize}
+          className="absolute -top-1.5 right-0 left-0 z-20 h-2.5 cursor-row-resize touch-none transition-colors hover:bg-indigo-500/60"
           title="拖拽调节日志抽屉高度"
         />
       )}
@@ -303,10 +316,12 @@ const LogDrawerInner: React.FC = () => {
             {effectiveTabId && (
               <button
                 type="button"
-                onClick={() => clearLogs(effectiveTabId)}
-                className="rounded-md border border-[var(--border-default)] px-2 py-0.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                onClick={clearArmed.trigger}
+                data-armed={clearArmed.armed}
+                className="hmux-btn hmux-btn-sm hmux-btn-danger"
+                title="清空当前会话的调试日志（需二次确认）"
               >
-                清空
+                {clearArmed.armed ? "确认清空" : "清空"}
               </button>
             )}
           </div>
@@ -317,7 +332,12 @@ const LogDrawerInner: React.FC = () => {
       {meta.drawerOpen && (
         <div
           ref={listRef}
-          style={{ height: `${meta.drawerHeight}px` }}
+          style={{
+            height: `${Math.min(
+              meta.drawerHeight,
+              Math.round(window.innerHeight * 0.6)
+            )}px`,
+          }}
           className="overflow-y-auto overscroll-contain border-t border-[var(--border-subtle)] bg-[var(--bg-code)] px-4 py-2 font-mono text-[11px] text-slate-300 select-text"
         >
           {filtered.length === 0 ? (
@@ -354,7 +374,7 @@ const LogDrawerInner: React.FC = () => {
                       e.stopPropagation();
                       void handleCopyJson(entry.id, entry.raw);
                     }}
-                    className="hidden shrink-0 items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700 group-hover:inline-flex"
+                    className="inline-flex shrink-0 items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700 max-md:opacity-100 md:hidden md:group-hover:inline-flex"
                   >
                     {copiedId === entry.id ? (
                       <>
@@ -370,7 +390,7 @@ const LogDrawerInner: React.FC = () => {
                   </button>
                 </summary>
                 {entry.category === "acp" && (
-                  <pre className="mt-1.5 max-h-56 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-2.5 text-[11px] text-slate-400">
+                  <pre className="mt-1.5 max-h-40 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-2.5 text-[11px] text-slate-400 sm:max-h-56">
                     {JSON.stringify(entry.raw, null, 2)}
                   </pre>
                 )}

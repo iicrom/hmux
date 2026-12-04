@@ -6,8 +6,8 @@ use crate::net::{
     format_http_base_url, format_ws_url, local_connect_addr, normalize_server_urls,
 };
 use crate::protocol::{
-    AgentQuotaSnapshot, AgentQuotasListResponse, QuotaBucket, QuotaStatus, ServerInfoResponse,
-    ServerRuntimeInfo, SessionSnapshot, TabStatus, now_millis,
+    AgentQuotaSnapshot, AgentQuotasListResponse, QuotaBucket, QuotaDisplayMode, QuotaStatus,
+    ServerInfoResponse, ServerRuntimeInfo, SessionSnapshot, TabStatus, now_millis,
 };
 use crate::quota::QuotaManager;
 use anyhow::{Context, Result, bail};
@@ -623,26 +623,32 @@ fn render_ascii_bar(percent: f64, width: usize) -> String {
 
 fn format_bucket_line(b: &QuotaBucket) -> String {
     let mut parts = Vec::new();
-    let bar_part = b
-        .remaining_percent
-        .map(|rp| format!("{} {:>5.1}% left", render_ascii_bar(rp, 12), rp));
+    let is_used = b.display_mode == QuotaDisplayMode::Used;
+    let bar_part = if is_used {
+        b.used_percent
+            .map(|up| format!("{} {:>5.1}% used", render_ascii_bar(up, 12), up))
+    } else {
+        b.remaining_percent
+            .map(|rp| format!("{} {:>5.1}% left", render_ascii_bar(rp, 12), rp))
+    };
     if let Some(bp) = bar_part {
         parts.push(bp);
     }
     let unit_lower = b.unit.to_ascii_lowercase();
     if unit_lower != "percent" {
-        match (b.remaining, b.limit) {
-            (Some(rem), Some(lim)) if unit_lower == "usd" || unit_lower == "$" => {
-                parts.push(format!("(${rem:.2} / ${lim:.2})"));
+        let amount = if is_used { b.used } else { b.remaining };
+        match (amount, b.limit) {
+            (Some(val), Some(lim)) if unit_lower == "usd" || unit_lower == "$" => {
+                parts.push(format!("(${val:.2} / ${lim:.2})"));
             }
-            (Some(rem), Some(lim)) => {
-                parts.push(format!("({rem:.0} / {lim:.0} {})", b.unit));
+            (Some(val), Some(lim)) => {
+                parts.push(format!("({val:.0} / {lim:.0} {})", b.unit));
             }
-            (Some(rem), None) if unit_lower == "usd" || unit_lower == "$" => {
-                parts.push(format!("(${rem:.2})"));
+            (Some(val), None) if unit_lower == "usd" || unit_lower == "$" => {
+                parts.push(format!("(${val:.2})"));
             }
-            (Some(rem), None) => {
-                parts.push(format!("({rem:.0} {})", b.unit));
+            (Some(val), None) => {
+                parts.push(format!("({val:.0} {})", b.unit));
             }
             _ => {}
         }

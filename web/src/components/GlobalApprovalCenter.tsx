@@ -12,7 +12,8 @@ import type {
   PermissionOption,
 } from "../types/protocol";
 import { ElicitationRequestCard } from "./ElicitationBar";
-import { IconCheck, IconColumns, IconShieldAlert, IconX } from "./Icons";
+import { IconCheck, IconColumns, IconShieldAlert } from "./Icons";
+import { Modal } from "./Modal";
 
 const EMPTY_PENDING: PendingPermissionItem[] = [];
 const EMPTY_ELICITS: PendingElicitationItem[] = [];
@@ -98,16 +99,16 @@ const GlobalApprovalCenterInner: React.FC = () => {
     return (
       <div
         key={request.request_id}
-        className="hmux-elevated rounded-xl border border-amber-500/40 p-4 text-xs"
+        className="hmux-elevated min-w-0 rounded-xl border border-amber-500/40 p-4 text-xs"
       >
         <div className="flex flex-wrap items-start justify-between gap-2">
-          <div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="font-bold text-[var(--text-primary)]">
+          <div className="min-w-0">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <span className="max-w-full break-words font-bold text-[var(--text-primary)]">
                 {session?.agent_name ?? tabId}
               </span>
               {parentSession && (
-                <span className="text-[var(--text-muted)]">
+                <span className="min-w-0 break-words text-[var(--text-muted)]">
                   (由父会话 <strong>{parentSession.agent_name}</strong> 委派)
                 </span>
               )}
@@ -117,26 +118,26 @@ const GlobalApprovalCenterInner: React.FC = () => {
                 </span>
               )}
               {toolKind && (
-                <span className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                <span className="max-w-full truncate rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
                   {toolKind}
                 </span>
               )}
             </div>
             {session?.cwd && (
-              <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+              <div className="mt-0.5 break-all font-mono text-[11px] text-[var(--text-muted)]">
                 {session.cwd}
               </div>
             )}
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={() => {
                 openInSplit(tabId);
                 setApprovalCenterOpen(false);
               }}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+              className="hmux-btn hmux-btn-sm hmux-btn-secondary"
             >
               <IconColumns size={12} />
               <span>分屏查看</span>
@@ -147,17 +148,17 @@ const GlobalApprovalCenterInner: React.FC = () => {
                 selectTab(tabId, "primary");
                 setApprovalCenterOpen(false);
               }}
-              className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+              className="hmux-btn hmux-btn-sm hmux-btn-secondary"
             >
               跳转主屏
             </button>
           </div>
         </div>
 
-        <div className="mt-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel-alt)] p-2.5">
-          <div className="font-medium text-[var(--text-primary)]">{toolTitle}</div>
+        <div className="mt-2.5 min-w-0 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel-alt)] p-2.5">
+          <div className="break-words font-medium text-[var(--text-primary)]">{toolTitle}</div>
           {rawInput !== undefined && rawInput !== null && (
-            <pre className="mt-1.5 max-h-32 overflow-auto rounded bg-[var(--bg-code)] p-2 font-mono text-[11px] text-slate-200">
+            <pre className="mt-1.5 max-h-32 max-w-full overflow-auto rounded bg-[var(--bg-code)] p-2 font-mono text-[11px] text-slate-200">
               {JSON.stringify(rawInput, null, 2)}
             </pre>
           )}
@@ -175,7 +176,7 @@ const GlobalApprovalCenterInner: React.FC = () => {
                   option_id: opt.optionId,
                 })
               }
-              className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${buttonStyle(
+              className={`hmux-btn hmux-btn-sm h-auto min-h-7 max-w-full whitespace-normal py-1 text-center ${buttonStyle(
                 opt.kind
               )}`}
             >
@@ -188,7 +189,7 @@ const GlobalApprovalCenterInner: React.FC = () => {
             onClick={() =>
               void handleDecision(request.request_id, { outcome: "cancelled" })
             }
-            className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] disabled:opacity-50"
+            className="hmux-btn hmux-btn-sm hmux-btn-secondary h-auto min-h-7 max-w-full whitespace-normal py-1"
           >
             取消请求
           </button>
@@ -202,35 +203,35 @@ const GlobalApprovalCenterInner: React.FC = () => {
     return (
       <div
         key={request.request_id}
-        className="hmux-elevated rounded-xl border border-violet-500/45 p-4 text-xs"
+        className="hmux-elevated min-w-0 rounded-xl border border-violet-500/45 p-4 text-xs"
       >
         <div className="mb-3 flex flex-wrap items-start justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5">
-          <div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="font-bold text-[var(--text-primary)]">
+          <div className="min-w-0">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <span className="max-w-full break-words font-bold text-[var(--text-primary)]">
                 {session?.agent_name ?? tabId}
               </span>
               {parentSession && (
-                <span className="text-[var(--text-muted)]">
+                <span className="min-w-0 break-words text-[var(--text-muted)]">
                   (由父会话 <strong>{parentSession.agent_name}</strong> 委派)
                 </span>
               )}
             </div>
             {session?.cwd && (
-              <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+              <div className="mt-0.5 break-all font-mono text-[11px] text-[var(--text-muted)]">
                 {session.cwd}
               </div>
             )}
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={() => {
                 openInSplit(tabId);
                 setApprovalCenterOpen(false);
               }}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+              className="hmux-btn hmux-btn-sm hmux-btn-secondary"
             >
               <IconColumns size={12} />
               <span>分屏查看</span>
@@ -241,7 +242,7 @@ const GlobalApprovalCenterInner: React.FC = () => {
                 selectTab(tabId, "primary");
                 setApprovalCenterOpen(false);
               }}
-              className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+              className="hmux-btn hmux-btn-sm hmux-btn-secondary"
             >
               跳转主屏
             </button>
@@ -261,17 +262,17 @@ const GlobalApprovalCenterInner: React.FC = () => {
     <>
       {/* Floating Background Approval Banner when another tab/sub-agent is waiting for permission or elicitation */}
       {!approvalCenterOpen && backgroundTotal > 0 && (
-        <div className="fixed right-5 bottom-14 z-40 max-w-sm animate-bounce">
+        <div className="fixed inset-x-3 bottom-[max(0.75rem,var(--safe-bottom))] z-[var(--z-toast)] mx-auto max-w-sm animate-[hmux-toast-in_240ms_ease-out] sm:inset-x-auto sm:right-5 sm:bottom-14 sm:mx-0">
           <div className="hmux-float flex items-center justify-between gap-3 rounded-xl border border-amber-500/60 px-3.5 py-2.5 text-xs">
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2">
               <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-amber-500 text-slate-950">
                 <IconShieldAlert size={16} />
               </span>
-              <div>
+              <div className="min-w-0">
                 <div className="font-bold text-[var(--text-primary)]">
                   后台会话有 {backgroundTotal} 项待审批 / 待输入请求
                 </div>
-                <div className="text-[11px] text-[var(--text-muted)]">
+                <div className="truncate text-[11px] text-[var(--text-muted)]">
                   来自 {backgroundFirstAgent}
                 </div>
               </div>
@@ -279,7 +280,7 @@ const GlobalApprovalCenterInner: React.FC = () => {
             <button
               type="button"
               onClick={() => setApprovalCenterOpen(true)}
-              className="shrink-0 rounded-lg bg-amber-500 px-2.5 py-1.5 font-semibold text-slate-950 hover:bg-amber-400"
+              className="hmux-btn hmux-btn-sm shrink-0 bg-amber-500 font-semibold text-slate-950 hover:bg-amber-400"
             >
               立即处理
             </button>
@@ -289,59 +290,34 @@ const GlobalApprovalCenterInner: React.FC = () => {
 
       {/* Modal Dialog */}
       {approvalCenterOpen && (
-        <div
-          onClick={() => setApprovalCenterOpen(false)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-backdrop)] p-4 backdrop-blur-xs"
+        <Modal
+          onClose={() => setApprovalCenterOpen(false)}
+          title="跨会话全局审批与交互中心"
+          description="集中查看并处理所有主会话与子代理的 ACP 权限请求与 Elicitation 信息采集"
+          icon={<IconShieldAlert size={16} />}
+          size="lg"
+          className="overflow-hidden"
+          bodyClassName="space-y-3"
         >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="hmux-float flex max-h-[82vh] w-full max-w-2xl flex-col rounded-2xl border p-5"
-          >
-            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
-              <div className="flex items-center gap-2">
-                <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-amber-500/20 text-amber-500">
-                  <IconShieldAlert size={16} />
-                </span>
-                <div>
-                  <h2 className="text-sm font-bold text-[var(--text-primary)]">
-                    跨会话全局审批与交互中心
-                  </h2>
-                  <p className="text-[11px] text-[var(--text-muted)]">
-                    集中查看并处理所有主会话与子代理的 ACP 权限请求与 Elicitation 信息采集
-                  </p>
-                </div>
+          {totalPending === 0 ? (
+            <div className="flex flex-col items-center justify-center py-12 text-center">
+              <div className="mb-2 flex h-10 w-10 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-500">
+                <IconCheck size={20} />
               </div>
-              <button
-                type="button"
-                onClick={() => setApprovalCenterOpen(false)}
-                className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-              >
-                <IconX size={16} />
-              </button>
+              <div className="text-xs font-semibold text-[var(--text-primary)]">
+                当前没有任何挂起的审批或信息采集请求
+              </div>
+              <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                当任何 Agent 或子代理请求工具权限或发起 ACP Elicitation 时，将自动在此处汇总提醒
+              </p>
             </div>
-
-            <div className="mt-4 flex-1 space-y-3 overflow-y-auto pr-1">
-              {totalPending === 0 ? (
-                <div className="flex flex-col items-center justify-center py-12 text-center">
-                  <div className="mb-2 flex h-10 w-10 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-500">
-                    <IconCheck size={20} />
-                  </div>
-                  <div className="text-xs font-semibold text-[var(--text-primary)]">
-                    当前没有任何挂起的审批或信息采集请求
-                  </div>
-                  <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                    当任何 Agent 或子代理请求工具权限或发起 ACP Elicitation 时，将自动在此处汇总提醒
-                  </p>
-                </div>
-              ) : (
-                <>
-                  {allPendingElicitations.map(renderElicitationCard)}
-                  {allPendingPermissions.map(renderPermissionCard)}
-                </>
-              )}
-            </div>
-          </div>
-        </div>
+          ) : (
+            <>
+              {allPendingElicitations.map(renderElicitationCard)}
+              {allPendingPermissions.map(renderPermissionCard)}
+            </>
+          )}
+        </Modal>
       )}
     </>
   );

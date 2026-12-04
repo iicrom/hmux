@@ -62,7 +62,7 @@ export const PermissionBar = memo(function PermissionBar({ tabId }: { tabId: str
   };
 
   return (
-    <div className="mx-4 mb-2 shrink-0 rounded-xl border border-amber-500/50 bg-amber-500/10 px-4 py-3 shadow-md backdrop-blur-xs">
+    <div className="mx-2 mb-1.5 max-h-[40dvh] shrink-0 overflow-y-auto rounded-xl border border-amber-500/50 bg-amber-500/10 px-4 py-3 shadow-md sm:mx-4 sm:mb-2">
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-amber-500/20 text-amber-500">
@@ -96,12 +96,12 @@ export const PermissionBar = memo(function PermissionBar({ tabId }: { tabId: str
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="grid grid-cols-2 gap-1.5 sm:flex sm:flex-wrap sm:items-center">
           {(rawInput !== undefined || locations.length > 0) && (
             <button
               type="button"
               onClick={() => setShowDetails((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]"
+              className="hmux-btn hmux-btn-md hmux-btn-secondary"
             >
               {showDetails ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
               <span>参数详情</span>
@@ -114,9 +114,7 @@ export const PermissionBar = memo(function PermissionBar({ tabId }: { tabId: str
               type="button"
               disabled={submitting}
               onClick={() => void handleSelect(opt.optionId)}
-              className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${buttonStyle(
-                opt.kind
-              )}`}
+              className={`hmux-btn hmux-btn-md ${buttonStyle(opt.kind)}`}
             >
               {opt.name}
             </button>
@@ -125,7 +123,7 @@ export const PermissionBar = memo(function PermissionBar({ tabId }: { tabId: str
             type="button"
             disabled={submitting}
             onClick={() => void handleCancel()}
-            className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] disabled:opacity-50"
+            className="hmux-btn hmux-btn-md hmux-btn-secondary"
           >
             取消
           </button>

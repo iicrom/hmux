@@ -16,6 +16,7 @@ import {
   initAllowedModelInputs,
 } from "./CollaborationConfigFields";
 import { DirectoryPickerModal } from "./DirectoryPickerModal";
+import { Modal } from "./Modal";
 import {
   IconColumns,
   IconCpu,
@@ -439,56 +440,71 @@ export const NewSessionModal: React.FC = () => {
       ? true
       : Boolean(historyCaps.load_session || historyCaps.resume_session);
 
-  return (
-    <div
-      onClick={() => setNewModalOpen(false)}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-backdrop)] p-4 backdrop-blur-xs"
-    >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="hmux-float flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border p-5"
-      >
-        {/* Header */}
-        <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] pb-3">
-          <div className="flex items-center gap-2.5">
-            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-500/15 text-indigo-500">
-              {state.newModalTargetPane === "secondary" ? (
-                <IconColumns size={16} />
-              ) : modeTab === "history" ? (
-                <IconHistory size={16} />
-              ) : (
-                <IconCpu size={16} />
-              )}
-            </span>
-            <div>
-              <h2 className="text-sm font-bold text-[var(--text-primary)]">
-                {modeTab === "history"
-                  ? "恢复本地 ACP Agent 历史会话"
-                  : "新建本地 ACP Agent 会话"}
-                {state.newModalTargetPane === "secondary" && " (在右侧副屏打开)"}
-              </h2>
-              <p className="text-[11px] text-[var(--text-muted)]">
-                {modeTab === "history"
-                  ? "通过原生 ACP session/list 查询历史记录，支持在 session/load 或 session/resume 时按需注入 Loopback MCP"
-                  : "自动检测目标项目的 `.agents/hub.json` 协作配置并按需注入 Loopback MCP"}
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => setNewModalOpen(false)}
-            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
-          >
-            <IconX size={16} />
-          </button>
-        </div>
+  const modalTitle = `${
+    modeTab === "history"
+      ? "恢复本地 ACP Agent 历史会话"
+      : "新建本地 ACP Agent 会话"
+  }${state.newModalTargetPane === "secondary" ? " (在右侧副屏打开)" : ""}`;
 
-        {/* Mode Segmented Switcher */}
-        <div className="mt-3 flex shrink-0 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-1">
+  return (
+    <>
+      <Modal
+        onClose={() => setNewModalOpen(false)}
+        title={modalTitle}
+        description={
+          modeTab === "history"
+            ? "通过原生 ACP session/list 查询历史记录，支持在 session/load 或 session/resume 时按需注入 Loopback MCP"
+            : "自动检测目标项目的 `.agents/hub.json` 协作配置并按需注入 Loopback MCP"
+        }
+        icon={
+          state.newModalTargetPane === "secondary" ? (
+            <IconColumns size={16} />
+          ) : modeTab === "history" ? (
+            <IconHistory size={16} />
+          ) : (
+            <IconCpu size={16} />
+          )
+        }
+        size="lg"
+        bodyClassName="space-y-4"
+        footer={
+          modeTab === "new" ? (
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setNewModalOpen(false)}
+                className="hmux-btn hmux-btn-md hmux-btn-secondary"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                form="hmux-new-session-form"
+                disabled={submitting || Boolean(projectCheck?.error)}
+                className="hmux-btn hmux-btn-md hmux-btn-primary"
+              >
+                {submitting ? "正在启动 Agent..." : "启动会话"}
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setNewModalOpen(false)}
+                className="hmux-btn hmux-btn-md hmux-btn-secondary"
+              >
+                关闭
+              </button>
+            </div>
+          )
+        }
+      >
+        {/* Mode Segmented Switcher — scrolls horizontally on narrow screens */}
+        <div className="hmux-scroll-x flex shrink-0 gap-1 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-1">
           <button
             type="button"
             onClick={() => setModeTab("new")}
-            className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold transition-all ${
+            className={`flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition-all sm:flex-1 ${
               modeTab === "new"
                 ? "bg-indigo-600 text-white shadow-xs"
                 : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -500,7 +516,7 @@ export const NewSessionModal: React.FC = () => {
           <button
             type="button"
             onClick={() => setModeTab("history")}
-            className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold transition-all ${
+            className={`flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition-all sm:flex-1 ${
               modeTab === "history"
                 ? "bg-indigo-600 text-white shadow-xs"
                 : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -511,8 +527,7 @@ export const NewSessionModal: React.FC = () => {
           </button>
         </div>
 
-        {/* Scrollable Body */}
-        <div className="mt-4 min-h-0 flex-1 space-y-4 overflow-y-auto pr-0.5">
+        {/* Body */}
           {/* Step 1: Shared Visual Agent Card Selector */}
           <div>
             <div className="mb-1.5 flex items-center justify-between">
@@ -526,7 +541,7 @@ export const NewSessionModal: React.FC = () => {
                   setNewModalOpen(false);
                   setAgentsModalOpen(true, selectedId);
                 }}
-                className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-medium text-indigo-500 transition-colors hover:bg-indigo-500/10"
+                className="hmux-btn hmux-btn-sm hmux-btn-ghost text-[11px] text-indigo-500 hover:bg-indigo-500/10"
               >
                 <IconSliders size={11} />
                 <span>配置 / 添加 Agent</span>
@@ -548,11 +563,11 @@ export const NewSessionModal: React.FC = () => {
                     }`}
                   >
                     <div>
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="text-xs font-bold text-[var(--text-primary)]">
+                      <div className="flex flex-wrap items-center justify-between gap-1">
+                        <span className="min-w-0 truncate text-xs font-bold text-[var(--text-primary)]">
                           {a.name}
                         </span>
-                        <div className="flex items-center gap-1">
+                        <div className="flex shrink-0 items-center gap-1">
                           {a.allow_as_sub_agent === false && (
                             <span
                               className="rounded bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-medium text-amber-600 dark:text-amber-300"
@@ -570,7 +585,7 @@ export const NewSessionModal: React.FC = () => {
                           >
                             {installed ? "已就绪" : "未安装"}
                           </span>
-                          <span className="rounded bg-[var(--bg-panel)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
+                          <span className="hmux-chip px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
                             {a.id}
                           </span>
                         </div>
@@ -591,7 +606,7 @@ export const NewSessionModal: React.FC = () => {
                       </div>
                       {a.context_window && a.context_window > 0 && (
                         <span
-                          className="inline-flex shrink-0 items-center gap-0.5 rounded bg-[var(--bg-panel)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-secondary)]"
+                          className="hmux-chip shrink-0 px-1.5 py-0.2 font-mono text-[10px]"
                           title={`Context Window: ${a.context_window.toLocaleString()} tokens`}
                         >
                           <IconGauge size={10} className="text-indigo-500" />
@@ -606,17 +621,21 @@ export const NewSessionModal: React.FC = () => {
           </div>
 
           {modeTab === "new" ? (
-            <form onSubmit={(e) => void handleSubmitNew(e)} className="space-y-4">
+            <form
+              id="hmux-new-session-form"
+              onSubmit={(e) => void handleSubmitNew(e)}
+              className="space-y-4"
+            >
               {/* Working Directory Dialog Selector & Recent Chips */}
               <div>
                 <label className="mb-1.5 block text-xs font-semibold text-[var(--text-secondary)]">
                   2. 选择项目工作目录 (cwd)
                 </label>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() => setPickerOpen(true)}
-                    className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-2 text-left transition-colors hover:border-indigo-500/50 hover:bg-[var(--bg-surface-hover)]"
+                    className="flex min-w-0 flex-1 basis-48 items-center gap-2.5 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-2 text-left transition-colors hover:border-indigo-500/50 hover:bg-[var(--bg-surface-hover)]"
                     title={cwd || "点击打开工作目录选择对话框"}
                   >
                     <IconFolder size={16} className="shrink-0 text-indigo-500" />
@@ -638,7 +657,7 @@ export const NewSessionModal: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setPickerOpen(true)}
-                    className="shrink-0 rounded-xl border border-indigo-500/40 bg-indigo-500/10 px-3.5 py-2.5 text-xs font-semibold text-indigo-600 transition-colors hover:bg-indigo-500/20 dark:text-indigo-300"
+                    className="hmux-btn hmux-btn-md shrink-0 border-indigo-500/40 bg-indigo-500/10 text-indigo-600 hover:bg-indigo-500/20 dark:text-indigo-300"
                   >
                     浏览选择...
                   </button>
@@ -650,10 +669,10 @@ export const NewSessionModal: React.FC = () => {
                     {state.recentCwds.map((path) => (
                       <div
                         key={path}
-                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 font-mono text-[11px] transition-colors ${
+                        className={`hmux-chip gap-1 px-2 py-0.5 font-mono text-[11px] transition-colors ${
                           cwd === path
                             ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
-                            : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                            : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                         }`}
                       >
                         <button
@@ -690,7 +709,7 @@ export const NewSessionModal: React.FC = () => {
                   ) : (
                     <>
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                           <IconNetwork
                             size={14}
                             className={
@@ -723,7 +742,7 @@ export const NewSessionModal: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => setCollabExpanded((v) => !v)}
-                          className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          className="hmux-btn hmux-btn-sm hmux-btn-secondary text-[11px]"
                         >
                           {collabExpanded ? "收起协作参数" : "调整协作参数"}
                         </button>
@@ -774,7 +793,7 @@ export const NewSessionModal: React.FC = () => {
                               type="button"
                               disabled={collabSaving || !projectCheck?.exists || !projectCheck?.is_dir}
                               onClick={() => void handleSaveProjectCollab()}
-                              className="rounded-lg border border-indigo-500/50 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-semibold text-indigo-600 hover:bg-indigo-500/20 disabled:opacity-45 dark:text-indigo-300"
+                              className="hmux-btn hmux-btn-sm border-indigo-500/50 bg-indigo-500/10 font-semibold text-indigo-600 hover:bg-indigo-500/20 dark:text-indigo-300"
                             >
                               {collabSaving ? "保存中..." : "保存到 .agents/hub.json"}
                             </button>
@@ -800,23 +819,6 @@ export const NewSessionModal: React.FC = () => {
                   {error}
                 </div>
               )}
-
-              <div className="flex items-center justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setNewModalOpen(false)}
-                  className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  disabled={submitting || Boolean(projectCheck?.error)}
-                  className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-indigo-500 disabled:opacity-45"
-                >
-                  {submitting ? "正在启动 Agent..." : "启动会话"}
-                </button>
-              </div>
             </form>
           ) : (
             <div className="space-y-3">
@@ -829,34 +831,34 @@ export const NewSessionModal: React.FC = () => {
                 {historyCaps && (
                   <div className="flex flex-wrap items-center gap-1 text-[10px]">
                     <span
-                      className={`rounded px-1.5 py-0.5 font-mono ${
+                      className={`hmux-chip px-1.5 py-0.5 font-mono text-[10px] ${
                         historyCaps.list_sessions
-                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
-                          : "bg-[var(--bg-surface)] text-[var(--text-muted)]"
+                          ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
+                          : "text-[var(--text-muted)]"
                       }`}
                     >
                       {historyCaps.list_sessions ? "✓" : "–"} session/list
                     </span>
                     <span
-                      className={`rounded px-1.5 py-0.5 font-mono ${
+                      className={`hmux-chip px-1.5 py-0.5 font-mono text-[10px] ${
                         historyCaps.load_session
-                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
-                          : "bg-[var(--bg-surface)] text-[var(--text-muted)]"
+                          ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
+                          : "text-[var(--text-muted)]"
                       }`}
                     >
                       {historyCaps.load_session ? "✓" : "–"} session/load
                     </span>
                     <span
-                      className={`rounded px-1.5 py-0.5 font-mono ${
+                      className={`hmux-chip px-1.5 py-0.5 font-mono text-[10px] ${
                         historyCaps.resume_session
-                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
-                          : "bg-[var(--bg-surface)] text-[var(--text-muted)]"
+                          ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
+                          : "text-[var(--text-muted)]"
                       }`}
                     >
                       {historyCaps.resume_session ? "✓" : "–"} session/resume
                     </span>
                     {historyCaps.delete_session && (
-                      <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-emerald-600 dark:text-emerald-300">
+                      <span className="hmux-chip border-emerald-500/30 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-600 dark:text-emerald-300">
                         ✓ session/delete
                       </span>
                     )}
@@ -866,7 +868,7 @@ export const NewSessionModal: React.FC = () => {
 
               {/* Search, Directory Scope & Refresh Bar */}
               <div className="flex flex-wrap items-center gap-2">
-                <div className="relative min-w-[180px] flex-1">
+                <div className="relative min-w-[10rem] flex-1 basis-48">
                   <IconSearch
                     size={13}
                     className="pointer-events-none absolute top-2.5 left-2.5 text-[var(--text-muted)]"
@@ -918,7 +920,7 @@ export const NewSessionModal: React.FC = () => {
                   type="button"
                   disabled={historyLoading || !agentId}
                   onClick={() => void loadHistoryList(agentId, historyScope, cwd)}
-                  className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-45"
+                  className="hmux-btn hmux-btn-sm hmux-btn-secondary"
                   title="重新查询 ACP session/list"
                 >
                   <IconRefresh
@@ -997,24 +999,24 @@ export const NewSessionModal: React.FC = () => {
                       return (
                         <div
                           key={item.session_id}
-                          className="group flex items-center justify-between gap-3 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-2.5 transition-all hover:border-indigo-500/45 hover:bg-[var(--bg-surface-hover)]"
+                          className="group flex flex-col gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-2.5 transition-all hover:border-indigo-500/45 hover:bg-[var(--bg-surface-hover)] sm:flex-row sm:items-center sm:justify-between sm:gap-3"
                         >
                           <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
+                            <div className="flex min-w-0 items-center gap-1.5">
                               <span
-                                className="truncate text-xs font-semibold text-[var(--text-primary)]"
+                                className="min-w-0 truncate text-xs font-semibold text-[var(--text-primary)]"
                                 title={displayTitle}
                               >
                                 {displayTitle}
                               </span>
                               {isActive && (
-                                <span className="rounded bg-emerald-500/15 px-1.5 py-0.2 text-[10px] font-medium text-emerald-600 dark:text-emerald-300">
+                                <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.2 text-[10px] font-medium text-emerald-600 dark:text-emerald-300">
                                   已在工作台打开
                                 </span>
                               )}
                               {relTime && (
                                 <span
-                                  className="text-[10px] text-[var(--text-muted)]"
+                                  className="shrink-0 text-[10px] text-[var(--text-muted)]"
                                   title={item.updated_at ?? undefined}
                                 >
                                   · {relTime}
@@ -1022,16 +1024,16 @@ export const NewSessionModal: React.FC = () => {
                               )}
                             </div>
 
-                            <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                            <div className="mt-1 flex min-w-0 items-center gap-2 text-[11px] text-[var(--text-muted)]">
                               <span
-                                className="inline-flex min-w-0 items-center gap-1 truncate font-mono"
+                                className="inline-flex min-w-0 flex-1 items-center gap-1 font-mono"
                                 title={item.cwd}
                               >
                                 <IconFolder size={11} className="shrink-0 opacity-75" />
-                                <span className="max-w-[280px] truncate">{item.cwd}</span>
+                                <span className="min-w-0 truncate">{item.cwd}</span>
                               </span>
                               <span
-                                className="rounded bg-[var(--bg-panel)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]"
+                                className="hmux-chip shrink-0 px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]"
                                 title={`Session ID: ${item.session_id}`}
                               >
                                 {item.session_id.slice(0, 12)}
@@ -1050,11 +1052,8 @@ export const NewSessionModal: React.FC = () => {
                                     setConfirmDeleteId(null);
                                   }
                                 }}
-                                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
-                                  isConfirmDelete
-                                    ? "border-rose-500 bg-rose-600 text-white"
-                                    : "border-[var(--border-default)] bg-[var(--bg-panel)] text-[var(--text-muted)] hover:border-rose-500/50 hover:text-rose-500"
-                                }`}
+                                data-armed={isConfirmDelete ? "true" : undefined}
+                                className="hmux-btn hmux-btn-sm hmux-btn-danger text-[11px]"
                                 title="通过 ACP session/delete 永久删除该历史会话"
                               >
                                 <IconTrash size={12} />
@@ -1072,10 +1071,10 @@ export const NewSessionModal: React.FC = () => {
                                 isDeleting
                               }
                               onClick={() => void handleOpenHistoricalItem(item)}
-                              className={`rounded-lg px-3 py-1.5 text-xs font-semibold shadow-2xs transition-colors disabled:opacity-45 ${
+                              className={`hmux-btn hmux-btn-sm font-semibold ${
                                 isActive
-                                  ? "border border-emerald-500/40 bg-emerald-500/15 text-emerald-600 hover:bg-emerald-500/25 dark:text-emerald-300"
-                                  : "bg-indigo-600 text-white hover:bg-indigo-500"
+                                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-600 hover:bg-emerald-500/25 dark:text-emerald-300"
+                                  : "hmux-btn-primary"
                               }`}
                             >
                               {isOpening
@@ -1100,7 +1099,7 @@ export const NewSessionModal: React.FC = () => {
                           type="button"
                           disabled={historyLoadingMore}
                           onClick={() => void handleLoadMoreHistory()}
-                          className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                          className="hmux-btn hmux-btn-sm hmux-btn-secondary w-full"
                         >
                           {historyLoadingMore ? "正在加载更多..." : "加载更多历史会话..."}
                         </button>
@@ -1149,7 +1148,7 @@ export const NewSessionModal: React.FC = () => {
                             : "当前目录未启用"}
                         </span>
                       ) : (
-                        <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.2 text-[10px] text-[var(--text-muted)]">
+                        <span className="hmux-chip px-1.5 py-0.2 text-[10px] text-[var(--text-muted)]">
                           沿用会话目录 .agents/hub.json
                         </span>
                       )
@@ -1217,7 +1216,7 @@ export const NewSessionModal: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => setCollabExpanded((v) => !v)}
-                      className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      className="hmux-btn hmux-btn-sm hmux-btn-secondary text-[11px]"
                     >
                       {collabExpanded ? "收起参数" : "调整参数"}
                     </button>
@@ -1268,7 +1267,7 @@ export const NewSessionModal: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => resetCollabToProject()}
-                            className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                            className="hmux-btn hmux-btn-sm hmux-btn-secondary text-[11px]"
                           >
                             恢复按项目配置
                           </button>
@@ -1281,7 +1280,7 @@ export const NewSessionModal: React.FC = () => {
                               type="button"
                               disabled={collabSaving}
                               onClick={() => void handleSaveProjectCollab()}
-                              className="rounded-lg border border-indigo-500/50 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-semibold text-indigo-600 hover:bg-indigo-500/20 disabled:opacity-45 dark:text-indigo-300"
+                              className="hmux-btn hmux-btn-sm border-indigo-500/50 bg-indigo-500/10 font-semibold text-indigo-600 hover:bg-indigo-500/20 dark:text-indigo-300"
                             >
                               {collabSaving ? "保存中..." : "保存到当前目录 .agents/hub.json"}
                             </button>
@@ -1302,7 +1301,7 @@ export const NewSessionModal: React.FC = () => {
               </div>
 
               {/* Restore Mode Switcher & Manual Session ID Fallback */}
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+              <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
                 <div className="flex flex-wrap items-center gap-2">
                   {canChooseBothRestoreModes && (
                     <div className="flex items-center gap-1.5">
@@ -1340,20 +1339,12 @@ export const NewSessionModal: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => setManualOpen((v) => !v)}
-                      className="text-[11px] font-medium text-indigo-500 hover:underline"
+                      className="hmux-btn hmux-btn-sm hmux-btn-ghost text-[11px] text-indigo-500 hover:underline"
                     >
                       {manualOpen ? "收起手动输入 ID" : "手动输入 Session ID 恢复"}
                     </button>
                   )}
                 </div>
-
-                <button
-                  type="button"
-                  onClick={() => setNewModalOpen(false)}
-                  className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
-                >
-                  关闭
-                </button>
               </div>
 
               {manualOpen && canRestoreAny && (
@@ -1375,18 +1366,18 @@ export const NewSessionModal: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => setPickerOpen(true)}
-                      className="inline-flex max-w-xs items-center gap-1.5 truncate rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      className="hmux-btn hmux-btn-sm hmux-btn-secondary max-w-xs font-mono text-[11px]"
                       title={cwd || "选择会话工作目录"}
                     >
                       <IconFolder size={12} className="shrink-0 text-indigo-500" />
-                      <span className="truncate">
+                      <span className="min-w-0 truncate">
                         {cwd ? cwd.split("/").filter(Boolean).pop() || cwd : "选择目录..."}
                       </span>
                     </button>
                     <button
                       type="submit"
                       disabled={Boolean(loadingSessionId) || !manualSessionId.trim()}
-                      className="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-45"
+                      className="hmux-btn hmux-btn-sm hmux-btn-primary shrink-0"
                     >
                       {loadingSessionId ? "恢复中..." : "按 ID 恢复"}
                     </button>
@@ -1395,8 +1386,7 @@ export const NewSessionModal: React.FC = () => {
               )}
             </div>
           )}
-        </div>
-      </div>
+      </Modal>
 
       <DirectoryPickerModal
         open={pickerOpen}
@@ -1404,6 +1394,6 @@ export const NewSessionModal: React.FC = () => {
         onClose={() => setPickerOpen(false)}
         onSelect={(selectedPath) => setCwd(selectedPath)}
       />
-    </div>
+    </>
   );
 };

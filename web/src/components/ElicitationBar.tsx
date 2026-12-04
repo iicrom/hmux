@@ -669,7 +669,7 @@ export const ElicitationRequestCard = memo(function ElicitationRequestCard({
       className={
         compact
           ? "space-y-3"
-          : "mx-4 mb-2 shrink-0 rounded-2xl border border-violet-500/50 bg-violet-500/[0.08] px-4 py-3.5 shadow-md backdrop-blur-xs"
+          : "mx-2 mb-1.5 max-h-[46dvh] shrink-0 overflow-y-auto rounded-2xl border border-violet-500/50 bg-violet-500/[0.08] px-4 py-3.5 shadow-md sm:mx-4 sm:mb-2"
       }
     >
       {/* Header */}
@@ -729,7 +729,7 @@ export const ElicitationRequestCard = memo(function ElicitationRequestCard({
           )}
 
           {Object.keys(properties).length > 0 && (
-            <div className="max-h-64 space-y-2.5 overflow-y-auto pr-1">
+            <div className="max-h-[min(16rem,34dvh)] space-y-2.5 overflow-y-auto pr-1">
               {Object.entries(properties).map(([key, prop]) =>
                 renderFormField(key, prop)
               )}
@@ -740,12 +740,12 @@ export const ElicitationRequestCard = memo(function ElicitationRequestCard({
             <div className="text-xs text-rose-500">{submitError}</div>
           )}
 
-          <div className="flex flex-wrap items-center justify-end gap-2 pt-1 select-none">
+          <div className="grid grid-cols-2 gap-1.5 pt-1 select-none sm:flex sm:flex-wrap sm:items-center sm:justify-end sm:gap-2">
             <button
               type="button"
               disabled={submitting}
               onClick={() => void handleDeclineOrCancel("cancel")}
-              className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] disabled:opacity-50"
+              className="hmux-btn hmux-btn-md hmux-btn-secondary"
             >
               取消 (Cancel)
             </button>
@@ -753,14 +753,14 @@ export const ElicitationRequestCard = memo(function ElicitationRequestCard({
               type="button"
               disabled={submitting}
               onClick={() => void handleDeclineOrCancel("decline")}
-              className="rounded-lg bg-rose-600/85 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50"
+              className="hmux-btn hmux-btn-md bg-rose-600/85 text-white hover:bg-rose-500"
             >
               拒绝提供 (Decline)
             </button>
             <button
               type="submit"
               disabled={submitting || unsupportedFields.length > 0}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
+              className="hmux-btn hmux-btn-md hmux-btn-primary col-span-2 sm:col-span-1"
             >
               <IconCheck size={13} />
               <span>{submitting ? "提交中..." : "确认提交 (Accept)"}</span>
@@ -805,12 +805,12 @@ export const ElicitationRequestCard = memo(function ElicitationRequestCard({
             <div className="text-xs text-rose-500">{submitError}</div>
           )}
 
-          <div className="flex flex-wrap items-center justify-end gap-2 select-none">
+          <div className="grid grid-cols-2 gap-1.5 select-none sm:flex sm:flex-wrap sm:items-center sm:justify-end sm:gap-2">
             <button
               type="button"
               disabled={submitting}
               onClick={() => void handleDeclineOrCancel("cancel")}
-              className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] disabled:opacity-50"
+              className="hmux-btn hmux-btn-md hmux-btn-secondary"
             >
               取消
             </button>
@@ -818,7 +818,7 @@ export const ElicitationRequestCard = memo(function ElicitationRequestCard({
               type="button"
               disabled={submitting}
               onClick={() => void handleDeclineOrCancel("decline")}
-              className="rounded-lg bg-rose-600/85 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50"
+              className="hmux-btn hmux-btn-md bg-rose-600/85 text-white hover:bg-rose-500"
             >
               拒绝
             </button>
@@ -826,7 +826,7 @@ export const ElicitationRequestCard = memo(function ElicitationRequestCard({
               type="button"
               disabled={submitting}
               onClick={() => void handleAcceptUrl()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-indigo-500 disabled:opacity-50"
+              className="hmux-btn hmux-btn-md hmux-btn-primary col-span-2 sm:col-span-1"
             >
               <IconExternalLink size={13} />
               <span>打开链接并继续</span>
@@ -846,7 +846,7 @@ export const ElicitationRequestCard = memo(function ElicitationRequestCard({
               type="button"
               disabled={submitting}
               onClick={() => void handleDeclineOrCancel("cancel")}
-              className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] disabled:opacity-50"
+              className="hmux-btn hmux-btn-md hmux-btn-secondary"
             >
               取消
             </button>
@@ -854,7 +854,7 @@ export const ElicitationRequestCard = memo(function ElicitationRequestCard({
               type="button"
               disabled={submitting}
               onClick={() => void handleDeclineOrCancel("decline")}
-              className="rounded-lg bg-rose-600/85 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50"
+              className="hmux-btn hmux-btn-md bg-rose-600/85 text-white hover:bg-rose-500"
             >
               拒绝
             </button>
