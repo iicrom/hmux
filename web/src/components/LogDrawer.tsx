@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useArmedAction } from "../hooks/useArmedAction";
 import {
   shallowEqual,
@@ -21,6 +21,129 @@ import {
 const EMPTY_LOGS: DebugLogEntry[] = [];
 const EMPTY_ORDER: string[] = [];
 const EMPTY_SESSIONS: Record<string, SessionSnapshot> = {};
+
+const LOG_ROW_COLLAPSED_HEIGHT = 29;
+const LOG_ROW_EXPANDED_ESTIMATE = 210;
+const LOG_VIRTUAL_OVERSCAN = 16;
+
+function findRowIndexAtOffset(offsets: number[], targetOffset: number): number {
+  let lo = 0;
+  let hi = offsets.length - 2;
+  if (hi < 0) return 0;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1;
+    if (offsets[mid] <= targetOffset) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo;
+}
+
+interface LogRowItemProps {
+  entry: DebugLogEntry;
+  expanded: boolean;
+  copied: boolean;
+  onToggle: (id: string) => void;
+  onCopy: (id: string, raw: unknown) => void;
+  onMeasureHeight: (id: string, height: number) => void;
+}
+
+const LogRowItem = memo(function LogRowItem({
+  entry,
+  expanded,
+  copied,
+  onToggle,
+  onCopy,
+  onMeasureHeight,
+}: LogRowItemProps) {
+  const rowRef = useRef<HTMLDivElement | null>(null);
+  const canExpand = entry.category === "acp";
+  const formattedJson = useMemo(() => {
+    if (!expanded || !canExpand) return null;
+    return typeof entry.raw === "string"
+      ? entry.raw
+      : JSON.stringify(entry.raw, null, 2);
+  }, [expanded, canExpand, entry.raw]);
+
+  useEffect(() => {
+    const el = rowRef.current;
+    if (!el || !expanded) return;
+    const h = Math.ceil(el.getBoundingClientRect().height);
+    if (h > 0) {
+      onMeasureHeight(entry.id, h);
+    }
+  }, [expanded, formattedJson, entry.id, onMeasureHeight]);
+
+  return (
+    <div
+      ref={rowRef}
+      className="group border-b border-slate-800/80 py-1.5"
+    >
+      <div className="flex items-center justify-between gap-2 text-slate-300 hover:text-white">
+        <button
+          type="button"
+          onClick={() => canExpand && onToggle(entry.id)}
+          className={`flex min-w-0 flex-1 items-center gap-2 text-left ${
+            canExpand ? "cursor-pointer" : "cursor-default"
+          }`}
+        >
+          {canExpand && (
+            <span className="shrink-0 text-slate-500">
+              {expanded ? (
+                <IconChevronDown size={11} />
+              ) : (
+                <IconChevronRight size={11} />
+              )}
+            </span>
+          )}
+          <span className="shrink-0 text-slate-500">
+            {new Date(entry.timestamp).toLocaleTimeString()}
+          </span>
+          <span
+            className={`shrink-0 rounded px-1.5 py-0.2 text-[10px] font-semibold ${
+              entry.category === "stderr"
+                ? "bg-rose-950/90 text-rose-300 ring-1 ring-rose-500/30"
+                : "bg-sky-950/90 text-sky-300 ring-1 ring-sky-500/30"
+            }`}
+          >
+            {entry.category.toUpperCase()}
+          </span>
+          <span className="truncate">{entry.summary}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onCopy(entry.id, entry.raw);
+          }}
+          className="inline-flex shrink-0 items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700 max-md:opacity-100 md:hidden md:group-hover:inline-flex"
+        >
+          {copied ? (
+            <>
+              <IconCheck size={10} className="text-emerald-400" />
+              <span>已复制</span>
+            </>
+          ) : (
+            <>
+              <IconCopy size={10} />
+              <span>复制</span>
+            </>
+          )}
+        </button>
+      </div>
+      {expanded && formattedJson !== null && (
+        <pre className="mt-1.5 max-h-40 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-2.5 text-[11px] text-slate-400 sm:max-h-56">
+          {formattedJson}
+        </pre>
+      )}
+    </div>
+  );
+});
+LogRowItem.displayName = "LogRowItem";
 
 // Serialised `raw` payloads are cached per log entry object so typing in the
 // search box (or appending new rows) never re-stringifies the up-to-1000 history.
@@ -84,12 +207,17 @@ const LogDrawerInner: React.FC = () => {
   const [selectedTabOverride, setSelectedTabOverride] = useState<string | null>(null);
   const [autoScroll, setAutoScroll] = useState(true);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
+  const [scrollTop, setScrollTop] = useState(0);
+  const [heightVersion, setHeightVersion] = useState(0);
 
   const clearArmed = useArmedAction(() => {
     if (effectiveTabId) clearLogs(effectiveTabId);
   });
 
   const listRef = useRef<HTMLDivElement | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const measuredHeightsRef = useRef<Map<string, number>>(new Map());
 
   // Default to the currently focused pane's tabId unless overridden
   const defaultTabId =
@@ -133,17 +261,98 @@ const LogDrawerInner: React.FC = () => {
   );
 
   useEffect(() => {
+    setExpandedIds(new Set());
+    measuredHeightsRef.current.clear();
+    setScrollTop(0);
+  }, [effectiveTabId]);
+
+  const toggleRowExpanded = useCallback((id: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+        measuredHeightsRef.current.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleMeasureHeight = useCallback((id: string, height: number) => {
+    const prev = measuredHeightsRef.current.get(id);
+    if (prev === undefined || Math.abs(prev - height) > 2) {
+      measuredHeightsRef.current.set(id, height);
+      setHeightVersion((v) => v + 1);
+    }
+  }, []);
+
+  const virtualLayout = useMemo(() => {
+    const count = filtered.length;
+    const offsets = new Array<number>(count + 1);
+    offsets[0] = 0;
+    const measured = measuredHeightsRef.current;
+    for (let i = 0; i < count; i += 1) {
+      const id = filtered[i].id;
+      const rowHeight = expandedIds.has(id)
+        ? (measured.get(id) ?? LOG_ROW_EXPANDED_ESTIMATE)
+        : LOG_ROW_COLLAPSED_HEIGHT;
+      offsets[i + 1] = offsets[i] + rowHeight;
+    }
+    return { offsets, totalHeight: offsets[count] ?? 0 };
+  }, [filtered, expandedIds, heightVersion]);
+
+  const viewportHeight = Math.min(
+    meta.drawerHeight,
+    typeof window !== "undefined" ? Math.round(window.innerHeight * 0.6) : meta.drawerHeight
+  );
+
+  const visibleRange = useMemo(() => {
+    const count = filtered.length;
+    if (count === 0) {
+      return { start: 0, end: 0, topSpacer: 0, bottomSpacer: 0 };
+    }
+    const { offsets, totalHeight } = virtualLayout;
+    const rawStart = findRowIndexAtOffset(offsets, scrollTop);
+    const rawEnd = findRowIndexAtOffset(offsets, scrollTop + viewportHeight) + 1;
+    const start = Math.max(0, rawStart - LOG_VIRTUAL_OVERSCAN);
+    const end = Math.min(count, rawEnd + LOG_VIRTUAL_OVERSCAN);
+    const topSpacer = offsets[start] ?? 0;
+    const bottomSpacer = Math.max(0, totalHeight - (offsets[end] ?? totalHeight));
+    return { start, end, topSpacer, bottomSpacer };
+  }, [filtered.length, virtualLayout, scrollTop, viewportHeight]);
+
+  const handleListScroll = useCallback(() => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = listRef.current;
+      if (!el) return;
+      setScrollTop(el.scrollTop);
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (!meta.drawerOpen || !autoScroll) return;
     const el = listRef.current;
     if (!el) return;
     let rafId: number | null = requestAnimationFrame(() => {
       rafId = null;
       el.scrollTop = el.scrollHeight;
+      setScrollTop(el.scrollTop);
     });
     return () => {
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
-  }, [filtered.length, meta.drawerOpen, autoScroll]);
+  }, [filtered.length, meta.drawerOpen, autoScroll, virtualLayout.totalHeight]);
 
   // Drawer resize: rAF-mutate the list height during drag, commit once on release.
   const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -187,7 +396,7 @@ const LogDrawerInner: React.FC = () => {
     handle.addEventListener("pointercancel", onPointerUp);
   };
 
-  const handleCopyJson = async (id: string, raw: unknown) => {
+  const handleCopyJson = useCallback(async (id: string, raw: unknown) => {
     try {
       const str = typeof raw === "string" ? raw : JSON.stringify(raw, null, 2);
       await navigator.clipboard.writeText(str);
@@ -196,7 +405,7 @@ const LogDrawerInner: React.FC = () => {
     } catch {
       // ignore
     }
-  };
+  }, []);
 
   return (
     <div className="hmux-panel relative shrink-0 border-t select-none">
@@ -328,16 +537,12 @@ const LogDrawerInner: React.FC = () => {
         )}
       </div>
 
-      {/* Drawer Content */}
+      {/* Drawer Content (virtualized list) */}
       {meta.drawerOpen && (
         <div
           ref={listRef}
-          style={{
-            height: `${Math.min(
-              meta.drawerHeight,
-              Math.round(window.innerHeight * 0.6)
-            )}px`,
-          }}
+          onScroll={handleListScroll}
+          style={{ height: `${viewportHeight}px` }}
           className="overflow-y-auto overscroll-contain border-t border-[var(--border-subtle)] bg-[var(--bg-code)] px-4 py-2 font-mono text-[11px] text-slate-300 select-text"
         >
           {filtered.length === 0 ? (
@@ -345,57 +550,25 @@ const LogDrawerInner: React.FC = () => {
               暂无匹配的调试日志
             </div>
           ) : (
-            filtered.map((entry) => (
-              <details
-                key={entry.id}
-                className="hmux-log-row group border-b border-slate-800/80 py-1.5"
-              >
-                <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-slate-300 hover:text-white">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span className="shrink-0 text-slate-500">
-                      {new Date(entry.timestamp).toLocaleTimeString()}
-                    </span>
-                    <span
-                      className={`shrink-0 rounded px-1.5 py-0.2 text-[10px] font-semibold ${
-                        entry.category === "stderr"
-                          ? "bg-rose-950/90 text-rose-300 ring-1 ring-rose-500/30"
-                          : "bg-sky-950/90 text-sky-300 ring-1 ring-sky-500/30"
-                      }`}
-                    >
-                      {entry.category.toUpperCase()}
-                    </span>
-                    <span className="truncate">{entry.summary}</span>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      void handleCopyJson(entry.id, entry.raw);
-                    }}
-                    className="inline-flex shrink-0 items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700 max-md:opacity-100 md:hidden md:group-hover:inline-flex"
-                  >
-                    {copiedId === entry.id ? (
-                      <>
-                        <IconCheck size={10} className="text-emerald-400" />
-                        <span>已复制</span>
-                      </>
-                    ) : (
-                      <>
-                        <IconCopy size={10} />
-                        <span>复制</span>
-                      </>
-                    )}
-                  </button>
-                </summary>
-                {entry.category === "acp" && (
-                  <pre className="mt-1.5 max-h-40 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-2.5 text-[11px] text-slate-400 sm:max-h-56">
-                    {JSON.stringify(entry.raw, null, 2)}
-                  </pre>
-                )}
-              </details>
-            ))
+            <div>
+              {visibleRange.topSpacer > 0 && (
+                <div style={{ height: `${visibleRange.topSpacer}px` }} aria-hidden="true" />
+              )}
+              {filtered.slice(visibleRange.start, visibleRange.end).map((entry) => (
+                <LogRowItem
+                  key={entry.id}
+                  entry={entry}
+                  expanded={expandedIds.has(entry.id)}
+                  copied={copiedId === entry.id}
+                  onToggle={toggleRowExpanded}
+                  onCopy={handleCopyJson}
+                  onMeasureHeight={handleMeasureHeight}
+                />
+              ))}
+              {visibleRange.bottomSpacer > 0 && (
+                <div style={{ height: `${visibleRange.bottomSpacer}px` }} aria-hidden="true" />
+              )}
+            </div>
           )}
         </div>
       )}

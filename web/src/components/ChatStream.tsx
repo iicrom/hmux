@@ -1,15 +1,14 @@
 import React, {
-  createContext,
+  Suspense,
+  lazy,
   memo,
-  useContext,
   useDeferredValue,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { shallowEqual, useHubActions, useHubSelector } from "../store/hubStore";
 import type {
   PlanEntry,
@@ -34,106 +33,33 @@ import {
 import { StatusPill } from "./StatusBadge";
 import { ToolCard } from "./ToolCard";
 
-const REMARK_PLUGINS = [remarkGfm];
-const PreBlockContext = createContext(false);
+const LazyMarkdownRenderer = lazy(() => import("./MarkdownRenderer"));
 
-const CodeBlockWithCopy: React.FC<{
-  className?: string;
-  children?: React.ReactNode;
-}> = ({ className, children }) => {
-  const [copied, setCopied] = useState(false);
-  const rawText = String(children ?? "").replace(/\n$/, "");
-  const match = /language-([\w+-]+)/.exec(className || "");
-  const lang = match?.[1] ?? "code";
-
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(rawText);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // ignore
-    }
-  };
-
-  return (
-    <div className="hmux-code-block my-2.5 overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-code)] text-slate-200">
-      <div className="flex select-none items-center justify-between border-b border-slate-800 bg-slate-900/90 px-3 py-1 text-[11px] text-slate-400">
-        <span className="font-mono uppercase">{lang}</span>
-        <button
-          type="button"
-          onClick={() => void handleCopy()}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800 hover:text-white"
-        >
-          {copied ? (
-            <>
-              <IconCheck size={12} className="text-emerald-400" />
-              <span className="text-emerald-400">已复制</span>
-            </>
-          ) : (
-            <>
-              <IconCopy size={12} />
-              <span>复制代码</span>
-            </>
-          )}
-        </button>
-      </div>
-      <pre className="!m-0 overflow-x-auto !border-0 !bg-transparent p-3 text-slate-100 select-text">
-        <code className={className}>{rawText}</code>
-      </pre>
-    </div>
-  );
-};
-
-const MarkdownPre: Components["pre"] = ({ children }) => (
-  <PreBlockContext.Provider value={true}>{children}</PreBlockContext.Provider>
-);
-
-const MarkdownCode: Components["code"] = ({ className, children }) => {
-  const inPre = useContext(PreBlockContext);
-  if (inPre) {
-    return <CodeBlockWithCopy className={className}>{children}</CodeBlockWithCopy>;
-  }
-  return <code className={className}>{children}</code>;
-};
-
-const MarkdownTable: Components["table"] = ({ children }) => (
-  <div className="my-2.5 overflow-x-auto rounded-lg border border-[var(--border-default)]">
-    <table className="!m-0 w-full border-collapse text-[13px]">{children}</table>
-  </div>
-);
-
-const MarkdownAnchor: Components["a"] = ({ href, children }) => (
-  <a href={href} target="_blank" rel="noopener noreferrer">
-    {children}
-  </a>
-);
+const MarkdownFallback = memo(function MarkdownFallback({
+  content,
+}: {
+  content: string;
+}) {
+  return <div className="whitespace-pre-wrap break-words">{content}</div>;
+});
+MarkdownFallback.displayName = "MarkdownFallback";
 
 /**
- * Module-scoped static component map so ReactMarkdown never sees recreated
- * component functions across re-renders (preventing DOM node unmount/remount
- * that would reset `window.getSelection()` during mouse selection & copy).
- */
-const MARKDOWN_COMPONENTS: Components = {
-  pre: MarkdownPre,
-  code: MarkdownCode,
-  table: MarkdownTable,
-  a: MarkdownAnchor,
-};
-
-/**
- * Memoized markdown renderer. Because `content` is a string primitive, memo's
- * shallow prop comparison short-circuits re-parsing whenever the rendered text
- * is byte-for-byte identical across renders (e.g. a completed `stable` block).
+ * Memoized, lazily-loaded markdown renderer. Keeps `react-markdown` and
+ * `remark-gfm` out of the initial bundle until the first markdown message
+ * renders, while short-circuiting re-parses when `content` is unchanged.
  */
 const MemoMarkdown = memo(function MemoMarkdown({ content }: { content: string }) {
   return (
-    <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
-      {content}
-    </ReactMarkdown>
+    <Suspense fallback={<MarkdownFallback content={content} />}>
+      <LazyMarkdownRenderer content={content} />
+    </Suspense>
   );
 });
 MemoMarkdown.displayName = "MemoMarkdown";
+
+const TIMELINE_INITIAL_VISIBLE = 120;
+const TIMELINE_LOAD_MORE_STEP = 100;
 
 /**
  * Split streaming markdown into an already-complete `stable` region and the
@@ -463,7 +389,7 @@ const ThoughtBlock = memo<{
             type="button"
             onClick={() => void handleCopy()}
             title="复制思考内容"
-            className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)] transition-all hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] ${
+            className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)] transition-[opacity,color,background-color] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] ${
               open || copied
                 ? "opacity-100"
                 : "opacity-0 group-hover/thought:opacity-100"
@@ -582,7 +508,7 @@ const PlanCard = memo<{ entries: PlanEntry[]; markdown?: string }>(
           <>
             <div className="mb-3 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-surface)]">
               <div
-                className="h-full bg-indigo-500 transition-all duration-300"
+                className="h-full bg-indigo-500 transition-[width] duration-300"
                 style={{ width: `${pct}%` }}
               />
             </div>
@@ -909,7 +835,51 @@ export const ChatStream = memo(function ChatStream({
   const prevItemsLenRef = useRef(items.length);
   const showScrollBottomRef = useRef(false);
   const isPointerSelectingRef = useRef(false);
+  const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(TIMELINE_INITIAL_VISIBLE);
+
+  useEffect(() => {
+    setVisibleCount(TIMELINE_INITIAL_VISIBLE);
+    prependAnchorRef.current = null;
+  }, [session.tab_id]);
+
+  const hiddenCount = Math.max(0, items.length - visibleCount);
+  const visibleItems = useMemo(
+    () => (hiddenCount > 0 ? items.slice(hiddenCount) : items),
+    [items, hiddenCount]
+  );
+
+  const expandEarlierItems = (count: number | "all") => {
+    const el = containerRef.current;
+    if (el) {
+      prependAnchorRef.current = {
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+      };
+    }
+    stickToBottomRef.current = false;
+    setVisibleCount((prev) =>
+      count === "all" ? items.length : Math.min(items.length, prev + count)
+    );
+  };
+
+  const collapseEarlierItems = () => {
+    prependAnchorRef.current = null;
+    setVisibleCount(TIMELINE_INITIAL_VISIBLE);
+  };
+
+  useLayoutEffect(() => {
+    const anchor = prependAnchorRef.current;
+    const el = containerRef.current;
+    if (!anchor || !el) return;
+    prependAnchorRef.current = null;
+    const delta = el.scrollHeight - anchor.scrollHeight;
+    if (delta > 0) {
+      el.scrollTop = anchor.scrollTop + delta;
+      lastScrollTopRef.current = el.scrollTop;
+    }
+  }, [visibleItems.length]);
 
   useEffect(() => {
     const onPointerUp = () => {
@@ -1053,7 +1023,7 @@ export const ChatStream = memo(function ChatStream({
                   key={idx}
                   type="button"
                   onClick={() => onQuickPrompt(promptText)}
-                  className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-panel)] px-3 py-2 text-left text-xs text-[var(--text-secondary)] shadow-2xs transition-all hover:border-indigo-500/50 hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                  className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-panel)] px-3 py-2 text-left text-xs text-[var(--text-secondary)] shadow-2xs transition-colors hover:border-indigo-500/50 hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
                 >
                   “{promptText}”
                 </button>
@@ -1076,8 +1046,45 @@ export const ChatStream = memo(function ChatStream({
         className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-3 sm:px-5 sm:py-4"
       >
         <div className="mx-auto flex w-full max-w-[var(--measure-chat)] flex-col gap-3.5">
-        {items.map((item, idx) => {
-          const isLast = idx === items.length - 1;
+        {hiddenCount > 0 ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-panel-alt)] px-3.5 py-2 text-xs text-[var(--text-secondary)] select-none">
+            <span>
+              已折叠较早的 <strong className="font-mono text-[var(--text-primary)]">{hiddenCount}</strong>{" "}
+              条历史事件（当前渲染最近 {visibleItems.length} / {items.length} 条）
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => expandEarlierItems(TIMELINE_LOAD_MORE_STEP)}
+                className="hmux-btn hmux-btn-sm hmux-btn-secondary"
+              >
+                加载更早 {Math.min(TIMELINE_LOAD_MORE_STEP, hiddenCount)} 条
+              </button>
+              <button
+                type="button"
+                onClick={() => expandEarlierItems("all")}
+                className="hmux-btn hmux-btn-sm hmux-btn-ghost"
+              >
+                展开全部
+              </button>
+            </div>
+          </div>
+        ) : (
+          items.length > TIMELINE_INITIAL_VISIBLE && (
+            <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel-alt)]/60 px-3.5 py-1.5 text-[11px] text-[var(--text-muted)] select-none">
+              <span>已展示全部 {items.length} 条历史事件</span>
+              <button
+                type="button"
+                onClick={collapseEarlierItems}
+                className="rounded px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+              >
+                收起较早历史
+              </button>
+            </div>
+          )
+        )}
+        {visibleItems.map((item, idx) => {
+          const isLast = idx === visibleItems.length - 1;
           const streaming = isLast && session.status === "running";
           let node: React.ReactNode;
           switch (item.kind) {

@@ -102,6 +102,168 @@ def handle_prompt(req_id, params):
         }
     })
 
+    if "PARALLEL_PERM_AND_TOOL" in text:
+        perm_req_id = f"perm-par-{req_id}"
+        ev = threading.Event()
+        holder = {"result": None}
+        pending_permissions[perm_req_id] = (ev, holder)
+        send({
+            "jsonrpc": "2.0",
+            "id": perm_req_id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": session_id,
+                "toolCall": {
+                    "toolCallId": "tc-shell-1",
+                    "title": "Run cargo test",
+                    "kind": "execute",
+                    "status": "pending",
+                    "rawInput": {"command": "cargo test --workspace"}
+                },
+                "options": [
+                    {"optionId": "allow_1", "name": "Allow Once", "kind": "allow_once"},
+                    {"optionId": "reject_1", "name": "Reject", "kind": "reject_once"}
+                ]
+            }
+        })
+        time.sleep(0.05)
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-search-1",
+                    "title": "Search codebase",
+                    "kind": "search",
+                    "status": "completed"
+                }
+            }
+        })
+        ev.wait(timeout=15)
+        outcome = (holder["result"] or {}).get("outcome", {})
+        if session_id in cancelled_sessions or outcome.get("outcome") == "cancelled":
+            cancelled_sessions.discard(session_id)
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": f"approved:{outcome.get('optionId')}"}
+                    }
+                }
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        return
+
+    if "LONG_RESPONSE" in text:
+        body = "L" * 1200
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": body}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        return
+
+    if "QODER_ZERO_USAGE" in text:
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 18500,
+                    "size": 200000
+                }
+            }
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "qoder done"}
+                }
+            }
+        })
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {
+                    "totalTokens": 0,
+                    "inputTokens": 0,
+                    "outputTokens": 0,
+                    "cachedReadTokens": 0,
+                    "cachedWriteTokens": 0
+                }
+            }
+        })
+        return
+
+    if "META_USAGE_ZERO_PROMPT" in text:
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 1550,
+                    "size": 200000,
+                    "_meta": {
+                        "usage": {
+                            "inputTokens": 1200,
+                            "outputTokens": 350,
+                            "cachedReadTokens": 400
+                        }
+                    }
+                }
+            }
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "meta usage done"}
+                }
+            }
+        })
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {
+                    "totalTokens": 0,
+                    "inputTokens": 0,
+                    "outputTokens": 0,
+                    "cachedReadTokens": 0,
+                    "cachedWriteTokens": 0
+                }
+            }
+        })
+        return
+
     if "ASK_PERMISSION" in text:
         perm_req_id = f"perm-{req_id}"
         ev = threading.Event()
@@ -3233,7 +3395,9 @@ async fn async_sub_agents_parallel_wait_lru_idle_eviction_and_mcp_cancel_propaga
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     let evicted = sub_list.iter().find(|x| x["process_alive"] == false).unwrap();
-    assert!(!evicted["final_response"].as_str().unwrap().is_empty());
+    assert!(evicted.get("final_response").is_none());
+    assert!(!evicted["response_preview"].as_str().unwrap().is_empty());
+    assert!(evicted["response_length"].as_u64().unwrap() > 0);
     let evicted_id = evicted["sub_session_id"].as_str().unwrap();
     let fetched_evicted: Value = client
         .get(format!("{base_url}/internal/mcp/sub_sessions/{evicted_id}"))
@@ -3245,6 +3409,7 @@ async fn async_sub_agents_parallel_wait_lru_idle_eviction_and_mcp_cancel_propaga
         .await
         .unwrap();
     assert_eq!(fetched_evicted["process_alive"], false);
+    assert!(!fetched_evicted["final_response"].as_str().unwrap().is_empty());
     assert_eq!(fetched_evicted["token_usage"]["total_tokens"], 150);
 
     // Observe `sub_agent_updated` over WS for eviction
@@ -5014,4 +5179,359 @@ async fn e2e_lan_daemon_bind_0_0_0_0_and_remote_ls_cli() {
         .output()
         .unwrap();
     assert!(kill_out.status.success());
+}
+
+#[tokio::test]
+async fn mcp_sub_agent_pending_permission_cancel_compact_and_token_usage() {
+    let temp = TempDir::new().unwrap();
+    let log_dir = temp.path().join("logs");
+    let project_dir = temp.path().join("proj");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let script = write_mock_agent_script(temp.path());
+    let agents = vec![
+        AgentDefinition {
+            id: "parent".to_string(),
+            name: "Parent".to_string(),
+            description: "Parent agent".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: HashMap::from([
+                ("MOCK_LOG_DIR".to_string(), log_dir.display().to_string()),
+                ("MOCK_AGENT_TAG".to_string(), "parent".to_string()),
+            ]),
+            context_window: None,
+            ..Default::default()
+        },
+        AgentDefinition {
+            id: "worker".to_string(),
+            name: "Worker".to_string(),
+            description: "Worker agent".to_string(),
+            command: script.display().to_string(),
+            args: vec![],
+            env: HashMap::from([
+                ("MOCK_LOG_DIR".to_string(), log_dir.display().to_string()),
+                ("MOCK_AGENT_TAG".to_string(), "worker".to_string()),
+                ("MOCK_USAGE".to_string(), "1".to_string()),
+            ]),
+            context_window: None,
+            ..Default::default()
+        },
+    ];
+
+    let (base_url, manager, server_handle) = start_test_server(agents).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let _root: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({
+            "agent_id": "parent",
+            "cwd": project_dir,
+            "collaboration_override": {
+                "enabled": true,
+                "maxDepth": 1,
+                "maxFanOut": 4,
+                "maxIdleSubSessions": 4,
+                "subAgentMode": "read-write"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let root_token = loop {
+        let evs = read_recorded_events(&log_dir, "parent");
+        if let Some(ev) = evs.iter().find(|e| e["event"] == "session/new")
+            && let Some(t) = ev["env"]["token"].as_str()
+        {
+            break t.to_string();
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+
+    // 1. Parallel tool call does NOT erase pending permission details; cancel immediately settles it.
+    let perm_sub: Value = client
+        .post(format!("{base_url}/internal/mcp/start"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({
+            "agent_id": "worker",
+            "title": "Parallel Perm Test",
+            "prompt": "PARALLEL_PERM_AND_TOOL"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let perm_sub_id = perm_sub["sub_session_id"].as_str().unwrap().to_string();
+
+    // Wait until status is waiting_permission AND latest_activity has been overwritten by Search tool.
+    let perm_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let inspected_perm = loop {
+        let s: Value = client
+            .get(format!("{base_url}/internal/mcp/sub_sessions/{perm_sub_id}"))
+            .header("X-Hub-Token", &root_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if s["status"] == "waiting_permission"
+            && s["latest_activity"].as_str() == Some("tool: Search codebase")
+        {
+            break s;
+        }
+        assert!(
+            tokio::time::Instant::now() < perm_deadline,
+            "Never observed parallel tool overwrite during waiting_permission: {s:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+    let pending_perms = inspected_perm["pending_permissions"]
+        .as_array()
+        .expect("pending_permissions should be present");
+    assert_eq!(pending_perms.len(), 1);
+    assert_eq!(pending_perms[0]["title"], "Run cargo test");
+    assert_eq!(pending_perms[0]["tool_call_id"], "tc-shell-1");
+    assert_eq!(pending_perms[0]["kind"], "execute");
+    assert_eq!(
+        pending_perms[0]["command_preview"],
+        "cargo test --workspace"
+    );
+    assert!(!pending_perms[0]["request_id"].as_str().unwrap().is_empty());
+
+    // wait_sub_agents also reports waiting_approval with pending_permissions intact
+    let wait_perm_body = client
+        .post(format!("{base_url}/internal/mcp/wait"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({ "sub_session_ids": [perm_sub_id], "timeout_ms": 5000 }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let wait_perm_done = wait_perm_body
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["type"] == "wait_completed")
+        .unwrap();
+    assert_eq!(wait_perm_done["waiting_approval"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        wait_perm_done["waiting_approval"][0]["pending_permissions"][0]["title"],
+        "Run cargo test"
+    );
+
+    // 2. cancel_sub_agent immediately rejects pending permission and returns settled cancelled state
+    let cancelled_snap: Value = client
+        .post(format!(
+            "{base_url}/internal/mcp/sub_sessions/{perm_sub_id}/cancel"
+        ))
+        .header("X-Hub-Token", &root_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(
+        cancelled_snap["status"], "waiting_permission",
+        "cancel_sub_agent must not return stale waiting_permission snapshot: {cancelled_snap:?}"
+    );
+    assert!(
+        cancelled_snap.get("pending_permissions").is_none(),
+        "pending_permissions must be cleared after cancel: {cancelled_snap:?}"
+    );
+    assert_eq!(cancelled_snap["stop_reason"], "cancelled");
+    assert!(cancelled_snap["ended_at"].as_u64().is_some());
+
+    // 3. list_sub_sessions & close_sub_agent return compact previews without full final_response
+    let long_body = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({
+            "agent_id": "worker",
+            "title": "Long Output Task",
+            "prompt": "LONG_RESPONSE"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let long_res = long_body
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["type"] == "result")
+        .unwrap();
+    let long_sub_id = long_res["sub_session_id"].as_str().unwrap().to_string();
+    assert_eq!(long_res["final_response"].as_str().unwrap().len(), 1200);
+
+    let sub_list: Vec<Value> = client
+        .get(format!("{base_url}/internal/mcp/sub_sessions"))
+        .header("X-Hub-Token", &root_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let long_list_entry = sub_list
+        .iter()
+        .find(|x| x["sub_session_id"] == long_sub_id)
+        .unwrap();
+    assert!(long_list_entry.get("final_response").is_none());
+    assert_eq!(long_list_entry["response_length"], 1200);
+    assert_eq!(long_list_entry["response_truncated"], true);
+    let preview = long_list_entry["response_preview"].as_str().unwrap();
+    assert!(preview.len() < 300 && preview.ends_with("..."));
+
+    // get_sub_agent still returns the complete final_response
+    let full_get: Value = client
+        .get(format!("{base_url}/internal/mcp/sub_sessions/{long_sub_id}"))
+        .header("X-Hub-Token", &root_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(full_get["final_response"].as_str().unwrap().len(), 1200);
+
+    // close_sub_agent also returns compact summary without full final_response
+    let closed_compact: Value = client
+        .post(format!(
+            "{base_url}/internal/mcp/sub_sessions/{long_sub_id}/close"
+        ))
+        .header("X-Hub-Token", &root_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(closed_compact["process_alive"], false);
+    assert!(closed_compact.get("final_response").is_none());
+    assert_eq!(closed_compact["response_length"], 1200);
+    assert_eq!(closed_compact["response_truncated"], true);
+
+    // 4a. Qoder-style all-zero PromptResponse.usage falls back to usage_update.used
+    let qoder_body = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({
+            "agent_id": "worker",
+            "title": "Qoder Zero Usage",
+            "prompt": "QODER_ZERO_USAGE",
+            "auto_close": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let qoder_res = qoder_body
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["type"] == "result")
+        .unwrap();
+    assert_eq!(qoder_res["token_usage"]["total_tokens"], 18500);
+    let qoder_id = qoder_res["sub_session_id"].as_str().unwrap();
+    let qoder_get: Value = client
+        .get(format!("{base_url}/internal/mcp/sub_sessions/{qoder_id}"))
+        .header("X-Hub-Token", &root_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(qoder_get["token_usage"]["total_tokens"], 18500);
+    assert_eq!(qoder_get["context_used"], 18500);
+    assert_eq!(qoder_get["context_window"], 200000);
+
+    // 4b. Detailed usage in usage_update._meta is preserved even when PromptResponse.usage is all zeros
+    let meta_body = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({
+            "agent_id": "worker",
+            "title": "Meta Usage",
+            "prompt": "META_USAGE_ZERO_PROMPT",
+            "auto_close": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let meta_res = meta_body
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["type"] == "result")
+        .unwrap();
+    assert_eq!(meta_res["token_usage"]["total_tokens"], 1550);
+    assert_eq!(meta_res["token_usage"]["input_tokens"], 1200);
+    assert_eq!(meta_res["token_usage"]["output_tokens"], 350);
+    assert_eq!(meta_res["token_usage"]["cached_read_tokens"], 400);
+
+    // 4c. Multi-turn sub-agent accumulates per-turn PromptResponse.usage across turns
+    let turn1_body = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({
+            "agent_id": "worker",
+            "title": "Multi-turn Usage",
+            "prompt": "turn one"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let turn1_res = turn1_body
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["type"] == "result")
+        .unwrap();
+    let multi_id = turn1_res["sub_session_id"].as_str().unwrap().to_string();
+    assert_eq!(turn1_res["token_usage"]["total_tokens"], 150);
+
+    let turn2_body = client
+        .post(format!("{base_url}/internal/mcp/delegate"))
+        .header("X-Hub-Token", &root_token)
+        .json(&json!({
+            "agent_id": "worker",
+            "sub_session_id": multi_id,
+            "prompt": "turn two"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let turn2_res = turn2_body
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["type"] == "result")
+        .unwrap();
+    assert_eq!(turn2_res["token_usage"]["total_tokens"], 300);
+    assert_eq!(turn2_res["token_usage"]["input_tokens"], 200);
+    assert_eq!(turn2_res["token_usage"]["output_tokens"], 100);
+
+    manager.shutdown_all().await;
+    server_handle.abort();
 }

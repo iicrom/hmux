@@ -158,7 +158,7 @@ export const QuotaBucketRow: React.FC<{ bucket: QuotaBucket }> = ({ bucket }) =>
       {displayPct != null && (
         <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-panel)]">
           <div
-            className={`h-full rounded-full transition-all ${barColorClass(remPct)}`}
+            className={`h-full rounded-full transition-[width] ${barColorClass(remPct)}`}
             style={{ width: `${Math.max(0, Math.min(100, displayPct))}%` }}
           />
         </div>

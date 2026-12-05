@@ -453,7 +453,7 @@ export const DirectoryPickerModal: React.FC<DirectoryPickerModalProps> = ({
                     key={entry.path}
                     type="button"
                     onClick={() => void loadDirectory(entry.path)}
-                    className="group flex items-center justify-between gap-2 rounded-xl border border-transparent bg-[var(--bg-surface)]/55 px-3 py-2 text-left transition-all hover:border-indigo-500/40 hover:bg-[var(--bg-surface)]"
+                    className="group flex items-center justify-between gap-2 rounded-xl border border-transparent bg-[var(--bg-surface)]/55 px-3 py-2 text-left transition-colors hover:border-indigo-500/40 hover:bg-[var(--bg-surface)]"
                   >
                     <div className="flex min-w-0 items-center gap-2">
                       <IconFolder

@@ -77,6 +77,136 @@ pub struct TokenUsageBreakdown {
     pub cached_write_tokens: Option<u64>,
 }
 
+impl TokenUsageBreakdown {
+    pub fn is_empty(&self) -> bool {
+        self.total_tokens == 0
+            && self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.thought_tokens.unwrap_or(0) == 0
+            && self.cached_read_tokens.unwrap_or(0) == 0
+            && self.cached_write_tokens.unwrap_or(0) == 0
+    }
+
+    pub fn normalized(mut self) -> Self {
+        if self.total_tokens == 0 {
+            let base = self
+                .input_tokens
+                .saturating_add(self.output_tokens)
+                .saturating_add(self.thought_tokens.unwrap_or(0));
+            if base > 0 {
+                self.total_tokens = base;
+            } else {
+                self.total_tokens = self
+                    .cached_read_tokens
+                    .unwrap_or(0)
+                    .saturating_add(self.cached_write_tokens.unwrap_or(0));
+            }
+        }
+        self
+    }
+
+    pub fn accumulate(&mut self, other: &Self) {
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        if let Some(v) = other.thought_tokens {
+            self.thought_tokens = Some(self.thought_tokens.unwrap_or(0).saturating_add(v));
+        }
+        if let Some(v) = other.cached_read_tokens {
+            self.cached_read_tokens = Some(self.cached_read_tokens.unwrap_or(0).saturating_add(v));
+        }
+        if let Some(v) = other.cached_write_tokens {
+            self.cached_write_tokens =
+                Some(self.cached_write_tokens.unwrap_or(0).saturating_add(v));
+        }
+    }
+
+    fn parse_object(obj: &serde_json::Map<String, Value>) -> Option<Self> {
+        let get_u64 = |keys: &[&str]| -> Option<u64> {
+            keys.iter()
+                .find_map(|k| obj.get(*k).and_then(Value::as_u64))
+        };
+        let total_tokens = get_u64(&["totalTokens", "total_tokens"]).unwrap_or(0);
+        let input_tokens =
+            get_u64(&["inputTokens", "input_tokens", "promptTokens", "prompt_tokens"])
+                .unwrap_or(0);
+        let output_tokens = get_u64(&[
+            "outputTokens",
+            "output_tokens",
+            "completionTokens",
+            "completion_tokens",
+        ])
+        .unwrap_or(0);
+        let thought_tokens = get_u64(&[
+            "thoughtTokens",
+            "thought_tokens",
+            "reasoningTokens",
+            "reasoning_tokens",
+        ]);
+        let cached_read_tokens = get_u64(&[
+            "cachedReadTokens",
+            "cached_read_tokens",
+            "cacheReadInputTokens",
+            "cache_read_input_tokens",
+            "cacheReadTokens",
+            "cache_read_tokens",
+        ]);
+        let cached_write_tokens = get_u64(&[
+            "cachedWriteTokens",
+            "cached_write_tokens",
+            "cacheCreationInputTokens",
+            "cache_creation_input_tokens",
+            "cacheWriteTokens",
+            "cache_write_tokens",
+        ]);
+
+        let breakdown = Self {
+            total_tokens,
+            input_tokens,
+            output_tokens,
+            thought_tokens,
+            cached_read_tokens,
+            cached_write_tokens,
+        }
+        .normalized();
+
+        if breakdown.is_empty() {
+            None
+        } else {
+            Some(breakdown)
+        }
+    }
+
+    /// Extract a non-empty `TokenUsageBreakdown` from an arbitrary ACP JSON payload
+    /// (`usage_update`, `PromptResponse._meta`, or nested `usage` / `tokenUsage` objects).
+    pub fn from_json_value(val: &Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        if let Some(parsed) = Self::parse_object(obj) {
+            return Some(parsed);
+        }
+        for key in ["usage", "tokenUsage", "token_usage"] {
+            if let Some(sub) = obj.get(key).and_then(Value::as_object)
+                && let Some(parsed) = Self::parse_object(sub)
+            {
+                return Some(parsed);
+            }
+        }
+        if let Some(meta) = obj.get("_meta").and_then(Value::as_object) {
+            if let Some(parsed) = Self::parse_object(meta) {
+                return Some(parsed);
+            }
+            for key in ["usage", "tokenUsage", "token_usage"] {
+                if let Some(sub) = meta.get(key).and_then(Value::as_object)
+                    && let Some(parsed) = Self::parse_object(sub)
+                {
+                    return Some(parsed);
+                }
+            }
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionModeInfo {
     pub id: String,
@@ -509,6 +639,19 @@ pub struct InternalWaitSubAgentsRequest {
     pub timeout_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubAgentPendingPermission {
+    pub request_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_preview: Option<String>,
+    pub requested_at: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubAgentSummary {
     pub sub_session_id: String,
@@ -529,6 +672,10 @@ pub struct SubAgentSummary {
     pub turn_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_activity: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancel_requested: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_permissions: Vec<SubAgentPendingPermission>,
     #[serde(default)]
     pub final_response: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -537,6 +684,61 @@ pub struct SubAgentSummary {
     pub error_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_usage: Option<TokenUsageBreakdown>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cost: Option<SessionCost>,
+    pub started_at: u64,
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+}
+
+/// Compact sub-agent summary returned by `list_sub_sessions` and `close_sub_agent` to avoid
+/// bloating LLM context with full `final_response` bodies. Call `get_sub_agent` for full output.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubAgentCompactSummary {
+    pub sub_session_id: String,
+    pub parent_tab_id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub title: String,
+    pub prompt_preview: String,
+    pub sub_agent_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_session_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_model: Option<String>,
+    pub depth: u8,
+    pub status: TabStatus,
+    pub process_alive: bool,
+    pub can_follow_up: bool,
+    pub turn_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_activity: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancel_requested: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_permissions: Vec<SubAgentPendingPermission>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub response_preview: String,
+    pub response_length: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub response_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_usage: Option<TokenUsageBreakdown>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cost: Option<SessionCost>,
     pub started_at: u64,
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

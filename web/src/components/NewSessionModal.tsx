@@ -504,7 +504,7 @@ export const NewSessionModal: React.FC = () => {
           <button
             type="button"
             onClick={() => setModeTab("new")}
-            className={`flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition-all sm:flex-1 ${
+            className={`flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors sm:flex-1 ${
               modeTab === "new"
                 ? "bg-indigo-600 text-white shadow-xs"
                 : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -516,7 +516,7 @@ export const NewSessionModal: React.FC = () => {
           <button
             type="button"
             onClick={() => setModeTab("history")}
-            className={`flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition-all sm:flex-1 ${
+            className={`flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors sm:flex-1 ${
               modeTab === "history"
                 ? "bg-indigo-600 text-white shadow-xs"
                 : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -556,7 +556,7 @@ export const NewSessionModal: React.FC = () => {
                     key={a.id}
                     type="button"
                     onClick={() => setAgentId(a.id)}
-                    className={`flex flex-col justify-between rounded-xl border p-2.5 text-left transition-all ${
+                    className={`flex flex-col justify-between rounded-xl border p-2.5 text-left transition-colors ${
                       selected
                         ? "border-indigo-500 bg-indigo-500/10 ring-1 ring-indigo-500/40"
                         : "border-[var(--border-default)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]"
@@ -999,7 +999,7 @@ export const NewSessionModal: React.FC = () => {
                       return (
                         <div
                           key={item.session_id}
-                          className="group flex flex-col gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-2.5 transition-all hover:border-indigo-500/45 hover:bg-[var(--bg-surface-hover)] sm:flex-row sm:items-center sm:justify-between sm:gap-3"
+                          className="group flex flex-col gap-2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-2.5 transition-colors hover:border-indigo-500/45 hover:bg-[var(--bg-surface-hover)] sm:flex-row sm:items-center sm:justify-between sm:gap-3"
                         >
                           <div className="min-w-0 flex-1">
                             <div className="flex min-w-0 items-center gap-1.5">

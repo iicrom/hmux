@@ -1,5 +1,10 @@
 import React, { useEffect, useRef } from "react";
-import type { AvailableCommand, SessionSnapshot } from "../types/protocol";
+import type {
+  AvailableCommand,
+  SessionConfigOption,
+  SessionModesSnapshot,
+  SessionSnapshot,
+} from "../types/protocol";
 import {
   IconBrain,
   IconColumns,
@@ -80,16 +85,112 @@ export function normalizeCommandName(raw: string): string {
   return raw.trim().replace(/^\/+/, "");
 }
 
-export function buildSlashEntries(
-  session: SessionSnapshot,
-  parsed: ParsedSlashQuery | null
-): SlashMenuEntry[] {
-  const acpCommands: AvailableCommand[] = session.available_commands ?? [];
+const BUILTIN_SLASH_SPECS: ReadonlyArray<
+  Omit<SlashMenuEntry, "id" | "source" | "badge">
+> = [
+  {
+    name: "help",
+    commandText: "/help",
+    description: "在对话流中显示当前会话可用的 Agent /命令 与工作台快捷命令清单",
+    mode: "local_action",
+  },
+  {
+    name: "collab",
+    commandText: "/collab",
+    description: "查看当前会话协作策略（输入 /collab edit 可直接弹窗修改配置）",
+    mode: "local_action",
+  },
+  {
+    name: "clear",
+    commandText: "/clear",
+    description: "清空当前会话面板的本地消息时间线视图 (不销毁后台 ACP 会话)",
+    mode: "local_action",
+  },
+  {
+    name: "stop",
+    commandText: "/stop",
+    description: "停止当前正在执行的轮次 (发送 session/cancel 并级联取消子代理)",
+    mode: "local_action",
+  },
+  {
+    name: "new",
+    commandText: "/new",
+    description: "打开新建 ACP Agent 会话弹窗",
+    mode: "local_action",
+  },
+  {
+    name: "history",
+    commandText: "/history",
+    description: "浏览并加载当前 Agent 的 ACP 历史会话 (session/list & session/load)",
+    mode: "local_action",
+  },
+  {
+    name: "split",
+    commandText: "/split",
+    description: "切换左右双屏并列对比视图",
+    mode: "local_action",
+  },
+  {
+    name: "logs",
+    commandText: "/logs",
+    description: "展开或收起底部 ACP JSON 事件流与 Stderr 调试抽屉",
+    mode: "local_action",
+  },
+  {
+    name: "agents",
+    commandText: "/agents",
+    description: "打开全局 Agents 配置管理弹窗",
+    mode: "local_action",
+  },
+  {
+    name: "close",
+    commandText: "/close",
+    description: "关闭当前会话并销毁对应的 ACP 进程树",
+    mode: "local_action",
+  },
+];
+
+interface IndexedSlashEntry {
+  entry: SlashMenuEntry;
+  nameLower: string;
+  descLower: string;
+  argLower: string;
+}
+
+export interface SlashCatalog {
+  baseEntries: SlashMenuEntry[];
+  indexedBase: IndexedSlashEntry[];
+  indexedSubByCommand: Record<string, IndexedSlashEntry[]>;
+  subEntriesByCommand: Record<string, SlashMenuEntry[]>;
+}
+
+function indexEntry(entry: SlashMenuEntry): IndexedSlashEntry {
+  return {
+    entry,
+    nameLower: entry.name.toLowerCase(),
+    descLower: entry.description.toLowerCase(),
+    argLower: entry.argValue ? entry.argValue.toLowerCase() : "",
+  };
+}
+
+/**
+ * Build the static/session-level slash command catalog once per session metadata
+ * change (`available_commands`, `config_options`, `session_modes`) so typing
+ * inside `/...` only runs lightweight string filtering without rebuilding entries.
+ */
+export function buildSlashCatalog(
+  agentName: string,
+  availableCommands?: AvailableCommand[],
+  configOptions?: SessionConfigOption[],
+  sessionModes?: SessionModesSnapshot | null
+): SlashCatalog {
+  const acpCommands: AvailableCommand[] = availableCommands ?? [];
   const acpNameSet = new Set(
     acpCommands.map((c) => normalizeCommandName(c.name).toLowerCase())
   );
 
-  const entries: SlashMenuEntry[] = [];
+  const baseEntries: SlashMenuEntry[] = [];
+  const subEntriesByCommand: Record<string, SlashMenuEntry[]> = {};
 
   // 1. Agent-advertised ACP slash commands (`available_commands_update`)
   for (const cmd of acpCommands) {
@@ -97,101 +198,89 @@ export function buildSlashEntries(
     if (!cleanName) continue;
     const hint = cmd.input?.hint ?? null;
     const requiresInput = Boolean(cmd.input);
-    entries.push({
+    baseEntries.push({
       id: `acp:${cleanName}`,
       name: cleanName,
       commandText: `/${cleanName}`,
-      description: cmd.description || `执行 ${session.agent_name} 命令 /${cleanName}`,
+      description: cmd.description || `执行 ${agentName} 命令 /${cleanName}`,
       hint,
       source: "acp",
-      badge: `${session.agent_name} ACP`,
+      badge: `${agentName} ACP`,
       mode: requiresInput ? "fill_input" : "send_prompt",
     });
   }
 
-  // 2. Dynamic `/model` and `/effort` shortcuts backed by ACP `config_options`
-  const modelOpt = findModelOption(session.config_options);
+  // 2. Dynamic `/model`, `/effort`, `/mode` shortcuts backed by ACP config/modes
+  const modelOpt = findModelOption(configOptions);
   if (modelOpt && !acpNameSet.has("model")) {
     const choices = flattenSelectOptions(modelOpt.options);
-    const isTypingModelArgs =
-      parsed && parsed.cmdQuery === "model" && parsed.hasSpaceAfterCmd;
-
-    if (isTypingModelArgs) {
-      for (const c of choices) {
-        const isCurrent = c.value === modelOpt.currentValue;
-        entries.push({
-          id: `cfg:model:${c.value}`,
-          name: "model",
-          argValue: c.value,
-          commandText: `/model ${c.value}`,
-          description: `${c.name}${isCurrent ? " (当前使用中)" : ""}${
-            c.description ? ` — ${c.description}` : ""
-          }`,
-          source: "config",
-          badge: isCurrent ? "当前模型" : "切换模型",
-          mode: "local_action",
-        });
-      }
-    } else {
-      const currentName =
-        choices.find((c) => c.value === modelOpt.currentValue)?.name ??
-        modelOpt.currentValue;
-      entries.push({
-        id: "cfg:model",
+    const currentName =
+      choices.find((c) => c.value === modelOpt.currentValue)?.name ??
+      modelOpt.currentValue;
+    baseEntries.push({
+      id: "cfg:model",
+      name: "model",
+      commandText: "/model",
+      description: `切换当前会话模型 (当前: ${currentName}，共 ${choices.length} 个可选)`,
+      hint: "<model-id>",
+      source: "config",
+      badge: "模型配置",
+      mode: "fill_input",
+    });
+    subEntriesByCommand.model = choices.map((c) => {
+      const isCurrent = c.value === modelOpt.currentValue;
+      return {
+        id: `cfg:model:${c.value}`,
         name: "model",
-        commandText: "/model",
-        description: `切换当前会话模型 (当前: ${currentName}，共 ${choices.length} 个可选)`,
-        hint: "<model-id>",
+        argValue: c.value,
+        commandText: `/model ${c.value}`,
+        description: `${c.name}${isCurrent ? " (当前使用中)" : ""}${
+          c.description ? ` — ${c.description}` : ""
+        }`,
         source: "config",
-        badge: "模型配置",
-        mode: "fill_input",
-      });
-    }
+        badge: isCurrent ? "当前模型" : "切换模型",
+        mode: "local_action",
+      };
+    });
   }
 
-  const effortOpt = findEffortOption(session.config_options);
+  const effortOpt = findEffortOption(configOptions);
   if (effortOpt && !acpNameSet.has("effort")) {
     const choices = flattenSelectOptions(effortOpt.options);
-    const isTypingEffortArgs =
-      parsed && parsed.cmdQuery === "effort" && parsed.hasSpaceAfterCmd;
-
-    if (isTypingEffortArgs) {
-      for (const c of choices) {
-        const isCurrent = c.value === effortOpt.currentValue;
-        entries.push({
-          id: `cfg:effort:${c.value}`,
-          name: "effort",
-          argValue: c.value,
-          commandText: `/effort ${c.value}`,
-          description: `推理强度: ${c.name}${isCurrent ? " (当前使用中)" : ""}${
-            c.description ? ` — ${c.description}` : ""
-          }`,
-          source: "config",
-          badge: isCurrent ? "当前档位" : "切换 Effort",
-          mode: "local_action",
-        });
-      }
-    } else {
-      const currentName =
-        choices.find((c) => c.value === effortOpt.currentValue)?.name ??
-        effortOpt.currentValue;
-      entries.push({
-        id: "cfg:effort",
+    const currentName =
+      choices.find((c) => c.value === effortOpt.currentValue)?.name ??
+      effortOpt.currentValue;
+    baseEntries.push({
+      id: "cfg:effort",
+      name: "effort",
+      commandText: "/effort",
+      description: `切换思考推理强度 Effort (当前: ${currentName})`,
+      hint: choices.map((c) => c.value).join(" | "),
+      source: "config",
+      badge: "推理档位",
+      mode: "fill_input",
+    });
+    subEntriesByCommand.effort = choices.map((c) => {
+      const isCurrent = c.value === effortOpt.currentValue;
+      return {
+        id: `cfg:effort:${c.value}`,
         name: "effort",
-        commandText: "/effort",
-        description: `切换思考推理强度 Effort (当前: ${currentName})`,
-        hint: choices.map((c) => c.value).join(" | "),
+        argValue: c.value,
+        commandText: `/effort ${c.value}`,
+        description: `推理强度: ${c.name}${isCurrent ? " (当前使用中)" : ""}${
+          c.description ? ` — ${c.description}` : ""
+        }`,
         source: "config",
-        badge: "推理档位",
-        mode: "fill_input",
-      });
-    }
+        badge: isCurrent ? "当前档位" : "切换 Effort",
+        mode: "local_action",
+      };
+    });
   }
 
-  const nativeModes = session.session_modes?.available_modes ?? [];
+  const nativeModes = sessionModes?.available_modes ?? [];
   const modeOpt =
     nativeModes.length === 0
-      ? session.config_options?.find(
+      ? configOptions?.find(
           (o): o is Extract<typeof o, { type: "select" }> =>
             o.type === "select" && (o.category === "mode" || o.id === "mode")
         )
@@ -202,111 +291,41 @@ export function buildSlashEntries(
         ? nativeModes.map((m) => ({ value: m.id, name: m.name, description: m.description }))
         : flattenSelectOptions(modeOpt!.options);
     const currentModeId =
-      nativeModes.length > 0
-        ? session.session_modes!.current_mode_id
-        : modeOpt!.currentValue;
-    const isTypingModeArgs =
-      parsed && parsed.cmdQuery === "mode" && parsed.hasSpaceAfterCmd;
+      nativeModes.length > 0 ? sessionModes!.current_mode_id : modeOpt!.currentValue;
+    const currentName =
+      modeChoices.find((c) => c.value === currentModeId)?.name ?? currentModeId;
 
-    if (isTypingModeArgs) {
-      for (const c of modeChoices) {
-        const isCurrent = c.value === currentModeId;
-        entries.push({
-          id: `cfg:mode:${c.value}`,
-          name: "mode",
-          argValue: c.value,
-          commandText: `/mode ${c.value}`,
-          description: `${c.name}${isCurrent ? " (当前模式)" : ""}${
-            c.description ? ` — ${c.description}` : ""
-          }`,
-          source: "config",
-          badge: isCurrent ? "当前 Mode" : "切换 Mode",
-          mode: "local_action",
-        });
-      }
-    } else {
-      const currentName =
-        modeChoices.find((c) => c.value === currentModeId)?.name ?? currentModeId;
-      entries.push({
-        id: "cfg:mode",
+    baseEntries.push({
+      id: "cfg:mode",
+      name: "mode",
+      commandText: "/mode",
+      description: `切换当前会话 ACP Mode (当前: ${currentName}，共 ${modeChoices.length} 个可选)`,
+      hint: modeChoices.map((c) => c.value).join(" | "),
+      source: "config",
+      badge: "会话模式",
+      mode: "fill_input",
+    });
+    subEntriesByCommand.mode = modeChoices.map((c) => {
+      const isCurrent = c.value === currentModeId;
+      return {
+        id: `cfg:mode:${c.value}`,
         name: "mode",
-        commandText: "/mode",
-        description: `切换当前会话 ACP Mode (当前: ${currentName}，共 ${modeChoices.length} 个可选)`,
-        hint: modeChoices.map((c) => c.value).join(" | "),
+        argValue: c.value,
+        commandText: `/mode ${c.value}`,
+        description: `${c.name}${isCurrent ? " (当前模式)" : ""}${
+          c.description ? ` — ${c.description}` : ""
+        }`,
         source: "config",
-        badge: "会话模式",
-        mode: "fill_input",
-      });
-    }
+        badge: isCurrent ? "当前 Mode" : "切换 Mode",
+        mode: "local_action",
+      };
+    });
   }
 
-  // 3. Built-in Hmux workbench slash commands (only if not shadowed by an ACP command of the same name)
-  const builtins: Array<Omit<SlashMenuEntry, "id" | "source" | "badge">> = [
-    {
-      name: "help",
-      commandText: "/help",
-      description: "在对话流中显示当前会话可用的 Agent /命令 与工作台快捷命令清单",
-      mode: "local_action",
-    },
-    {
-      name: "collab",
-      commandText: "/collab",
-      description: "查看当前会话协作策略（输入 /collab edit 可直接弹窗修改配置）",
-      mode: "local_action",
-    },
-    {
-      name: "clear",
-      commandText: "/clear",
-      description: "清空当前会话面板的本地消息时间线视图 (不销毁后台 ACP 会话)",
-      mode: "local_action",
-    },
-    {
-      name: "stop",
-      commandText: "/stop",
-      description: "停止当前正在执行的轮次 (发送 session/cancel 并级联取消子代理)",
-      mode: "local_action",
-    },
-    {
-      name: "new",
-      commandText: "/new",
-      description: "打开新建 ACP Agent 会话弹窗",
-      mode: "local_action",
-    },
-    {
-      name: "history",
-      commandText: "/history",
-      description: "浏览并加载当前 Agent 的 ACP 历史会话 (session/list & session/load)",
-      mode: "local_action",
-    },
-    {
-      name: "split",
-      commandText: "/split",
-      description: "切换左右双屏并列对比视图",
-      mode: "local_action",
-    },
-    {
-      name: "logs",
-      commandText: "/logs",
-      description: "展开或收起底部 ACP JSON 事件流与 Stderr 调试抽屉",
-      mode: "local_action",
-    },
-    {
-      name: "agents",
-      commandText: "/agents",
-      description: "打开全局 Agents 配置管理弹窗",
-      mode: "local_action",
-    },
-    {
-      name: "close",
-      commandText: "/close",
-      description: "关闭当前会话并销毁对应的 ACP 进程树",
-      mode: "local_action",
-    },
-  ];
-
-  for (const b of builtins) {
+  // 3. Built-in Hmux workbench slash commands (only if not shadowed by an ACP command)
+  for (const b of BUILTIN_SLASH_SPECS) {
     if (acpNameSet.has(b.name.toLowerCase())) continue;
-    entries.push({
+    baseEntries.push({
       ...b,
       id: `builtin:${b.name}`,
       source: "builtin",
@@ -314,33 +333,75 @@ export function buildSlashEntries(
     });
   }
 
-  if (!parsed) return entries;
-
-  // Filter based on parsed query
-  const { cmdQuery, argQuery, hasSpaceAfterCmd } = parsed;
-  if (!cmdQuery && !hasSpaceAfterCmd) {
-    return entries;
+  const indexedBase = baseEntries.map(indexEntry);
+  const indexedSubByCommand: Record<string, IndexedSlashEntry[]> = {};
+  for (const [key, list] of Object.entries(subEntriesByCommand)) {
+    indexedSubByCommand[key] = list.map(indexEntry);
   }
 
-  return entries.filter((item) => {
-    const itemName = item.name.toLowerCase();
-    if (hasSpaceAfterCmd) {
-      // User already typed `/cmd `: match commands whose name equals cmdQuery
-      if (itemName !== cmdQuery) return false;
-      if (!argQuery) return true;
-      if (item.argValue) {
-        return (
-          item.argValue.toLowerCase().includes(argQuery) ||
-          item.description.toLowerCase().includes(argQuery)
-        );
+  return {
+    baseEntries,
+    indexedBase,
+    indexedSubByCommand,
+    subEntriesByCommand,
+  };
+}
+
+export function filterSlashCatalog(
+  catalog: SlashCatalog,
+  parsed: ParsedSlashQuery | null
+): SlashMenuEntry[] {
+  if (!parsed) return catalog.baseEntries;
+
+  const { cmdQuery, argQuery, hasSpaceAfterCmd } = parsed;
+  if (!cmdQuery && !hasSpaceAfterCmd) {
+    return catalog.baseEntries;
+  }
+
+  if (hasSpaceAfterCmd) {
+    const subEntries = catalog.subEntriesByCommand[cmdQuery];
+    if (subEntries) {
+      if (!argQuery) return subEntries;
+      const indexedSub = catalog.indexedSubByCommand[cmdQuery] ?? [];
+      const out: SlashMenuEntry[] = [];
+      for (const item of indexedSub) {
+        if (item.argLower.includes(argQuery) || item.descLower.includes(argQuery)) {
+          out.push(item.entry);
+        }
       }
-      return true;
+      return out;
     }
-    return (
-      itemName.includes(cmdQuery) ||
-      item.description.toLowerCase().includes(cmdQuery)
-    );
-  });
+    const out: SlashMenuEntry[] = [];
+    for (const item of catalog.indexedBase) {
+      if (item.nameLower === cmdQuery) {
+        out.push(item.entry);
+      }
+    }
+    return out;
+  }
+
+  const out: SlashMenuEntry[] = [];
+  for (const item of catalog.indexedBase) {
+    if (item.nameLower.includes(cmdQuery) || item.descLower.includes(cmdQuery)) {
+      out.push(item.entry);
+    }
+  }
+  return out;
+}
+
+export function buildSlashEntries(
+  session: SessionSnapshot,
+  parsed: ParsedSlashQuery | null
+): SlashMenuEntry[] {
+  return filterSlashCatalog(
+    buildSlashCatalog(
+      session.agent_name,
+      session.available_commands,
+      session.config_options,
+      session.session_modes
+    ),
+    parsed
+  );
 }
 
 function renderEntryIcon(entry: SlashMenuEntry) {

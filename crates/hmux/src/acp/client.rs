@@ -1,6 +1,6 @@
 use crate::acp::process::{AgentProcessSpec, spawn_agent_process, terminate_process_tree};
 use crate::protocol::{
-    AgentSessionCapabilities, SessionModeInfo, SessionModesSnapshot, SessionOrigin,
+    AgentSessionCapabilities, SessionCost, SessionModeInfo, SessionModesSnapshot, SessionOrigin,
     SessionRestoreMode, TabStatus, TokenUsageBreakdown,
 };
 use agent_client_protocol::schema::ProtocolVersion;
@@ -33,6 +33,12 @@ pub struct TurnObserver {
 pub enum TurnEvent {
     TextChunk(String),
     Heartbeat(String),
+    UsageUpdate {
+        context_used: Option<u64>,
+        context_window: Option<u64>,
+        cost: Option<SessionCost>,
+        usage: Option<TokenUsageBreakdown>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -57,7 +63,7 @@ pub enum AgentCommand {
     Prompt {
         text: String,
         observer: Option<TurnObserver>,
-        reply: oneshot::Sender<Result<StopReason, String>>,
+        reply: oneshot::Sender<Result<(StopReason, Option<TokenUsageBreakdown>), String>>,
     },
     SetConfigOption {
         config_id: String,
@@ -228,6 +234,23 @@ fn notify_turn_observer_from_raw(obs: &TurnObserver, raw: &Value) {
         }
         Some("tool_call_update") => {
             let _ = obs.tx.send(TurnEvent::Heartbeat("tool update".to_string()));
+        }
+        Some("usage_update") => {
+            let context_used = update.get("used").and_then(Value::as_u64);
+            let context_window = update
+                .get("size")
+                .and_then(Value::as_u64)
+                .filter(|s| *s > 0);
+            let cost = update
+                .get("cost")
+                .and_then(|v| serde_json::from_value::<SessionCost>(v.clone()).ok());
+            let usage = TokenUsageBreakdown::from_json_value(update);
+            let _ = obs.tx.send(TurnEvent::UsageUpdate {
+                context_used,
+                context_window,
+                cost,
+                usage,
+            });
         }
         _ => {
             let _ = obs
@@ -515,16 +538,36 @@ pub async fn start_acp_session(
                                         match result {
                                             Ok(resp) => {
                                                 let reason = format!("{:?}", resp.stop_reason);
-                                                let usage = resp.usage.map(|u| TokenUsageBreakdown {
-                                                    total_tokens: u.total_tokens,
-                                                    input_tokens: u.input_tokens,
-                                                    output_tokens: u.output_tokens,
-                                                    thought_tokens: u.thought_tokens,
-                                                    cached_read_tokens: u.cached_read_tokens,
-                                                    cached_write_tokens: u.cached_write_tokens,
-                                                });
-                                                cb_done.on_status(&tab_done, TabStatus::Idle, None, Some(reason), usage);
-                                                let _ = reply.send(Ok(resp.stop_reason));
+                                                let usage = resp
+                                                    .usage
+                                                    .map(|u| {
+                                                        TokenUsageBreakdown {
+                                                            total_tokens: u.total_tokens,
+                                                            input_tokens: u.input_tokens,
+                                                            output_tokens: u.output_tokens,
+                                                            thought_tokens: u.thought_tokens,
+                                                            cached_read_tokens: u.cached_read_tokens,
+                                                            cached_write_tokens: u.cached_write_tokens,
+                                                        }
+                                                        .normalized()
+                                                    })
+                                                    .filter(|u| !u.is_empty())
+                                                    .or_else(|| {
+                                                        resp.meta
+                                                            .as_ref()
+                                                            .and_then(|m| serde_json::to_value(m).ok())
+                                                            .and_then(|v| {
+                                                                TokenUsageBreakdown::from_json_value(&v)
+                                                            })
+                                                    });
+                                                cb_done.on_status(
+                                                    &tab_done,
+                                                    TabStatus::Idle,
+                                                    None,
+                                                    Some(reason),
+                                                    usage.clone(),
+                                                );
+                                                let _ = reply.send(Ok((resp.stop_reason, usage)));
                                             }
                                             Err(err) => {
                                                 let msg = format!("Prompt failed: {err}");

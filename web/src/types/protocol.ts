@@ -336,6 +336,15 @@ export interface SessionSnapshot {
   available_commands?: AvailableCommand[];
 }
 
+export interface SubAgentPendingPermission {
+  request_id: string;
+  title: string;
+  tool_call_id?: string | null;
+  kind?: string | null;
+  command_preview?: string | null;
+  requested_at: number;
+}
+
 export interface SubAgentSummary {
   sub_session_id: string;
   parent_tab_id: string;
@@ -352,10 +361,15 @@ export interface SubAgentSummary {
   can_follow_up: boolean;
   turn_count: number;
   latest_activity?: string | null;
+  cancel_requested?: boolean;
+  pending_permissions?: SubAgentPendingPermission[];
   final_response: string;
   stop_reason?: string | null;
   error_message?: string | null;
   token_usage?: TokenUsageBreakdown | null;
+  context_used?: number | null;
+  context_window?: number | null;
+  session_cost?: SessionCost | null;
   started_at: number;
   updated_at: number;
   ended_at?: number | null;

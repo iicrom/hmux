@@ -59,21 +59,17 @@ export function StatusDot({
   const tone = STATUS_TONE[status] ?? STATUS_TONE.closed;
   const title = STATUS_TITLE[status] ?? STATUS_TITLE.closed;
 
-  if (status === "running") {
-    return (
-      <span className={`relative flex shrink-0 ${dim} ${className}`} title={title}>
-        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-sky-400 opacity-75" />
-        <span className={`relative inline-flex rounded-full ${tone.dot} ${dim}`} />
-      </span>
-    );
-  }
-
-  const animated = status === "waiting_elicitation" || status === "starting";
+  const animated =
+    status === "running" || status === "waiting_elicitation" || status === "starting";
 
   return (
     <span
       className={`inline-block shrink-0 rounded-full ${tone.dot} ${dim} ${
-        animated ? "animate-pulse" : ""
+        status === "running"
+          ? "ring-2 ring-sky-400/35 animate-pulse"
+          : animated
+            ? "animate-pulse"
+            : ""
       } ${className}`}
       title={title}
     />

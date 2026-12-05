@@ -243,6 +243,37 @@ function parseDelegationStatic(tool: ToolCallData): DelegationStaticInfo {
   return { isDelegation, targetAgentId, delegatedPrompt, subSessionId, finalResponse };
 }
 
+const PRE_PREVIEW_CHAR_LIMIT = 16_000;
+
+const BoundedPreBlock: React.FC<{
+  text: string;
+  className: string;
+}> = memo(({ text, className }) => {
+  const [showFull, setShowFull] = useState(false);
+  const isTruncated = !showFull && text.length > PRE_PREVIEW_CHAR_LIMIT;
+  const displayed = isTruncated
+    ? `${text.slice(0, PRE_PREVIEW_CHAR_LIMIT)}\n... (已截断剩余 ${(text.length - PRE_PREVIEW_CHAR_LIMIT).toLocaleString()} 字符)`
+    : text;
+
+  return (
+    <div>
+      <pre className={className}>{displayed}</pre>
+      {text.length > PRE_PREVIEW_CHAR_LIMIT && (
+        <button
+          type="button"
+          onClick={() => setShowFull((v) => !v)}
+          className="mt-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-indigo-500 transition-colors hover:bg-indigo-500/10"
+        >
+          {showFull
+            ? "收起超长输出"
+            : `展开完整输出 (${(text.length / 1024).toFixed(1)} KB)`}
+        </button>
+      )}
+    </div>
+  );
+});
+BoundedPreBlock.displayName = "BoundedPreBlock";
+
 export const ToolCard = memo(function ToolCard({
   tool,
   sessionTabId,
@@ -331,7 +362,7 @@ export const ToolCard = memo(function ToolCard({
 
   return (
     <div
-      className={`hmux-elevated overflow-hidden rounded-xl border text-sm transition-all ${
+      className={`hmux-elevated overflow-hidden rounded-xl border text-sm transition-colors ${
         delegation.isDelegation
           ? "border-indigo-500/40 bg-indigo-500/[0.04]"
           : "border-[var(--border-default)]"
@@ -479,9 +510,10 @@ export const ToolCard = memo(function ToolCard({
                       </span>
                       <CopyButton text={block.text} />
                     </div>
-                    <pre className="max-h-52 overflow-auto rounded-lg border border-[var(--border-default)] bg-[var(--bg-code)] p-2.5 font-mono text-[11px] text-slate-200">
-                      {block.text}
-                    </pre>
+                    <BoundedPreBlock
+                      text={block.text}
+                      className="max-h-52 overflow-auto rounded-lg border border-[var(--border-default)] bg-[var(--bg-code)] p-2.5 font-mono text-[11px] text-slate-200"
+                    />
                   </div>
                 );
               }
@@ -497,9 +529,10 @@ export const ToolCard = memo(function ToolCard({
                 </span>
                 <CopyButton text={rawInputJson} />
               </div>
-              <pre className="max-h-44 overflow-auto rounded-lg border border-[var(--border-default)] bg-[var(--bg-code)] p-2.5 font-mono text-[11px] text-slate-300">
-                {rawInputJson}
-              </pre>
+              <BoundedPreBlock
+                text={rawInputJson}
+                className="max-h-44 overflow-auto rounded-lg border border-[var(--border-default)] bg-[var(--bg-code)] p-2.5 font-mono text-[11px] text-slate-300"
+              />
             </div>
           )}
 
@@ -511,9 +544,10 @@ export const ToolCard = memo(function ToolCard({
                 </span>
                 <CopyButton text={rawOutputJson} />
               </div>
-              <pre className="max-h-44 overflow-auto rounded-lg border border-[var(--border-default)] bg-[var(--bg-code)] p-2.5 font-mono text-[11px] text-slate-300">
-                {rawOutputJson}
-              </pre>
+              <BoundedPreBlock
+                text={rawOutputJson}
+                className="max-h-44 overflow-auto rounded-lg border border-[var(--border-default)] bg-[var(--bg-code)] p-2.5 font-mono text-[11px] text-slate-300"
+              />
             </div>
           )}
         </div>

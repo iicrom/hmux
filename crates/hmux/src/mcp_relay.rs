@@ -1,6 +1,7 @@
 use crate::protocol::{
     InternalAgentSummary, InternalCancelDelegateRequest, InternalDelegateRequest,
-    InternalDelegateStreamItem, InternalWaitSubAgentsRequest, SubAgentSummary,
+    InternalDelegateStreamItem, InternalWaitSubAgentsRequest, SubAgentCompactSummary,
+    SubAgentSummary,
 };
 use anyhow::{Context, Result};
 use futures::StreamExt;
@@ -202,7 +203,7 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
             },
             {
                 "name": "list_sub_sessions",
-                "description": "List all sub-agent sessions spawned by the current session.",
+                "description": "List all sub-agent sessions spawned by the current session with compact status summaries and truncated response previews (use get_sub_agent to fetch full final_response).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -211,7 +212,7 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
             },
             {
                 "name": "cancel_sub_agent",
-                "description": "Cancel the currently running turn of a sub-agent.",
+                "description": "Cancel the currently running turn of a sub-agent and reject any pending approval requests.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -226,7 +227,7 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
             },
             {
                 "name": "close_sub_agent",
-                "description": "Terminate a sub-agent subprocess to free resources while preserving its settled summary.",
+                "description": "Terminate a sub-agent subprocess to free resources while preserving its settled summary (returns a compact status summary).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -744,7 +745,7 @@ async fn handle_tool_call(
         }
         "list_sub_sessions" => {
             let url = format!("{}/sub_sessions", env.internal_url);
-            execute_bridge_json::<Vec<SubAgentSummary>>(
+            execute_bridge_json::<Vec<SubAgentCompactSummary>>(
                 http.get(&url),
                 &env.session_token,
                 id,
@@ -772,7 +773,7 @@ async fn handle_tool_call(
                 Err(err_resp) => return err_resp,
             };
             let url = format!("{}/sub_sessions/{sub_session_id}/close", env.internal_url);
-            execute_bridge_json::<SubAgentSummary>(
+            execute_bridge_json::<SubAgentCompactSummary>(
                 http.post(&url),
                 &env.session_token,
                 id,

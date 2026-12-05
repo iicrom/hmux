@@ -588,7 +588,7 @@ export const AgentsConfigModal: React.FC = () => {
                     key={a.id}
                     type="button"
                     onClick={() => loadAgentIntoForm(a)}
-                    className={`w-full rounded-xl border p-2.5 text-left transition-all ${
+                    className={`w-full rounded-xl border p-2.5 text-left transition-colors ${
                       active
                         ? "border-indigo-500 bg-[var(--bg-active)] ring-1 ring-indigo-500/40"
                         : "border-[var(--border-default)] bg-[var(--bg-panel)] hover:border-[var(--border-strong)]"

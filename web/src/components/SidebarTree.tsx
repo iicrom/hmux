@@ -320,7 +320,7 @@ const SidebarTreeInner: React.FC<{ variant: "docked" | "drawer" }> = ({ variant 
             closeDrawer();
           }}
           style={{ paddingLeft: `${10 + indentLevel * 18}px` }}
-          className={`group relative flex min-h-11 cursor-pointer items-center justify-between gap-2 rounded-lg py-2 pr-2 transition-all md:min-h-0 ${
+          className={`group relative flex min-h-11 cursor-pointer items-center justify-between gap-2 rounded-lg py-2 pr-2 transition-colors md:min-h-0 ${
             isPrimary
               ? "bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-indigo-500/40"
               : isSecondary

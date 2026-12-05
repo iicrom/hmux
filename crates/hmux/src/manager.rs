@@ -16,8 +16,9 @@ use crate::protocol::{
     InternalAgentSummary, InternalDelegateRequest, InternalDelegateStreamItem,
     InternalWaitSubAgentsRequest, ListHistoricalSessionsResponse, LoadHistoricalSessionRequest,
     PermissionDecisionRequest, ProbeAgentModesResponse, SessionCost, SessionModesSnapshot,
-    SessionOrigin, SessionSnapshot, SubAgentSummary, TabStatus, TestAgentQuotaRequest,
-    TokenUsageBreakdown, WsEnvelope, WsEventType, now_millis,
+    SessionOrigin, SessionSnapshot, SubAgentCompactSummary, SubAgentPendingPermission,
+    SubAgentSummary, TabStatus, TestAgentQuotaRequest, TokenUsageBreakdown, WsEnvelope,
+    WsEventType, now_millis,
 };
 use crate::quota::{QuotaManager, QuotaQueryContext};
 use agent_client_protocol::v1::schema::{
@@ -158,6 +159,8 @@ struct SessionNode {
     context_window: Option<u64>,
     session_cost: Option<SessionCost>,
     token_usage: Option<TokenUsageBreakdown>,
+    prompt_token_usage: Option<TokenUsageBreakdown>,
+    update_token_usage: Option<TokenUsageBreakdown>,
     config_options: Vec<SessionConfigOption>,
     available_commands: Vec<AvailableCommand>,
     last_active_ms: u64,
@@ -167,6 +170,25 @@ struct SessionNode {
 }
 
 impl SessionNode {
+    fn effective_token_usage(&self) -> Option<TokenUsageBreakdown> {
+        if let Some(u) = &self.prompt_token_usage
+            && !u.is_empty()
+        {
+            return Some(u.clone());
+        }
+        if let Some(u) = &self.update_token_usage
+            && !u.is_empty()
+        {
+            return Some(u.clone());
+        }
+        if let Some(u) = &self.token_usage
+            && !u.is_empty()
+        {
+            return Some(u.clone());
+        }
+        None
+    }
+
     fn visible_config_options(&self) -> Vec<SessionConfigOption> {
         if self.depth > 0 {
             let allowed = self
@@ -208,10 +230,115 @@ impl SessionNode {
             context_used: self.context_used,
             context_window: self.context_window,
             session_cost: self.session_cost.clone(),
-            token_usage: self.token_usage.clone(),
+            token_usage: self.effective_token_usage(),
             config_options: self.visible_config_options(),
             available_commands: self.available_commands.clone(),
         }
+    }
+}
+
+const SUB_AGENT_RESPONSE_PREVIEW_MAX_CHARS: usize = 260;
+
+fn truncate_response_preview(response: &str, max_chars: usize) -> (String, usize, bool) {
+    let total_chars = response.chars().count();
+    if total_chars <= max_chars {
+        (response.to_string(), total_chars, false)
+    } else {
+        let mut preview: String = response.chars().take(max_chars).collect();
+        preview.push_str("...");
+        (preview, total_chars, true)
+    }
+}
+
+fn extract_command_preview(raw_input: Option<&Value>) -> Option<String> {
+    let val = raw_input?;
+    let candidate = match val {
+        Value::String(s) => Some(s.trim().to_string()),
+        Value::Object(map) => {
+            let mut found = None;
+            for key in ["command", "cmd", "script", "path", "file_path", "filePath"] {
+                if let Some(v) = map.get(key) {
+                    if let Some(s) = v.as_str() {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            found = Some(trimmed.to_string());
+                            break;
+                        }
+                    } else if let Some(arr) = v.as_array() {
+                        let joined = arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let trimmed = joined.trim();
+                        if !trimmed.is_empty() {
+                            found = Some(trimmed.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+            found.or_else(|| {
+                if map.is_empty() {
+                    None
+                } else {
+                    serde_json::to_string(val).ok()
+                }
+            })
+        }
+        _ => None,
+    }?;
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let count = trimmed.chars().count();
+    if count <= 200 {
+        Some(trimmed.to_string())
+    } else {
+        let mut s: String = trimmed.chars().take(200).collect();
+        s.push_str("...");
+        Some(s)
+    }
+}
+
+fn extract_pending_permission_summary(
+    request_id: &str,
+    req_json: &Value,
+    requested_at: u64,
+) -> SubAgentPendingPermission {
+    let tool_call = req_json
+        .get("toolCall")
+        .or_else(|| req_json.get("tool_call"));
+    let title = tool_call
+        .and_then(|tc| tc.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Tool operation")
+        .to_string();
+    let tool_call_id = tool_call
+        .and_then(|tc| tc.get("toolCallId").or_else(|| tc.get("tool_call_id")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let kind = tool_call
+        .and_then(|tc| tc.get("kind"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let command_preview = extract_command_preview(
+        tool_call.and_then(|tc| tc.get("rawInput").or_else(|| tc.get("raw_input"))),
+    );
+    SubAgentPendingPermission {
+        request_id: request_id.to_string(),
+        title,
+        tool_call_id,
+        kind,
+        command_preview,
+        requested_at,
     }
 }
 
@@ -231,10 +358,16 @@ struct SubAgentRecord {
     process_alive: bool,
     turn_count: u32,
     latest_activity: Option<String>,
+    cancel_requested: bool,
+    pending_permissions: Vec<SubAgentPendingPermission>,
     final_response: String,
     stop_reason: Option<String>,
     error_message: Option<String>,
-    token_usage: Option<TokenUsageBreakdown>,
+    accumulated_prompt_usage: Option<TokenUsageBreakdown>,
+    update_token_usage: Option<TokenUsageBreakdown>,
+    context_used: Option<u64>,
+    context_window: Option<u64>,
+    session_cost: Option<SessionCost>,
     started_at: u64,
     updated_at: u64,
     ended_at: Option<u64>,
@@ -242,6 +375,32 @@ struct SubAgentRecord {
 }
 
 impl SubAgentRecord {
+    fn effective_token_usage(&self) -> Option<TokenUsageBreakdown> {
+        if let Some(u) = &self.accumulated_prompt_usage
+            && !u.is_empty()
+        {
+            return Some(u.clone());
+        }
+        if let Some(u) = &self.update_token_usage
+            && !u.is_empty()
+        {
+            return Some(u.clone());
+        }
+        if let Some(used) = self.context_used
+            && used > 0
+        {
+            return Some(TokenUsageBreakdown {
+                total_tokens: used,
+                input_tokens: 0,
+                output_tokens: 0,
+                thought_tokens: None,
+                cached_read_tokens: None,
+                cached_write_tokens: None,
+            });
+        }
+        None
+    }
+
     fn to_summary(&self) -> SubAgentSummary {
         SubAgentSummary {
             sub_session_id: self.sub_session_id.clone(),
@@ -259,10 +418,51 @@ impl SubAgentRecord {
             can_follow_up: self.process_alive && self.status == TabStatus::Idle,
             turn_count: self.turn_count,
             latest_activity: self.latest_activity.clone(),
+            cancel_requested: self.cancel_requested,
+            pending_permissions: self.pending_permissions.clone(),
             final_response: self.final_response.clone(),
             stop_reason: self.stop_reason.clone(),
             error_message: self.error_message.clone(),
-            token_usage: self.token_usage.clone(),
+            token_usage: self.effective_token_usage(),
+            context_used: self.context_used,
+            context_window: self.context_window,
+            session_cost: self.session_cost.clone(),
+            started_at: self.started_at,
+            updated_at: self.updated_at,
+            ended_at: self.ended_at,
+        }
+    }
+
+    fn to_compact_summary(&self) -> SubAgentCompactSummary {
+        let (response_preview, response_length, response_truncated) =
+            truncate_response_preview(&self.final_response, SUB_AGENT_RESPONSE_PREVIEW_MAX_CHARS);
+        SubAgentCompactSummary {
+            sub_session_id: self.sub_session_id.clone(),
+            parent_tab_id: self.parent_tab_id.clone(),
+            agent_id: self.agent_id.clone(),
+            agent_name: self.agent_name.clone(),
+            title: self.title.clone(),
+            prompt_preview: self.prompt_preview.clone(),
+            sub_agent_mode: self.sub_agent_mode.clone(),
+            applied_session_mode: self.applied_session_mode.clone(),
+            applied_model: self.applied_model.clone(),
+            depth: self.depth,
+            status: self.status,
+            process_alive: self.process_alive,
+            can_follow_up: self.process_alive && self.status == TabStatus::Idle,
+            turn_count: self.turn_count,
+            latest_activity: self.latest_activity.clone(),
+            cancel_requested: self.cancel_requested,
+            pending_permissions: self.pending_permissions.clone(),
+            response_preview,
+            response_length,
+            response_truncated,
+            stop_reason: self.stop_reason.clone(),
+            error_message: self.error_message.clone(),
+            token_usage: self.effective_token_usage(),
+            context_used: self.context_used,
+            context_window: self.context_window,
+            session_cost: self.session_cost.clone(),
             started_at: self.started_at,
             updated_at: self.updated_at,
             ended_at: self.ended_at,
@@ -400,8 +600,19 @@ impl SessionManager {
                 if node.applied_model.is_some() {
                     rec.applied_model = node.applied_model.clone();
                 }
-                if let Some(u) = &node.token_usage {
-                    rec.token_usage = Some(u.clone());
+                if node.context_used.is_some() {
+                    rec.context_used = node.context_used;
+                }
+                if node.context_window.is_some() {
+                    rec.context_window = node.context_window;
+                }
+                if node.session_cost.is_some() {
+                    rec.session_cost = node.session_cost.clone();
+                }
+                if let Some(u) = &node.update_token_usage
+                    && !u.is_empty()
+                {
+                    rec.update_token_usage = Some(u.clone());
                 }
             }
             Some(rec.to_summary())
@@ -487,9 +698,15 @@ impl SessionManager {
                         } else if status != TabStatus::Error {
                             node.error_message = None;
                         }
-                        if let Some(u) = usage {
-                            node.token_usage = Some(u);
+                        if let Some(u) = usage
+                            && !u.is_empty()
+                        {
+                            match &mut node.prompt_token_usage {
+                                Some(acc) => acc.accumulate(&u),
+                                None => node.prompt_token_usage = Some(u),
+                            }
                         }
+                        node.token_usage = node.effective_token_usage();
                         (
                             node.agent_id.clone(),
                             node.parent_tab_id.clone(),
@@ -507,7 +724,7 @@ impl SessionManager {
                             node.collaboration.clone(),
                             node.context_used,
                             node.context_window,
-                            node.token_usage.clone(),
+                            node.effective_token_usage(),
                             node.visible_config_options(),
                             node.available_commands.clone(),
                         )
@@ -552,8 +769,12 @@ impl SessionManager {
                     let mut records = self.sub_agent_records.write().await;
                     if let Some(rec) = records.get_mut(&tab_id) {
                         let mut changed = false;
-                        if let Some(u) = &token_usage {
-                            rec.token_usage = Some(u.clone());
+                        if context_used.is_some() && rec.context_used != context_used {
+                            rec.context_used = context_used;
+                            changed = true;
+                        }
+                        if context_window.is_some() && rec.context_window != context_window {
+                            rec.context_window = context_window;
                             changed = true;
                         }
                         if status == TabStatus::Running && rec.status != TabStatus::Running {
@@ -603,6 +824,12 @@ impl SessionManager {
                                         serde_json::from_value::<SessionCost>(cost_val.clone())
                                 {
                                     node.session_cost = Some(cost);
+                                }
+                                if let Some(parsed_usage) =
+                                    TokenUsageBreakdown::from_json_value(update)
+                                {
+                                    node.update_token_usage = Some(parsed_usage);
+                                    node.token_usage = node.effective_token_usage();
                                 }
                             } else if update_kind.as_deref() == Some("config_option_update")
                                 && let Some(opts_val) = update.get("configOptions")
@@ -738,18 +965,16 @@ impl SessionManager {
                     }
                 };
 
-                let tool_title = req_json
-                    .pointer("/toolCall/title")
-                    .or_else(|| req_json.pointer("/tool_call/title"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Tool operation")
-                    .to_string();
+                let perm_requested_at = now_millis();
+                let perm_summary =
+                    extract_pending_permission_summary(&request_id, &req_json, perm_requested_at);
+                let tool_title = perm_summary.title.clone();
 
                 let mut payload = match req_json {
                     Value::Object(map) => map,
                     _ => serde_json::Map::new(),
                 };
-                payload.insert("request_id".to_string(), Value::String(request_id));
+                payload.insert("request_id".to_string(), Value::String(request_id.clone()));
                 payload.insert(
                     "is_read_only_subagent".to_string(),
                     Value::Bool(is_read_only_subagent),
@@ -776,7 +1001,10 @@ impl SessionManager {
                     if let Some(rec) = records.get_mut(&tab_id) {
                         rec.status = TabStatus::WaitingPermission;
                         rec.latest_activity = Some(format!("waiting permission: {tool_title}"));
-                        rec.updated_at = now_millis();
+                        rec.pending_permissions
+                            .retain(|p| p.request_id != request_id);
+                        rec.pending_permissions.push(perm_summary);
+                        rec.updated_at = perm_requested_at;
                         true
                     } else {
                         false
@@ -1658,6 +1886,8 @@ impl SessionManager {
             context_window: agent.context_window,
             session_cost: None,
             token_usage: None,
+            prompt_token_usage: None,
+            update_token_usage: None,
             config_options: Vec::new(),
             available_commands: Vec::new(),
             last_active_ms: now_millis(),
@@ -2293,10 +2523,16 @@ impl SessionManager {
                 json!({ "status": next_status }),
             ))
             .await;
+        }
 
-            let is_sub = {
-                let mut records = self.sub_agent_records.write().await;
-                if let Some(rec) = records.get_mut(&pending.tab_id) {
+        let is_sub = {
+            let mut records = self.sub_agent_records.write().await;
+            if let Some(rec) = records.get_mut(&pending.tab_id) {
+                let prev_len = rec.pending_permissions.len();
+                rec.pending_permissions
+                    .retain(|p| p.request_id != request_id);
+                let removed = rec.pending_permissions.len() != prev_len;
+                if let Some(next_status) = updated_status {
                     rec.status = next_status;
                     rec.latest_activity = Some(match next_status {
                         TabStatus::WaitingPermission => "waiting permission".to_string(),
@@ -2305,13 +2541,18 @@ impl SessionManager {
                     });
                     rec.updated_at = now_millis();
                     true
+                } else if removed {
+                    rec.updated_at = now_millis();
+                    true
                 } else {
                     false
                 }
-            };
-            if is_sub {
-                self.emit_sub_agent_updated(&pending.tab_id).await;
+            } else {
+                false
             }
+        };
+        if is_sub {
+            self.emit_sub_agent_updated(&pending.tab_id).await;
         }
 
         Ok(())
@@ -2456,6 +2697,24 @@ impl SessionManager {
             out
         };
 
+        let mut affected_sub_tabs = Vec::new();
+        if !cancelled_items.is_empty() {
+            let mut records = self.sub_agent_records.write().await;
+            for (request_id, pending) in &cancelled_items {
+                if let Some(rec) = records.get_mut(&pending.tab_id) {
+                    let prev_len = rec.pending_permissions.len();
+                    rec.pending_permissions
+                        .retain(|p| p.request_id != *request_id);
+                    if rec.pending_permissions.len() != prev_len
+                        && !affected_sub_tabs.contains(&pending.tab_id)
+                    {
+                        rec.updated_at = now_millis();
+                        affected_sub_tabs.push(pending.tab_id.clone());
+                    }
+                }
+            }
+        }
+
         for (request_id, pending) in cancelled_items {
             let _ = pending.tx.send(RequestPermissionOutcome::Cancelled);
             let parent_tab_id = self
@@ -2474,6 +2733,10 @@ impl SessionManager {
                 }),
             ))
             .await;
+        }
+
+        for sub_id in affected_sub_tabs {
+            self.emit_sub_agent_updated(&sub_id).await;
         }
     }
 
@@ -2527,13 +2790,81 @@ impl SessionManager {
         self.cancel_pending_permissions_for_tabs(&subtree).await;
         self.cancel_pending_elicitations_for_tabs(&subtree).await;
 
+        // Transition any sessions that were blocked on permission/elicitation back out of the
+        // waiting state immediately so REST/WS/MCP snapshots reflect the cancellation without lag.
+        let mut status_transitions: Vec<(String, Option<String>, TabStatus)> = Vec::new();
         let cmd_txs: Vec<mpsc::Sender<AgentCommand>> = {
-            let sessions = self.sessions.read().await;
-            subtree
-                .iter()
-                .filter_map(|id| sessions.get(id).and_then(|n| n.cmd_tx.clone()))
-                .collect()
+            let mut sessions = self.sessions.write().await;
+            let mut txs = Vec::new();
+            for id in &subtree {
+                if let Some(node) = sessions.get_mut(id) {
+                    if matches!(
+                        node.status,
+                        TabStatus::WaitingPermission | TabStatus::WaitingElicitation
+                    ) {
+                        let restored = node.pre_wait_status.take().unwrap_or(TabStatus::Running);
+                        node.status = restored;
+                        node.last_active_ms = now_millis();
+                        status_transitions.push((
+                            node.tab_id.clone(),
+                            node.parent_tab_id.clone(),
+                            restored,
+                        ));
+                    }
+                    if let Some(tx) = node.cmd_tx.clone() {
+                        txs.push(tx);
+                    }
+                }
+            }
+            txs
         };
+
+        for (tid, parent_tid, next_status) in status_transitions {
+            self.emit_event(WsEnvelope::new(
+                WsEventType::SessionStatus,
+                tid,
+                parent_tid,
+                json!({ "status": next_status }),
+            ))
+            .await;
+        }
+
+        let updated_sub_ids: Vec<String> = {
+            let mut records = self.sub_agent_records.write().await;
+            let now = now_millis();
+            let mut out = Vec::new();
+            for id in &subtree {
+                if let Some(rec) = records.get_mut(id) {
+                    let mut changed = !rec.pending_permissions.is_empty();
+                    rec.pending_permissions.clear();
+                    if matches!(
+                        rec.status,
+                        TabStatus::Starting
+                            | TabStatus::Running
+                            | TabStatus::WaitingPermission
+                            | TabStatus::WaitingElicitation
+                    ) {
+                        if matches!(
+                            rec.status,
+                            TabStatus::WaitingPermission | TabStatus::WaitingElicitation
+                        ) {
+                            rec.status = TabStatus::Running;
+                        }
+                        rec.cancel_requested = true;
+                        rec.latest_activity = Some("cancelling".to_string());
+                        rec.updated_at = now;
+                        changed = true;
+                    }
+                    if changed {
+                        out.push(id.clone());
+                    }
+                }
+            }
+            out
+        };
+        for id in updated_sub_ids {
+            self.emit_sub_agent_updated(&id).await;
+        }
 
         for tx in cmd_txs {
             let _ = tx.send(AgentCommand::Cancel).await;
@@ -2609,6 +2940,8 @@ impl SessionManager {
                 for id in &subtree {
                     if let Some(rec) = records.get_mut(id) {
                         rec.process_alive = false;
+                        rec.cancel_requested = false;
+                        rec.pending_permissions.clear();
                         rec.updated_at = now;
                         rec.ended_at.get_or_insert(now);
                         if matches!(
@@ -3335,10 +3668,16 @@ impl SessionManager {
                     process_alive: true,
                     turn_count: 0,
                     latest_activity: None,
+                    cancel_requested: false,
+                    pending_permissions: Vec::new(),
                     final_response: String::new(),
                     stop_reason: None,
                     error_message: None,
-                    token_usage: None,
+                    accumulated_prompt_usage: None,
+                    update_token_usage: None,
+                    context_used: None,
+                    context_window: None,
+                    session_cost: None,
                     started_at: now,
                     updated_at: now,
                     ended_at: None,
@@ -3355,6 +3694,8 @@ impl SessionManager {
             rec.process_alive = true;
             rec.turn_count += 1;
             rec.latest_activity = Some("starting turn".to_string());
+            rec.cancel_requested = false;
+            rec.pending_permissions.clear();
             rec.final_response.clear();
             rec.stop_reason = None;
             rec.error_message = None;
@@ -3416,6 +3757,10 @@ impl SessionManager {
 
         tokio::spawn(async move {
             let mut final_response = String::new();
+            let mut turn_update_usage: Option<TokenUsageBreakdown> = None;
+            let mut turn_context_used: Option<u64> = None;
+            let mut turn_context_window: Option<u64> = None;
+            let mut turn_cost: Option<SessionCost> = None;
             let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(5));
             keepalive.tick().await;
             let mut last_activity_emit_ms = 0u64;
@@ -3426,6 +3771,27 @@ impl SessionManager {
                         match maybe_evt {
                             Some(TurnEvent::TextChunk(chunk)) => {
                                 final_response.push_str(&chunk);
+                            }
+                            Some(TurnEvent::UsageUpdate {
+                                context_used,
+                                context_window,
+                                cost,
+                                usage,
+                            }) => {
+                                if let Some(u) = context_used {
+                                    turn_context_used = Some(u);
+                                }
+                                if let Some(w) = context_window {
+                                    turn_context_window = Some(w);
+                                }
+                                if let Some(c) = cost {
+                                    turn_cost = Some(c);
+                                }
+                                if let Some(u) = usage
+                                    && !u.is_empty()
+                                {
+                                    turn_update_usage = Some(u);
+                                }
                             }
                             Some(TurnEvent::Heartbeat(msg)) => {
                                 if let Some(tx) = &opt_stream_tx {
@@ -3463,8 +3829,32 @@ impl SessionManager {
                     }
                     res = &mut reply_rx => {
                         while let Ok(evt) = turn_rx.try_recv() {
-                            if let TurnEvent::TextChunk(chunk) = evt {
-                                final_response.push_str(&chunk);
+                            match evt {
+                                TurnEvent::TextChunk(chunk) => {
+                                    final_response.push_str(&chunk);
+                                }
+                                TurnEvent::UsageUpdate {
+                                    context_used,
+                                    context_window,
+                                    cost,
+                                    usage,
+                                } => {
+                                    if let Some(u) = context_used {
+                                        turn_context_used = Some(u);
+                                    }
+                                    if let Some(w) = context_window {
+                                        turn_context_window = Some(w);
+                                    }
+                                    if let Some(c) = cost {
+                                        turn_cost = Some(c);
+                                    }
+                                    if let Some(u) = usage
+                                        && !u.is_empty()
+                                    {
+                                        turn_update_usage = Some(u);
+                                    }
+                                }
+                                TurnEvent::Heartbeat(_) => {}
                             }
                         }
                         if let Some(key) = &delegate_key {
@@ -3472,53 +3862,135 @@ impl SessionManager {
                         }
 
                         let finish_ms = now_millis();
-                        let (applied_mode_now, applied_model_now, usage_now) = {
+                        let (
+                            applied_mode_now,
+                            applied_model_now,
+                            node_context_used,
+                            node_context_window,
+                            node_cost,
+                            node_update_usage,
+                        ) = {
                             let mut sessions = mgr.sessions.write().await;
                             if let Some(node) = sessions.get_mut(&child_for_task) {
                                 node.last_active_ms = finish_ms;
+                                if let Some(u) = turn_context_used {
+                                    node.context_used = Some(u);
+                                }
+                                if let Some(w) = turn_context_window {
+                                    node.context_window = Some(w);
+                                }
+                                if let Some(c) = &turn_cost {
+                                    node.session_cost = Some(c.clone());
+                                }
+                                if let Some(u) = &turn_update_usage {
+                                    node.update_token_usage = Some(u.clone());
+                                }
                                 (
                                     node.applied_session_mode.clone(),
                                     node.applied_model.clone(),
-                                    node.token_usage.clone(),
+                                    node.context_used,
+                                    node.context_window,
+                                    node.session_cost.clone(),
+                                    node.update_token_usage.clone(),
                                 )
                             } else {
-                                (None, None, None)
+                                (None, None, None, None, None, None)
                             }
                         };
 
+                        let merged_context_used = turn_context_used.or(node_context_used);
+                        let merged_context_window = turn_context_window.or(node_context_window);
+                        let merged_cost = turn_cost.or(node_cost);
+                        let merged_update_usage = turn_update_usage.or(node_update_usage);
+
                         let stream_outcome = match res {
-                            Ok(Ok(stop_reason)) => {
-                                let status_str = match stop_reason {
-                                    agent_client_protocol::v1::schema::StopReason::Cancelled => "cancelled",
-                                    _ => "completed",
-                                };
-                                {
+                            Ok(Ok((stop_reason, prompt_usage))) => {
+                                let (status_str, effective_usage) = {
                                     let mut records = mgr.sub_agent_records.write().await;
                                     if let Some(rec) = records.get_mut(&child_for_task) {
+                                        let was_cancelled = matches!(
+                                            stop_reason,
+                                            agent_client_protocol::v1::schema::StopReason::Cancelled
+                                        ) || rec.cancel_requested;
+                                        let status_str = if was_cancelled {
+                                            "cancelled"
+                                        } else {
+                                            "completed"
+                                        };
                                         rec.status = TabStatus::Idle;
+                                        rec.cancel_requested = false;
+                                        rec.pending_permissions.clear();
                                         rec.final_response = final_response.clone();
                                         rec.stop_reason = Some(status_str.to_string());
                                         rec.error_message = None;
-                                        rec.applied_session_mode = applied_mode_now.clone().or(rec.applied_session_mode.clone());
-                                        rec.applied_model = applied_model_now.clone().or(rec.applied_model.clone());
-                                        if let Some(u) = &usage_now {
-                                            rec.token_usage = Some(u.clone());
+                                        rec.applied_session_mode = applied_mode_now
+                                            .clone()
+                                            .or(rec.applied_session_mode.clone());
+                                        rec.applied_model =
+                                            applied_model_now.clone().or(rec.applied_model.clone());
+                                        if let Some(u) = prompt_usage
+                                            && !u.is_empty()
+                                        {
+                                            match &mut rec.accumulated_prompt_usage {
+                                                Some(acc) => acc.accumulate(&u),
+                                                None => rec.accumulated_prompt_usage = Some(u),
+                                            }
+                                        }
+                                        if let Some(u) = merged_update_usage
+                                            && !u.is_empty()
+                                        {
+                                            rec.update_token_usage = Some(u);
+                                        }
+                                        if let Some(u) = merged_context_used {
+                                            rec.context_used = Some(u);
+                                        }
+                                        if let Some(w) = merged_context_window {
+                                            rec.context_window = Some(w);
+                                        }
+                                        if let Some(c) = merged_cost {
+                                            rec.session_cost = Some(c);
                                         }
                                         rec.latest_activity = Some(status_str.to_string());
                                         rec.updated_at = finish_ms;
                                         rec.ended_at = Some(finish_ms);
                                         rec.settled_unreported = true;
+                                        (status_str.to_string(), rec.effective_token_usage())
+                                    } else {
+                                        let status_str = match stop_reason {
+                                            agent_client_protocol::v1::schema::StopReason::Cancelled => "cancelled",
+                                            _ => "completed",
+                                        };
+                                        (
+                                            status_str.to_string(),
+                                            prompt_usage.or(merged_update_usage),
+                                        )
                                     }
-                                }
-                                Ok((status_str.to_string(), applied_mode_now, applied_model_now, usage_now))
+                                };
+                                Ok((status_str, applied_mode_now, applied_model_now, effective_usage))
                             }
                             Ok(Err(err_msg)) => {
                                 {
                                     let mut records = mgr.sub_agent_records.write().await;
                                     if let Some(rec) = records.get_mut(&child_for_task) {
                                         rec.status = TabStatus::Error;
+                                        rec.cancel_requested = false;
+                                        rec.pending_permissions.clear();
                                         rec.final_response = final_response.clone();
                                         rec.error_message = Some(err_msg.clone());
+                                        if let Some(u) = merged_update_usage
+                                            && !u.is_empty()
+                                        {
+                                            rec.update_token_usage = Some(u);
+                                        }
+                                        if let Some(u) = merged_context_used {
+                                            rec.context_used = Some(u);
+                                        }
+                                        if let Some(w) = merged_context_window {
+                                            rec.context_window = Some(w);
+                                        }
+                                        if let Some(c) = merged_cost {
+                                            rec.session_cost = Some(c);
+                                        }
                                         rec.latest_activity = Some("error".to_string());
                                         rec.updated_at = finish_ms;
                                         rec.ended_at = Some(finish_ms);
@@ -3534,6 +4006,8 @@ impl SessionManager {
                                     if let Some(rec) = records.get_mut(&child_for_task) {
                                         rec.status = TabStatus::Error;
                                         rec.process_alive = false;
+                                        rec.cancel_requested = false;
+                                        rec.pending_permissions.clear();
                                         rec.final_response = final_response.clone();
                                         rec.error_message = Some(msg.clone());
                                         rec.latest_activity = Some("terminated".to_string());
@@ -3808,13 +4282,13 @@ impl SessionManager {
     pub async fn internal_list_sub_sessions(
         &self,
         token: &str,
-    ) -> Result<Vec<SubAgentSummary>, (u16, String)> {
+    ) -> Result<Vec<SubAgentCompactSummary>, (u16, String)> {
         let parent_tab_id = self.authenticate_internal_token(token).await?;
         let records = self.sub_agent_records.read().await;
-        let mut items: Vec<SubAgentSummary> = records
+        let mut items: Vec<SubAgentCompactSummary> = records
             .values()
             .filter(|rec| rec.parent_tab_id == parent_tab_id)
-            .map(SubAgentRecord::to_summary)
+            .map(SubAgentRecord::to_compact_summary)
             .collect();
         items.sort_by_key(|item| item.started_at);
         Ok(items)
@@ -3826,7 +4300,7 @@ impl SessionManager {
         sub_session_id: &str,
     ) -> Result<SubAgentSummary, (u16, String)> {
         let parent_tab_id = self.authenticate_internal_token(token).await?;
-        {
+        let was_active = {
             let records = self.sub_agent_records.read().await;
             let rec = records
                 .get(sub_session_id)
@@ -3837,10 +4311,46 @@ impl SessionManager {
                     "sub_session_id does not belong to caller session".to_string(),
                 ));
             }
-        }
+            matches!(
+                rec.status,
+                TabStatus::Starting
+                    | TabStatus::Running
+                    | TabStatus::WaitingPermission
+                    | TabStatus::WaitingElicitation
+            )
+        };
+
+        let mut watch_rx = self.sub_agent_watch_tx.subscribe();
         if self.sessions.read().await.contains_key(sub_session_id) {
             let _ = self.cancel_session(sub_session_id).await;
         }
+
+        if was_active {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            loop {
+                let settled = {
+                    let records = self.sub_agent_records.read().await;
+                    records.get(sub_session_id).is_none_or(|rec| {
+                        !rec.process_alive
+                            || !matches!(
+                                rec.status,
+                                TabStatus::Starting
+                                    | TabStatus::Running
+                                    | TabStatus::WaitingPermission
+                                    | TabStatus::WaitingElicitation
+                            )
+                    })
+                };
+                if settled {
+                    break;
+                }
+                match tokio::time::timeout_at(deadline, watch_rx.changed()).await {
+                    Ok(Ok(())) => continue,
+                    _ => break,
+                }
+            }
+        }
+
         self.internal_get_sub_agent(token, sub_session_id).await
     }
 
@@ -3848,7 +4358,7 @@ impl SessionManager {
         &self,
         token: &str,
         sub_session_id: &str,
-    ) -> Result<SubAgentSummary, (u16, String)> {
+    ) -> Result<SubAgentCompactSummary, (u16, String)> {
         let parent_tab_id = self.authenticate_internal_token(token).await?;
         {
             let records = self.sub_agent_records.read().await;
@@ -3865,7 +4375,11 @@ impl SessionManager {
         let _ = self
             .close_sub_session_preserving_record(sub_session_id, "closed_by_parent")
             .await;
-        self.internal_get_sub_agent(token, sub_session_id).await
+        let records = self.sub_agent_records.read().await;
+        let rec = records
+            .get(sub_session_id)
+            .ok_or((404, format!("sub_session_id '{sub_session_id}' not found")))?;
+        Ok(rec.to_compact_summary())
     }
 }
 

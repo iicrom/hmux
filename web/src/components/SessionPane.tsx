@@ -48,7 +48,8 @@ import {
 import {
   SlashCommandMenu,
   type SlashMenuEntry,
-  buildSlashEntries,
+  buildSlashCatalog,
+  filterSlashCatalog,
   normalizeCommandName,
   parseSlashQuery,
 } from "./SlashCommandMenu";
@@ -96,9 +97,24 @@ const SessionComposer = memo(
     const heightRafRef = useRef<number | null>(null);
 
     const parsedSlash = useMemo(() => parseSlashQuery(input), [input]);
+    const slashCatalog = useMemo(
+      () =>
+        buildSlashCatalog(
+          session.agent_name,
+          session.available_commands,
+          session.config_options,
+          session.session_modes
+        ),
+      [
+        session.agent_name,
+        session.available_commands,
+        session.config_options,
+        session.session_modes,
+      ]
+    );
     const slashEntries = useMemo(
-      () => (parsedSlash ? buildSlashEntries(session, parsedSlash) : []),
-      [session, parsedSlash]
+      () => (parsedSlash ? filterSlashCatalog(slashCatalog, parsedSlash) : []),
+      [slashCatalog, parsedSlash]
     );
     const slashMenuOpen =
       Boolean(parsedSlash) && !slashDismissed && slashEntries.length > 0;
@@ -538,7 +554,7 @@ const SessionComposer = memo(
         )}
 
         <div
-          className={`relative flex items-end gap-2 rounded-2xl border bg-[var(--bg-input)] px-2.5 py-1.5 shadow-2xs transition-all ${
+          className={`relative flex items-end gap-2 rounded-2xl border bg-[var(--bg-input)] px-2.5 py-1.5 shadow-2xs transition-[border-color,box-shadow] ${
             slashMenuOpen
               ? "border-indigo-500/70 ring-3 ring-indigo-500/15"
               : "border-[var(--border-default)] focus-within:border-[var(--border-accent)] focus-within:ring-3 focus-within:ring-[var(--accent-soft-bg)]"
@@ -576,7 +592,7 @@ const SessionComposer = memo(
                 ? `斜杠命令菜单 (${session.available_commands?.length} 项 Agent 原生命令)`
                 : "打开 / 斜杠命令菜单"
             }
-            className={`group relative inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-xs font-semibold transition-all duration-150 select-none disabled:cursor-not-allowed disabled:opacity-40 ${
+            className={`group relative inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-xs font-semibold transition-[color,background-color,border-color,opacity,transform] duration-150 select-none disabled:cursor-not-allowed disabled:opacity-40 ${
               slashMenuOpen || input.trim().startsWith("/")
                 ? "border-indigo-500/60 bg-gradient-to-b from-indigo-500/20 to-indigo-600/15 text-indigo-600 shadow-[0_1px_6px_-1px_rgba(99,102,241,0.3),inset_0_1px_0_rgba(255,255,255,0.12)] dark:border-indigo-400/50 dark:text-indigo-300"
                 : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] hover:border-indigo-500/45 hover:bg-indigo-500/10 hover:text-indigo-600 active:scale-95 dark:hover:text-indigo-300"
@@ -686,7 +702,7 @@ const SessionComposer = memo(
               type="button"
               onClick={() => void cancelSession(session.tab_id)}
               title="停止当前生成轮次 (session/cancel)"
-              className="group inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-amber-500/50 bg-gradient-to-b from-amber-500/20 to-amber-600/15 px-3.5 text-xs font-semibold text-amber-600 shadow-[0_2px_8px_-2px_rgba(245,158,11,0.25),inset_0_1px_0_rgba(255,255,255,0.1)] transition-all duration-150 select-none hover:border-amber-500/70 hover:from-amber-500/30 hover:to-amber-600/25 active:scale-95 dark:text-amber-300"
+              className="group inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-amber-500/50 bg-gradient-to-b from-amber-500/20 to-amber-600/15 px-3.5 text-xs font-semibold text-amber-600 shadow-[0_2px_8px_-2px_rgba(245,158,11,0.25),inset_0_1px_0_rgba(255,255,255,0.1)] transition-[color,background-color,border-color,transform] duration-150 select-none hover:border-amber-500/70 hover:from-amber-500/30 hover:to-amber-600/25 active:scale-95 dark:text-amber-300"
             >
               <IconStop
                 size={12}
@@ -700,7 +716,7 @@ const SessionComposer = memo(
               disabled={!canSend}
               onClick={() => void handleSend()}
               title={canSend ? "发送指令 (Enter)" : "请输入指令内容后发送"}
-              className={`group inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition-all duration-150 select-none ${
+              className={`group inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition-[color,background-color,border-color,opacity,transform] duration-150 select-none ${
                 canSend
                   ? "border-indigo-500/80 bg-gradient-to-b from-indigo-500 to-indigo-600 text-white shadow-[0_2px_10px_-2px_rgba(79,70,229,0.55),inset_0_1px_0_rgba(255,255,255,0.22)] hover:from-indigo-400 hover:to-indigo-500 hover:shadow-[0_4px_14px_-2px_rgba(79,70,229,0.65)] active:scale-95"
                   : "cursor-not-allowed border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 text-[var(--text-muted)] opacity-75"
@@ -1230,7 +1246,7 @@ export const SessionPane = memo(function SessionPane({
               {contextWindow && (
                 <span className="h-1.5 w-10 overflow-hidden rounded-full bg-[var(--bg-panel)]">
                   <span
-                    className={`block h-full transition-all duration-300 ${contextBarColor}`}
+                    className={`block h-full transition-[width] duration-300 ${contextBarColor}`}
                     style={{ width: `${contextPct ?? 0}%` }}
                   />
                 </span>
@@ -1290,7 +1306,7 @@ export const SessionPane = memo(function SessionPane({
                   </div>
                   <div className="mb-2.5 h-2 w-full overflow-hidden rounded-full bg-[var(--bg-surface)]">
                     <div
-                      className={`h-full transition-all duration-300 ${contextBarColor}`}
+                      className={`h-full transition-[width] duration-300 ${contextBarColor}`}
                       style={{ width: `${contextPct ?? 0}%` }}
                     />
                   </div>
@@ -1410,7 +1426,7 @@ export const SessionPane = memo(function SessionPane({
               return (
                 <div
                   key={child.tab_id}
-                  className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 transition-all ${
+                  className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 transition-colors ${
                     isOpenInOtherPane
                       ? "border-indigo-500/50 bg-indigo-500/15"
                       : "border-[var(--border-default)] bg-[var(--bg-panel)]"
