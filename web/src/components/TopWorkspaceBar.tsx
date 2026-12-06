@@ -11,6 +11,7 @@ import {
 import {
   IconBell,
   IconColumns,
+  IconFileCode,
   IconGauge,
   IconHistory,
   IconKeyboard,
@@ -18,6 +19,7 @@ import {
   IconMonitor,
   IconMoon,
   IconPanelLeft,
+  IconPanelRight,
   IconPlus,
   IconSearch,
   IconShieldAlert,
@@ -45,6 +47,9 @@ interface TopBarSlice {
   runningCount: number;
   totalSessions: number;
   pendingTotal: number;
+  filePreviewMode: HubState["filePreviewMode"];
+  filePreviewOpen: boolean;
+  filePreviewTabCount: number;
 }
 
 const selectTopBar = (s: HubState): TopBarSlice => {
@@ -87,6 +92,9 @@ const selectTopBar = (s: HubState): TopBarSlice => {
     runningCount,
     totalSessions,
     pendingTotal,
+    filePreviewMode: s.filePreviewMode,
+    filePreviewOpen: s.filePreviewOpen,
+    filePreviewTabCount: s.filePreviewTabs.length,
   };
 };
 
@@ -116,6 +124,8 @@ const TopWorkspaceBarInner: React.FC = () => {
     setDrawerOpen,
     setThemeMode,
     setShortcutsHelpOpen,
+    setFilePreviewMode,
+    setFilePreviewOpen,
   } = useHubActions();
 
   const [notifPerm, setNotifPerm] = useState<NotificationPermission | "unsupported">(
@@ -162,6 +172,30 @@ const TopWorkspaceBarInner: React.FC = () => {
       icon: <IconTerminal size={14} />,
       active: bar.drawerOpen,
       onSelect: () => setDrawerOpen(!bar.drawerOpen),
+    },
+    ...(bar.filePreviewTabCount > 0
+      ? [
+          {
+            id: "toggle-file-preview-open",
+            label: bar.filePreviewOpen
+              ? "收起文件预览"
+              : `重新打开文件预览 (${bar.filePreviewTabCount})`,
+            icon: <IconFileCode size={14} />,
+            active: bar.filePreviewOpen,
+            onSelect: () => setFilePreviewOpen(!bar.filePreviewOpen),
+          },
+        ]
+      : []),
+    {
+      id: "file-preview-mode",
+      label:
+        bar.filePreviewMode === "split"
+          ? "文件预览方式：工作台分屏 → 切换弹窗"
+          : "文件预览方式：弹窗 → 切换工作台分屏",
+      icon: <IconPanelRight size={14} />,
+      active: bar.filePreviewMode === "split",
+      onSelect: () =>
+        setFilePreviewMode(bar.filePreviewMode === "split" ? "modal" : "split"),
     },
     {
       id: "quota",
@@ -375,6 +409,31 @@ const TopWorkspaceBarInner: React.FC = () => {
             </button>
           )}
         </div>
+
+        {/* File Preview quick toggle (visible once any preview tab exists) */}
+        {bar.filePreviewTabCount > 0 && (
+          <button
+            type="button"
+            onClick={() => setFilePreviewOpen(!bar.filePreviewOpen)}
+            className={`hmux-btn hmux-btn-md hidden lg:flex ${
+              bar.filePreviewOpen
+                ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
+                : "hmux-btn-secondary"
+            }`}
+            title={
+              bar.filePreviewOpen
+                ? "收起文件预览面板"
+                : `展开文件预览 (${bar.filePreviewTabCount} 个已打开文件)`
+            }
+            aria-label="切换文件预览"
+          >
+            <IconFileCode size={14} />
+            <span className="hidden xl:inline">预览</span>
+            <span className="rounded bg-[var(--bg-panel)] px-1 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
+              {bar.filePreviewTabCount}
+            </span>
+          </button>
+        )}
 
         {/* Log Drawer Toggle */}
         <button

@@ -8,7 +8,8 @@ use crate::net::constant_time_eq;
 use crate::protocol::{
     AgentUpsertRequest, AuthLoginRequest, AuthStatusResponse, CreateSessionRequest,
     ElicitationDecisionRequest, FsBreadcrumb, FsBrowseEntry, FsBrowseResponse, FsMkdirRequest,
-    FsRootShortcut, InternalCancelDelegateRequest, InternalDelegateRequest, InternalDelegateStreamItem,
+    FsPreviewDirEntry, FsPreviewKind, FsPreviewResponse, FsRootShortcut,
+    InternalCancelDelegateRequest, InternalDelegateRequest, InternalDelegateStreamItem,
     InternalWaitSubAgentsRequest, LoadHistoricalSessionRequest, PermissionDecisionRequest,
     ProbeAgentModesRequest, ProjectCheckResponse, SaveProjectCollaborationRequest,
     SendPromptRequest, ServerInfoResponse, SetConfigOptionRequest, SetSessionModePayload,
@@ -27,11 +28,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
+use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::{BroadcastStream, UnboundedReceiverStream};
+use tokio_util::io::ReaderStream;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -93,6 +96,8 @@ pub fn build_router_with_control(
         )
         .route("/api/fs/browse", get(browse_directory))
         .route("/api/fs/mkdir", post(create_directory))
+        .route("/api/fs/preview", get(preview_file))
+        .route("/api/fs/raw", get(raw_file))
         .route("/api/projects/check", get(check_project))
         .route("/api/projects/collaboration", put(save_project_collab))
         .route("/api/sessions", get(list_sessions).post(create_session))
@@ -856,6 +861,668 @@ async fn create_directory(
         StatusCode::CREATED,
         Json(json!({ "path": target })),
     ))
+}
+
+const MAX_PREVIEW_TEXT_BYTES: u64 = 1_048_576;
+const MAX_PREVIEW_DIR_ENTRIES: usize = 500;
+const BINARY_SNIFF_BYTES: usize = 8 * 1024;
+const RAW_CONTENT_SECURITY_POLICY: &str =
+    "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'";
+
+#[derive(Deserialize)]
+struct FsPreviewQuery {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    base_dir: Option<String>,
+    #[serde(default)]
+    show_hidden: bool,
+}
+
+#[derive(Deserialize)]
+struct FsRawQuery {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    base_dir: Option<String>,
+    #[serde(default)]
+    download: bool,
+}
+
+struct FsTarget {
+    path: PathBuf,
+    meta: std::fs::Metadata,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaHint {
+    Text,
+    Markdown,
+    Svg,
+    Image,
+    Pdf,
+    Audio,
+    Video,
+    Binary,
+}
+
+struct FileTypeInfo {
+    mime: &'static str,
+    language: Option<&'static str>,
+    hint: MediaHint,
+}
+
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn strip_file_uri(input: &str) -> Option<String> {
+    if !input.get(..7)?.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let mut rest = &input[7..];
+    if rest
+        .get(..10)
+        .is_some_and(|head| head.eq_ignore_ascii_case("localhost/"))
+    {
+        rest = &rest[9..];
+    }
+    Some(percent_decode_path(rest))
+}
+
+fn normalize_windows_drive(path: String) -> String {
+    #[cfg(windows)]
+    {
+        let bytes = path.as_bytes();
+        if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':'
+        {
+            return path[1..].to_string();
+        }
+    }
+    path
+}
+
+fn expand_home(path: &str) -> PathBuf {
+    if path == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from(path));
+    }
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(path)
+}
+
+fn resolve_path_string(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned = match strip_file_uri(trimmed) {
+        Some(decoded) => normalize_windows_drive(decoded),
+        None => trimmed.to_string(),
+    };
+    Some(expand_home(&cleaned))
+}
+
+async fn resolve_fs_target(
+    raw_path: &str,
+    raw_base: Option<&str>,
+) -> Result<FsTarget, (StatusCode, Json<Value>)> {
+    let Some(mut resolved) = resolve_path_string(raw_path) else {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "A non-empty 'path' query parameter is required",
+        ));
+    };
+
+    if !resolved.is_absolute() {
+        let base = raw_base.and_then(resolve_path_string);
+        match base.filter(|p| p.is_absolute()) {
+            Some(base) => resolved = base.join(resolved),
+            None => {
+                return Err(json_error(
+                    StatusCode::BAD_REQUEST,
+                    "Relative path requires base_dir",
+                ));
+            }
+        }
+    }
+
+    let meta = match tokio::fs::metadata(&resolved).await {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(json_error(
+                StatusCode::NOT_FOUND,
+                format!("Path '{}' does not exist", resolved.display()),
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                format!("Permission denied for '{}'", resolved.display()),
+            ));
+        }
+        Err(err) => {
+            return Err(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to stat '{}': {err}", resolved.display()),
+            ));
+        }
+    };
+
+    if !meta.is_file() && !meta.is_dir() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Special files cannot be previewed",
+        ));
+    }
+
+    let path = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    Ok(FsTarget { path, meta })
+}
+
+fn modified_millis(meta: &std::fs::Metadata) -> Option<u64> {
+    meta.modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as u64)
+}
+
+fn detect_file_type(path: &FsPath) -> FileTypeInfo {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let known: Option<FileTypeInfo> = match file_name.as_str() {
+        "dockerfile" | "containerfile" => Some(FileTypeInfo {
+            mime: "text/x-dockerfile",
+            language: Some("dockerfile"),
+            hint: MediaHint::Text,
+        }),
+        "makefile" | "gnumakefile" | "justfile" => Some(FileTypeInfo {
+            mime: "text/x-makefile",
+            language: Some("makefile"),
+            hint: MediaHint::Text,
+        }),
+        "cmakelists.txt" => Some(FileTypeInfo {
+            mime: "text/plain",
+            language: Some("plaintext"),
+            hint: MediaHint::Text,
+        }),
+        "cargo.toml" | "cargo.lock" => Some(FileTypeInfo {
+            mime: "application/toml",
+            language: Some("toml"),
+            hint: MediaHint::Text,
+        }),
+        ".gitignore" | ".gitattributes" | ".dockerignore" | ".npmrc" | ".editorconfig" => {
+            Some(FileTypeInfo {
+                mime: "text/plain",
+                language: Some("plaintext"),
+                hint: MediaHint::Text,
+            })
+        }
+        _ => None,
+    };
+    if let Some(info) = known {
+        return info;
+    }
+    if file_name == ".env" || file_name.starts_with(".env.") {
+        return FileTypeInfo {
+            mime: "text/plain",
+            language: Some("plaintext"),
+            hint: MediaHint::Text,
+        };
+    }
+
+    let info = |mime, language, hint| FileTypeInfo {
+        mime,
+        language,
+        hint,
+    };
+    match ext.as_str() {
+        "md" | "markdown" | "mdx" => info(
+            "text/markdown",
+            Some("markdown"),
+            MediaHint::Markdown,
+        ),
+        "svg" => info("image/svg+xml", Some("xml"), MediaHint::Svg),
+        "png" => info("image/png", None, MediaHint::Image),
+        "jpg" | "jpeg" => info("image/jpeg", None, MediaHint::Image),
+        "gif" => info("image/gif", None, MediaHint::Image),
+        "webp" => info("image/webp", None, MediaHint::Image),
+        "ico" => info("image/x-icon", None, MediaHint::Image),
+        "bmp" => info("image/bmp", None, MediaHint::Image),
+        "avif" => info("image/avif", None, MediaHint::Image),
+        "pdf" => info("application/pdf", None, MediaHint::Pdf),
+        "mp3" => info("audio/mpeg", None, MediaHint::Audio),
+        "wav" => info("audio/wav", None, MediaHint::Audio),
+        "ogg" => info("audio/ogg", None, MediaHint::Audio),
+        "m4a" => info("audio/mp4", None, MediaHint::Audio),
+        "flac" => info("audio/flac", None, MediaHint::Audio),
+        "aac" => info("audio/aac", None, MediaHint::Audio),
+        "opus" => info("audio/opus", None, MediaHint::Audio),
+        "mp4" => info("video/mp4", None, MediaHint::Video),
+        "webm" => info("video/webm", None, MediaHint::Video),
+        "mov" => info("video/quicktime", None, MediaHint::Video),
+        "m4v" => info("video/x-m4v", None, MediaHint::Video),
+        "ogv" => info("video/ogg", None, MediaHint::Video),
+        "zip" => info("application/zip", None, MediaHint::Binary),
+        "tar" => info("application/x-tar", None, MediaHint::Binary),
+        "gz" | "tgz" => info("application/gzip", None, MediaHint::Binary),
+        "bz2" => info("application/x-bzip2", None, MediaHint::Binary),
+        "xz" => info("application/x-xz", None, MediaHint::Binary),
+        "7z" => info("application/x-7z-compressed", None, MediaHint::Binary),
+        "rar" => info("application/vnd.rar", None, MediaHint::Binary),
+        "wasm" => info("application/wasm", None, MediaHint::Binary),
+        "exe" | "dll" => info(
+            "application/vnd.microsoft.portable-executable",
+            None,
+            MediaHint::Binary,
+        ),
+        "so" | "dylib" => info("application/x-sharedlib", None, MediaHint::Binary),
+        "o" => info("application/x-object", None, MediaHint::Binary),
+        "a" => info("application/x-archive", None, MediaHint::Binary),
+        "bin" => info("application/octet-stream", None, MediaHint::Binary),
+        "dmg" => info("application/x-apple-diskimage", None, MediaHint::Binary),
+        "iso" => info("application/x-iso9660-image", None, MediaHint::Binary),
+        "ttf" => info("font/ttf", None, MediaHint::Binary),
+        "otf" => info("font/otf", None, MediaHint::Binary),
+        "woff" => info("font/woff", None, MediaHint::Binary),
+        "woff2" => info("font/woff2", None, MediaHint::Binary),
+        "sqlite" | "db" => info("application/vnd.sqlite3", None, MediaHint::Binary),
+        "pyc" => info("application/x-python-code", None, MediaHint::Binary),
+        "class" => info("application/java-vm", None, MediaHint::Binary),
+        "jar" => info("application/java-archive", None, MediaHint::Binary),
+        "doc" => info("application/msword", None, MediaHint::Binary),
+        "docx" => info(
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            None,
+            MediaHint::Binary,
+        ),
+        "xls" => info("application/vnd.ms-excel", None, MediaHint::Binary),
+        "xlsx" => info(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            None,
+            MediaHint::Binary,
+        ),
+        "ppt" => info("application/vnd.ms-powerpoint", None, MediaHint::Binary),
+        "pptx" => info(
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            None,
+            MediaHint::Binary,
+        ),
+        "rs" => info("text/x-rust", Some("rust"), MediaHint::Text),
+        "ts" | "mts" | "cts" | "tsx" => {
+            info("text/typescript", Some("typescript"), MediaHint::Text)
+        }
+        "js" | "mjs" | "cjs" | "jsx" => {
+            info("text/javascript", Some("javascript"), MediaHint::Text)
+        }
+        "py" | "pyi" => info("text/x-python", Some("python"), MediaHint::Text),
+        "go" => info("text/x-go", Some("go"), MediaHint::Text),
+        "java" => info("text/x-java", Some("java"), MediaHint::Text),
+        "kt" | "kts" => info("text/x-kotlin", Some("kotlin"), MediaHint::Text),
+        "swift" => info("text/x-swift", Some("swift"), MediaHint::Text),
+        "c" | "h" => info("text/x-c", Some("c"), MediaHint::Text),
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => {
+            info("text/x-c++", Some("cpp"), MediaHint::Text)
+        }
+        "cs" => info("text/x-csharp", Some("csharp"), MediaHint::Text),
+        "rb" => info("text/x-ruby", Some("ruby"), MediaHint::Text),
+        "php" => info("text/x-php", Some("php"), MediaHint::Text),
+        "sh" | "bash" | "zsh" | "fish" | "ksh" => {
+            info("text/x-shellscript", Some("bash"), MediaHint::Text)
+        }
+        "ps1" | "psm1" => info(
+            "application/x-powershell",
+            Some("powershell"),
+            MediaHint::Text,
+        ),
+        "sql" => info("application/sql", Some("sql"), MediaHint::Text),
+        "json" | "jsonc" => info("application/json", Some("json"), MediaHint::Text),
+        "yaml" | "yml" => info("application/yaml", Some("yaml"), MediaHint::Text),
+        "toml" => info("application/toml", Some("toml"), MediaHint::Text),
+        "xml" => info("application/xml", Some("xml"), MediaHint::Text),
+        "html" | "htm" => info("text/html", Some("html"), MediaHint::Text),
+        "css" => info("text/css", Some("css"), MediaHint::Text),
+        "scss" => info("text/x-scss", Some("scss"), MediaHint::Text),
+        "less" => info("text/x-less", Some("less"), MediaHint::Text),
+        "diff" | "patch" => info("text/x-diff", Some("diff"), MediaHint::Text),
+        "ini" | "cfg" | "conf" => info("text/plain", Some("ini"), MediaHint::Text),
+        "lua" => info("text/x-lua", Some("lua"), MediaHint::Text),
+        "zig" => info("text/x-zig", Some("zig"), MediaHint::Text),
+        "graphql" | "gql" => info("application/graphql", Some("graphql"), MediaHint::Text),
+        _ => info("text/plain", Some("plaintext"), MediaHint::Text),
+    }
+}
+
+fn looks_binary(buf: &[u8]) -> bool {
+    let sniff = &buf[..buf.len().min(BINARY_SNIFF_BYTES)];
+    if sniff.is_empty() {
+        return false;
+    }
+    if sniff.contains(&0) {
+        return true;
+    }
+    let non_printable = sniff
+        .iter()
+        .filter(|&&b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b)) || b == 0x7f)
+        .count();
+    (non_printable as f64) / (sniff.len() as f64) > 0.30
+}
+
+fn trim_incomplete_utf8(buf: &mut Vec<u8>) {
+    let len = buf.len();
+    if len == 0 {
+        return;
+    }
+    let mut idx = len - 1;
+    let mut trailing = 0;
+    while idx > 0 && (buf[idx] & 0xC0) == 0x80 {
+        trailing += 1;
+        idx -= 1;
+        if trailing > 3 {
+            return;
+        }
+    }
+    let needed = match buf[idx] {
+        0x00..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => return,
+    };
+    if trailing + 1 < needed {
+        buf.truncate(idx);
+    }
+}
+
+async fn read_file_prefix(
+    path: &FsPath,
+    limit: u64,
+) -> Result<Vec<u8>, (StatusCode, Json<Value>)> {
+    let file = tokio::fs::File::open(path).await.map_err(|err| {
+        json_error(
+            StatusCode::FORBIDDEN,
+            format!("Cannot open '{}': {err}", path.display()),
+        )
+    })?;
+    let mut limited = file.take(limit);
+    let mut buf = Vec::new();
+    limited.read_to_end(&mut buf).await.map_err(|err| {
+        json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to read '{}': {err}", path.display()),
+        )
+    })?;
+    Ok(buf)
+}
+
+fn build_dir_entries(
+    dir: &FsPath,
+    show_hidden: bool,
+) -> Result<(Vec<FsPreviewDirEntry>, bool), (StatusCode, Json<Value>)> {
+    let read_dir = std::fs::read_dir(dir).map_err(|err| {
+        json_error(
+            StatusCode::FORBIDDEN,
+            format!("Cannot read directory '{}': {err}", dir.display()),
+        )
+    })?;
+
+    let mut entries = Vec::new();
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let is_dir = meta.is_dir();
+        entries.push(FsPreviewDirEntry {
+            name,
+            path: entry.path(),
+            is_dir,
+            size: if is_dir { 0 } else { meta.len() },
+            modified_at: modified_millis(&meta),
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    let truncated = entries.len() > MAX_PREVIEW_DIR_ENTRIES;
+    entries.truncate(MAX_PREVIEW_DIR_ENTRIES);
+    Ok((entries, truncated))
+}
+
+async fn preview_file(
+    Query(q): Query<FsPreviewQuery>,
+) -> Result<Json<FsPreviewResponse>, (StatusCode, Json<Value>)> {
+    let target = resolve_fs_target(&q.path, q.base_dir.as_deref()).await?;
+    let path = target.path;
+    let meta = target.meta;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let parent_path = path.parent().map(FsPath::to_path_buf);
+    let modified_at = modified_millis(&meta);
+
+    if meta.is_dir() {
+        let (entries, truncated) = build_dir_entries(&path, q.show_hidden)?;
+        return Ok(Json(FsPreviewResponse {
+            kind: FsPreviewKind::Directory,
+            path,
+            name,
+            parent_path,
+            mime_type: "inode/directory".to_string(),
+            language: None,
+            size: 0,
+            modified_at,
+            is_binary: false,
+            truncated,
+            truncated_bytes: None,
+            line_count: None,
+            text: None,
+            entries: Some(entries),
+        }));
+    }
+
+    let info = detect_file_type(&path);
+    let size = meta.len();
+    let mut response = FsPreviewResponse {
+        kind: FsPreviewKind::Text,
+        path: path.clone(),
+        name,
+        parent_path,
+        mime_type: info.mime.to_string(),
+        language: info.language.map(str::to_string),
+        size,
+        modified_at,
+        is_binary: false,
+        truncated: false,
+        truncated_bytes: None,
+        line_count: None,
+        text: None,
+        entries: None,
+    };
+
+    match info.hint {
+        MediaHint::Svg => {
+            response.kind = FsPreviewKind::Svg;
+            let buf = read_file_prefix(&path, MAX_PREVIEW_TEXT_BYTES).await?;
+            let truncated = size > MAX_PREVIEW_TEXT_BYTES;
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            response.line_count = Some(if text.is_empty() {
+                0
+            } else {
+                text.split('\n').count()
+            });
+            response.truncated = truncated;
+            response.truncated_bytes = if truncated { Some(buf.len() as u64) } else { None };
+            response.text = Some(text);
+        }
+        MediaHint::Image => {
+            response.kind = FsPreviewKind::Image;
+            response.is_binary = true;
+        }
+        MediaHint::Pdf => {
+            response.kind = FsPreviewKind::Pdf;
+            response.is_binary = true;
+        }
+        MediaHint::Audio => {
+            response.kind = FsPreviewKind::Audio;
+            response.is_binary = true;
+        }
+        MediaHint::Video => {
+            response.kind = FsPreviewKind::Video;
+            response.is_binary = true;
+        }
+        MediaHint::Binary => {
+            response.kind = FsPreviewKind::Binary;
+            response.is_binary = true;
+        }
+        MediaHint::Text | MediaHint::Markdown => {
+            let mut buf = read_file_prefix(&path, MAX_PREVIEW_TEXT_BYTES).await?;
+            if looks_binary(&buf) {
+                response.kind = FsPreviewKind::Binary;
+                response.is_binary = true;
+                response.language = None;
+                return Ok(Json(response));
+            }
+            trim_incomplete_utf8(&mut buf);
+            let truncated = size > MAX_PREVIEW_TEXT_BYTES;
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            response.kind = if info.hint == MediaHint::Markdown {
+                FsPreviewKind::Markdown
+            } else {
+                FsPreviewKind::Text
+            };
+            response.line_count = Some(if text.is_empty() {
+                0
+            } else {
+                text.split('\n').count()
+            });
+            response.truncated = truncated;
+            response.truncated_bytes = if truncated { Some(buf.len() as u64) } else { None };
+            response.text = Some(text);
+        }
+    }
+
+    Ok(Json(response))
+}
+
+fn is_active_content_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "text/html"
+            | "application/xhtml+xml"
+            | "image/svg+xml"
+            | "text/xml"
+            | "application/xml"
+            | "text/javascript"
+            | "application/javascript"
+    )
+}
+
+fn sanitize_download_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '"' | '\\' | '/' | '\r' | '\n' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "download".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+async fn raw_file(
+    Query(q): Query<FsRawQuery>,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    let target = resolve_fs_target(&q.path, q.base_dir.as_deref()).await?;
+    if target.meta.is_dir() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Cannot stream a directory as a raw file",
+        ));
+    }
+
+    let info = detect_file_type(&target.path);
+    let file = tokio::fs::File::open(&target.path).await.map_err(|err| {
+        json_error(
+            StatusCode::FORBIDDEN,
+            format!("Cannot open '{}': {err}", target.path.display()),
+        )
+    })?;
+
+    let body = Body::from_stream(ReaderStream::new(file));
+    let mut response = Response::new(body);
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(info.mime));
+    if let Ok(len) = HeaderValue::from_str(&target.meta.len().to_string()) {
+        headers.insert(header::CONTENT_LENGTH, len);
+    }
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+
+    if q.download {
+        let filename = target
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "download".to_string());
+        let sanitized = sanitize_download_name(&filename);
+        if let Ok(value) =
+            HeaderValue::from_str(&format!("attachment; filename=\"{sanitized}\""))
+        {
+            headers.insert(header::CONTENT_DISPOSITION, value);
+        }
+    }
+
+    if is_active_content_mime(info.mime) {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(RAW_CONTENT_SECURITY_POLICY),
+        );
+    }
+
+    Ok(response)
 }
 
 #[derive(Deserialize)]

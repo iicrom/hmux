@@ -1,21 +1,28 @@
-import { memo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { useHubActions, useHubSelector } from "../store/hubStore";
 import type { PermissionOption, PermissionRequestPayload } from "../types/protocol";
-import { IconChevronDown, IconChevronRight, IconShieldAlert } from "./Icons";
+import { extractToolFileTargets, formatRelativePath } from "../utils/fileLinks";
+import { IconChevronDown, IconChevronRight, IconEye, IconFile, IconShieldAlert } from "./Icons";
 
 const EMPTY_PERMISSIONS: PermissionRequestPayload[] = [];
 
 export const PermissionBar = memo(function PermissionBar({ tabId }: { tabId: string }) {
-  const resolvePermission = useHubActions().resolvePermission;
+  const { resolvePermission, openFilePreview } = useHubActions();
   const [submitting, setSubmitting] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const queue = useHubSelector((s) => s.pendingPermissions[tabId] ?? EMPTY_PERMISSIONS);
-  if (queue.length === 0) return null;
-
+  const sessionCwd = useHubSelector((s) => s.sessions[tabId]?.cwd ?? null);
   const current = queue[0];
-  const tc = current.toolCall ?? current.tool_call;
+  const tc = current?.toolCall ?? current?.tool_call;
+  const fileTargets = useMemo(
+    () => extractToolFileTargets(tc, sessionCwd),
+    [tc, sessionCwd]
+  );
+
+  if (!current) return null;
+
   const toolTitle = tc?.title ?? "Agent 请求执行受控操作";
   const toolKind = tc?.kind;
   const rawInput = tc?.rawInput;
@@ -93,6 +100,25 @@ export const PermissionBar = memo(function PermissionBar({ tabId }: { tabId: str
             <div className="mt-0.5 truncate text-xs font-medium text-[var(--text-primary)]">
               {toolTitle}
             </div>
+            {fileTargets.length > 0 && (
+              <div className="mt-1 flex flex-wrap items-center gap-1">
+                {fileTargets.slice(0, 3).map((target, idx) => (
+                  <button
+                    key={`${target.path}-${idx}`}
+                    type="button"
+                    onClick={() => openFilePreview(target)}
+                    title={`审批前预览: ${target.path}${target.line ? `:${target.line}` : ""}`}
+                    className="inline-flex max-w-[18rem] cursor-pointer items-center gap-1 rounded border border-indigo-500/35 bg-[var(--bg-panel)] px-1.5 py-0.5 font-mono text-[10.5px] text-indigo-600 transition-colors hover:border-indigo-500 hover:bg-indigo-500/10 dark:text-indigo-300"
+                  >
+                    <IconEye size={10} className="shrink-0" />
+                    <span className="truncate">
+                      {formatRelativePath(target.path, sessionCwd)}
+                      {target.line ? `:${target.line}` : ""}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
@@ -132,16 +158,22 @@ export const PermissionBar = memo(function PermissionBar({ tabId }: { tabId: str
 
       {showDetails && (
         <div className="mt-2.5 space-y-1.5 border-t border-amber-500/25 pt-2 text-xs">
-          {locations.length > 0 && (
+          {fileTargets.length > 0 && (
             <div className="flex flex-wrap gap-1">
-              {locations.map((loc, idx) => (
-                <span
-                  key={idx}
-                  className="rounded bg-[var(--bg-panel)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]"
+              {fileTargets.map((target, idx) => (
+                <button
+                  key={`${target.path}-${idx}`}
+                  type="button"
+                  onClick={() => openFilePreview(target)}
+                  title={`预览文件: ${target.path}${target.line ? `:${target.line}` : ""}`}
+                  className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-panel)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition-colors hover:border-indigo-500/60 hover:text-indigo-500"
                 >
-                  {loc.path}
-                  {loc.line ? `:${loc.line}` : ""}
-                </span>
+                  <IconFile size={11} className="shrink-0 text-indigo-500" />
+                  <span className="truncate">
+                    {formatRelativePath(target.path, sessionCwd)}
+                    {target.line ? `:${target.line}` : ""}
+                  </span>
+                </button>
               ))}
             </div>
           )}

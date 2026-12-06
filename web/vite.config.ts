@@ -49,6 +49,9 @@ export default defineConfig({
           ) {
             return "markdown";
           }
+          if (/[\\/]node_modules[\\/]highlight\.js[\\/]/.test(id)) {
+            return "highlight";
+          }
           return undefined;
         },
       },

@@ -41,6 +41,7 @@ const QuotaOverviewModal = React.lazy(() =>
 const ShortcutsHelpModal = React.lazy(() =>
   import("./components/ShortcutsHelpModal").then((m) => ({ default: m.ShortcutsHelpModal }))
 );
+const FilePreviewPanel = React.lazy(() => import("./components/FilePreviewPanel"));
 
 interface AppLayoutSlice {
   authStatus: HubState["authStatus"];
@@ -53,8 +54,11 @@ interface AppLayoutSlice {
   agentsModalOpen: boolean;
   quotaModalOpen: boolean;
   sessionCollabModalTabId: string | null;
+  approvalCenterOpen: boolean;
   mobileSidebarOpen: boolean;
   shortcutsHelpOpen: boolean;
+  filePreviewOpen: boolean;
+  filePreviewMode: HubState["filePreviewMode"];
 }
 
 const selectAppLayout = (s: HubState): AppLayoutSlice => ({
@@ -68,8 +72,11 @@ const selectAppLayout = (s: HubState): AppLayoutSlice => ({
   agentsModalOpen: s.agentsModalOpen,
   quotaModalOpen: s.quotaModalOpen,
   sessionCollabModalTabId: s.sessionCollabModalTabId,
+  approvalCenterOpen: s.approvalCenterOpen,
   mobileSidebarOpen: s.mobileSidebarOpen,
   shortcutsHelpOpen: s.shortcutsHelpOpen,
+  filePreviewOpen: s.filePreviewOpen,
+  filePreviewMode: s.filePreviewMode,
 });
 
 const SPLIT_MIN = 0.25;
@@ -130,7 +137,8 @@ export default function App() {
           s.quotaModalOpen ||
           s.sessionCollabModalTabId !== null ||
           s.approvalCenterOpen ||
-          s.mobileSidebarOpen;
+          s.mobileSidebarOpen ||
+          (s.filePreviewOpen && (s.filePreviewMode === "modal" || !viewportRef.current.isSplitCapable));
         if (!otherOverlayOpen) {
           e.preventDefault();
           actions.setShortcutsHelpOpen(!s.shortcutsHelpOpen);
@@ -271,7 +279,13 @@ export default function App() {
 
   // Narrow layouts show one pane at a time and let the switcher flip between
   // them, instead of squeezing two transcripts into ~180px each.
-  const showBothPanes = layout.splitMode && viewport.isSplitCapable;
+  const dockPreviewInSplit =
+    layout.filePreviewOpen &&
+    layout.filePreviewMode === "split" &&
+    viewport.isSplitCapable &&
+    !layout.approvalCenterOpen;
+  const showPreviewModal = layout.filePreviewOpen && !dockPreviewInSplit;
+  const showBothPanes = dockPreviewInSplit || (layout.splitMode && viewport.isSplitCapable);
   const visiblePane = layout.splitMode ? layout.focusedPane : "primary";
 
   return (
@@ -325,13 +339,25 @@ export default function App() {
                   title="拖拽或使用 ←/→ 调节左右分屏比例"
                 />
 
-                {/* Secondary Pane */}
+                {/* Secondary Pane (either docked File Preview or Secondary Session) */}
                 <div
                   ref={secondaryPaneRef}
                   style={{ width: `${(1 - splitRatio) * 100}%` }}
                   className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden"
                 >
-                  <SessionPane tabId={layout.secondaryTabId} pane="secondary" />
+                  {dockPreviewInSplit ? (
+                    <Suspense
+                      fallback={
+                        <div className="flex flex-1 items-center justify-center bg-[var(--bg-panel)] text-xs text-[var(--text-muted)]">
+                          正在加载文件预览…
+                        </div>
+                      }
+                    >
+                      <FilePreviewPanel variant="split" canDock={viewport.isSplitCapable} />
+                    </Suspense>
+                  ) : (
+                    <SessionPane tabId={layout.secondaryTabId} pane="secondary" />
+                  )}
                 </div>
               </>
             ) : (
@@ -371,6 +397,11 @@ export default function App() {
       </Suspense>
       <Suspense fallback={null}>
         {layout.shortcutsHelpOpen && <ShortcutsHelpModal />}
+      </Suspense>
+      <Suspense fallback={null}>
+        {showPreviewModal && (
+          <FilePreviewPanel variant="modal" canDock={viewport.isSplitCapable} />
+        )}
       </Suspense>
     </div>
   );

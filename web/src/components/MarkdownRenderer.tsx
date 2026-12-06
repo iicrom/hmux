@@ -1,10 +1,44 @@
-import React, { createContext, memo, useContext, useState } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
+import React, { createContext, memo, useContext, useMemo, useState } from "react";
+import ReactMarkdown, {
+  defaultUrlTransform,
+  type Components,
+  type UrlTransform,
+} from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { IconCheck, IconCopy } from "./Icons";
+import { useHubActions } from "../store/hubStore";
+import { buildFsRawUrl, parseFileLinkHref, resolveLocalImageSrc } from "../utils/fileLinks";
+import { IconCheck, IconCopy, IconFile } from "./Icons";
 
 const REMARK_PLUGINS = [remarkGfm];
 const PreBlockContext = createContext(false);
+
+/**
+ * Custom `urlTransform` for `react-markdown` that preserves all safe web URLs
+ * (via `defaultUrlTransform`) while also allowing local file links & images:
+ * - `file://...` URIs (which `defaultUrlTransform` strips to `""` by default)
+ * - Relative filenames with `:line` suffixes like `README.md:42`
+ * - Windows drive paths like `C:/path/to/file.ts`
+ * Unsafe schemes (`javascript:`, `vbscript:`, `data:`, etc.) remain blocked.
+ */
+const markdownUrlTransform: UrlTransform = (url) => {
+  const trimmed = url.trim();
+  if (/^file:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^[A-Za-z]:[\\/]/.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^[^:\s]+:\d+(?:-\d+|:\d+)?(?:#.*)?$/.test(trimmed)) {
+    return trimmed;
+  }
+  return defaultUrlTransform(url);
+};
+
+interface MarkdownFileContextValue {
+  baseDir?: string | null;
+}
+
+const MarkdownFileContext = createContext<MarkdownFileContextValue>({});
 
 const CodeBlockWithCopy: React.FC<{
   className?: string;
@@ -72,11 +106,80 @@ const MarkdownTable: Components["table"] = ({ children }) => (
   </div>
 );
 
-const MarkdownAnchor: Components["a"] = ({ href, children }) => (
-  <a href={href} target="_blank" rel="noopener noreferrer">
-    {children}
-  </a>
-);
+const MarkdownAnchor: Components["a"] = ({ href, children, title }) => {
+  const { baseDir } = useContext(MarkdownFileContext);
+  const { openFilePreview } = useHubActions();
+  const fileTarget = useMemo(() => parseFileLinkHref(href, baseDir), [href, baseDir]);
+
+  if (fileTarget) {
+    const lineSuffix = fileTarget.line
+      ? fileTarget.endLine && fileTarget.endLine > fileTarget.line
+        ? `:${fileTarget.line}-${fileTarget.endLine}`
+        : `:${fileTarget.line}`
+      : "";
+    const previewHref = buildFsRawUrl(fileTarget.path, fileTarget.baseDir);
+    return (
+      <a
+        href={previewHref}
+        title={title || `预览文件: ${fileTarget.path}${lineSuffix}`}
+        onClick={(e) => {
+          if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+          e.preventDefault();
+          openFilePreview(fileTarget);
+        }}
+        className="hmux-file-link inline-flex items-baseline gap-1 cursor-pointer"
+      >
+        <IconFile size={12} className="inline shrink-0 self-center opacity-75" />
+        <span>{children}</span>
+      </a>
+    );
+  }
+
+  return (
+    <a href={href} title={title} target="_blank" rel="noopener noreferrer">
+      {children}
+    </a>
+  );
+};
+
+const MarkdownImage: Components["img"] = ({ src, alt, title }) => {
+  const { baseDir } = useContext(MarkdownFileContext);
+  const { openFilePreview } = useHubActions();
+  const { resolvedSrc, target } = useMemo(
+    () => resolveLocalImageSrc(src, baseDir),
+    [src, baseDir]
+  );
+
+  if (!resolvedSrc) return null;
+
+  if (target) {
+    return (
+      <button
+        type="button"
+        onClick={() => openFilePreview(target)}
+        title={title || `点击放大预览: ${target.path}`}
+        className="my-2 block max-w-full cursor-zoom-in overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)]/40 text-left transition-colors hover:border-indigo-500/60"
+      >
+        <img
+          src={resolvedSrc}
+          alt={alt ?? target.label ?? ""}
+          loading="lazy"
+          className="block max-h-96 max-w-full object-contain"
+        />
+      </button>
+    );
+  }
+
+  return (
+    <img
+      src={resolvedSrc}
+      alt={alt ?? ""}
+      title={title}
+      loading="lazy"
+      className="my-2 max-h-96 max-w-full rounded-lg border border-[var(--border-default)] object-contain"
+    />
+  );
+};
 
 /**
  * Module-scoped static component map so ReactMarkdown never sees recreated
@@ -88,17 +191,27 @@ const MARKDOWN_COMPONENTS: Components = {
   code: MarkdownCode,
   table: MarkdownTable,
   a: MarkdownAnchor,
+  img: MarkdownImage,
 };
 
 const MarkdownRenderer = memo(function MarkdownRenderer({
   content,
+  baseDir,
 }: {
   content: string;
+  baseDir?: string | null;
 }) {
+  const fileCtx = useMemo(() => ({ baseDir }), [baseDir]);
   return (
-    <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
-      {content}
-    </ReactMarkdown>
+    <MarkdownFileContext.Provider value={fileCtx}>
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        components={MARKDOWN_COMPONENTS}
+        urlTransform={markdownUrlTransform}
+      >
+        {content}
+      </ReactMarkdown>
+    </MarkdownFileContext.Provider>
   );
 });
 MarkdownRenderer.displayName = "MarkdownRenderer";

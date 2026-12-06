@@ -1,12 +1,20 @@
 import React, { memo, useMemo, useState } from "react";
 import { useHubActions, useHubSelector } from "../store/hubStore";
-import type { SessionSnapshot, ToolCallData } from "../types/protocol";
+import type { FilePreviewTarget, SessionSnapshot, ToolCallData } from "../types/protocol";
+import {
+  extractToolFileTargets,
+  formatRelativePath,
+  getBasename,
+  parseFileLinkHref,
+} from "../utils/fileLinks";
 import {
   IconCheck,
   IconChevronDown,
   IconChevronRight,
   IconColumns,
   IconCopy,
+  IconEye,
+  IconFile,
   IconNetwork,
   IconShieldAlert,
 } from "./Icons";
@@ -43,10 +51,12 @@ function DiffBlock({
   path,
   oldText,
   newText,
+  onPreviewFile,
 }: {
   path: string;
   oldText?: string | null;
   newText: string;
+  onPreviewFile?: () => void;
 }) {
   const [viewMode, setViewMode] = useState<"unified" | "split">("unified");
   const oldLines = useMemo(() => (oldText ? oldText.split("\n") : []), [oldText]);
@@ -56,7 +66,21 @@ function DiffBlock({
     <div className="@container mt-2 overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] text-xs font-mono">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5">
         <div className="flex min-w-0 items-center gap-2">
-          <span className="truncate font-semibold text-[var(--text-primary)]">{path}</span>
+          {onPreviewFile ? (
+            <button
+              type="button"
+              onClick={onPreviewFile}
+              title={`预览完整文件: ${path}`}
+              className="inline-flex min-w-0 items-center gap-1.5 truncate font-semibold text-[var(--text-primary)] transition-colors hover:text-indigo-500"
+            >
+              <IconFile size={12} className="shrink-0 text-indigo-500" />
+              <span className="truncate underline decoration-indigo-500/40 underline-offset-2 hover:decoration-indigo-500">
+                {path}
+              </span>
+            </button>
+          ) : (
+            <span className="truncate font-semibold text-[var(--text-primary)]">{path}</span>
+          )}
           <span className="rounded bg-emerald-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
             +{newLines.length}
           </span>
@@ -68,6 +92,17 @@ function DiffBlock({
         </div>
 
         <div className="flex items-center gap-1.5 font-sans">
+          {onPreviewFile && (
+            <button
+              type="button"
+              onClick={onPreviewFile}
+              className="inline-flex items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-panel)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] transition-colors hover:border-indigo-500/50 hover:bg-indigo-500/10 hover:text-indigo-500"
+              title="预览完整文件内容"
+            >
+              <IconEye size={11} />
+              <span>预览文件</span>
+            </button>
+          )}
           <div className="flex rounded border border-[var(--border-default)] bg-[var(--bg-panel)] p-0.5 text-[10px]">
             <button
               type="button"
@@ -277,15 +312,26 @@ BoundedPreBlock.displayName = "BoundedPreBlock";
 export const ToolCard = memo(function ToolCard({
   tool,
   sessionTabId,
+  sessionCwd,
 }: {
   tool: ToolCallData;
   sessionTabId?: string;
+  sessionCwd?: string | null;
 }) {
-  const { selectTab, openInSplit, setApprovalCenterOpen } = useHubActions();
+  const { selectTab, openInSplit, setApprovalCenterOpen, openFilePreview } = useHubActions();
   const [expanded, setExpanded] = useState(false);
 
   // Static parse depends only on `tool` — no store reads.
   const delegation = useMemo(() => parseDelegationStatic(tool), [tool]);
+  const fileTargets = useMemo(
+    () => extractToolFileTargets(tool, sessionCwd),
+    [tool, sessionCwd]
+  );
+  const primaryFile = fileTargets[0] ?? null;
+
+  const handlePreviewTarget = (target: FilePreviewTarget) => {
+    openFilePreview(target);
+  };
 
   // Resolve which child session (if any) this delegation maps to. Returns a
   // primitive id so the selector only re-renders when the mapping changes.
@@ -369,23 +415,23 @@ export const ToolCard = memo(function ToolCard({
       }`}
     >
       {/* Header Row */}
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-[var(--bg-surface)]"
-      >
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="text-[var(--text-muted)]">
+      <div className="flex w-full items-center justify-between gap-2 px-3.5 py-2 transition-colors hover:bg-[var(--bg-surface)]">
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 py-0.5 text-left"
+        >
+          <span className="shrink-0 text-[var(--text-muted)]">
             {expanded ? <IconChevronDown size={14} /> : <IconChevronRight size={14} />}
           </span>
 
           {delegation.isDelegation ? (
-            <span className="inline-flex items-center gap-1 rounded-md bg-indigo-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-indigo-600 dark:text-indigo-300">
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-indigo-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-indigo-600 dark:text-indigo-300">
               <IconNetwork size={12} />
               <span>MCP · delegate_task</span>
             </span>
           ) : (
-            <span className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+            <span className="shrink-0 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
               {tool.kind ?? "tool"}
             </span>
           )}
@@ -393,16 +439,41 @@ export const ToolCard = memo(function ToolCard({
           <span className="truncate font-medium text-[var(--text-primary)]">{tool.title}</span>
 
           {hasDiff && (
-            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-600 dark:text-amber-300">
+            <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-600 dark:text-amber-300">
               DIFF
             </span>
           )}
-        </div>
+        </button>
 
-        <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${statusColor}`}>
-          {tool.status ?? "pending"}
-        </span>
-      </button>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {primaryFile && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                handlePreviewTarget(primaryFile);
+              }}
+              title={`预览文件: ${primaryFile.path}${primaryFile.line ? `:${primaryFile.line}` : ""}`}
+              className="inline-flex max-w-[14rem] cursor-pointer items-center gap-1 rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 font-mono text-[11px] font-medium text-indigo-600 transition-colors hover:border-indigo-500/60 hover:bg-indigo-500/20 dark:text-indigo-300"
+            >
+              <IconEye size={11} className="shrink-0" />
+              <span className="truncate">
+                {primaryFile.label || getBasename(primaryFile.path)}
+                {primaryFile.line ? `:${primaryFile.line}` : ""}
+              </span>
+              {fileTargets.length > 1 && (
+                <span className="shrink-0 rounded bg-indigo-500/20 px-1 text-[9.5px]">
+                  +{fileTargets.length - 1}
+                </span>
+              )}
+            </button>
+          )}
+
+          <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${statusColor}`}>
+            {tool.status ?? "pending"}
+          </span>
+        </div>
+      </div>
 
       {/* Embedded Sub-Agent Collaboration Card if this is a delegation tool call */}
       {delegation.isDelegation && (
@@ -474,33 +545,104 @@ export const ToolCard = memo(function ToolCard({
       {/* Expanded Details or Diff Content */}
       {(expanded || hasDiff) && (
         <div className="space-y-2.5 border-t border-[var(--border-subtle)] bg-[var(--bg-panel-alt)] px-3.5 py-2.5 text-xs text-[var(--text-secondary)]">
-          {tool.locations && tool.locations.length > 0 && (
+          {fileTargets.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
-              {tool.locations.map((loc, idx) => (
-                <span
-                  key={idx}
-                  className="rounded border border-[var(--border-default)] bg-[var(--bg-panel)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]"
-                >
-                  {loc.path}
-                  {loc.line ? `:${loc.line}` : ""}
-                </span>
-              ))}
+              {fileTargets.map((target, idx) => {
+                const displayPath = formatRelativePath(target.path, sessionCwd);
+                const lineText = target.line
+                  ? target.endLine && target.endLine > target.line
+                    ? `:${target.line}-${target.endLine}`
+                    : `:${target.line}`
+                  : "";
+                return (
+                  <button
+                    key={`${target.path}-${target.line ?? ""}-${idx}`}
+                    type="button"
+                    onClick={() => handlePreviewTarget(target)}
+                    title={`点击预览: ${target.path}${lineText}`}
+                    className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-panel)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition-colors hover:border-indigo-500/60 hover:bg-indigo-500/10 hover:text-indigo-600 dark:hover:text-indigo-300"
+                  >
+                    <IconFile size={11} className="shrink-0 text-indigo-500" />
+                    <span className="truncate">
+                      {displayPath}
+                      {lineText}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           )}
 
           {(tool.content ?? []).map((item, idx) => {
             if (item.type === "diff") {
+              const diffPath = String(item.path ?? "");
               return (
                 <DiffBlock
                   key={idx}
-                  path={String(item.path ?? "")}
+                  path={diffPath}
                   oldText={item.oldText as string | null | undefined}
                   newText={String(item.newText ?? "")}
+                  onPreviewFile={
+                    diffPath
+                      ? () =>
+                          handlePreviewTarget({
+                            path: diffPath,
+                            baseDir: sessionCwd ?? null,
+                            label: getBasename(diffPath),
+                          })
+                      : undefined
+                  }
                 />
               );
             }
             if (item.type === "content" && item.content && typeof item.content === "object") {
-              const block = item.content as { text?: string };
+              const block = item.content as {
+                type?: string;
+                text?: string;
+                data?: string;
+                mimeType?: string;
+                uri?: string;
+                name?: string;
+              };
+              if (block.type === "image" && block.data && expanded) {
+                const mime = block.mimeType || "image/png";
+                return (
+                  <div key={idx} className="space-y-1">
+                    <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                      Image Output ({mime})
+                    </span>
+                    <div className="overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] p-2">
+                      <img
+                        src={`data:${mime};base64,${block.data}`}
+                        alt={block.name || "tool image output"}
+                        className="max-h-72 max-w-full rounded object-contain"
+                      />
+                    </div>
+                  </div>
+                );
+              }
+              if (block.uri && expanded) {
+                const parsed = parseFileLinkHref(block.uri, sessionCwd);
+                if (parsed) {
+                  return (
+                    <div key={idx} className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handlePreviewTarget({
+                            ...parsed,
+                            label: block.name || parsed.label,
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-md border border-indigo-500/35 bg-indigo-500/10 px-2.5 py-1 font-mono text-[11px] font-medium text-indigo-600 transition-colors hover:bg-indigo-500/20 dark:text-indigo-300"
+                      >
+                        <IconEye size={12} />
+                        <span>预览资源: {block.name || parsed.path}</span>
+                      </button>
+                    </div>
+                  );
+                }
+              }
               if (block.text && expanded) {
                 return (
                   <div key={idx} className="space-y-1">

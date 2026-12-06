@@ -5535,3 +5535,423 @@ async fn mcp_sub_agent_pending_permission_cancel_compact_and_token_usage() {
     manager.shutdown_all().await;
     server_handle.abort();
 }
+
+async fn spawn_fs_preview_server(
+    auth_token: Option<&str>,
+) -> (
+    String,
+    Arc<SessionManager>,
+    tokio::task::JoinHandle<()>,
+) {
+    use hmux::server::{ServerControl, build_router_with_control};
+    use tokio::sync::Notify;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let cfg = HubConfig {
+        bind: "127.0.0.1:0".to_string(),
+        auth_token: auth_token.map(str::to_string),
+        agents: vec![],
+    };
+    let manager = SessionManager::new(cfg, format!("{base_url}/internal/mcp"));
+    let control = ServerControl {
+        bind_addr: format!("127.0.0.1:{}", addr.port()),
+        lan_urls: vec![],
+        auth_token: auth_token.map(str::to_string),
+        started_at: hmux::protocol::now_millis(),
+        control_token: None,
+        shutdown_notify: Arc::new(Notify::new()),
+    };
+    let app = build_router_with_control(manager.clone(), None, control);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (base_url, manager, handle)
+}
+
+async fn fetch_preview(
+    client: &reqwest::Client,
+    base_url: &str,
+    params: &[(&str, &str)],
+) -> reqwest::Response {
+    client
+        .get(format!("{base_url}/api/fs/preview"))
+        .query(params)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn e2e_fs_preview_text_markdown_media_and_error_paths() {
+    use hmux::protocol::{FsPreviewKind, FsPreviewResponse};
+
+    let temp = TempDir::new().unwrap();
+    let (base_url, manager, server_handle) = spawn_fs_preview_server(None).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let text_content = "line one\nline two\n";
+    let notes = temp.path().join("notes.txt");
+    std::fs::write(&notes, text_content).unwrap();
+    let markdown = temp.path().join("README.md");
+    std::fs::write(&markdown, "# Title\n\nbody\n").unwrap();
+    let big = temp.path().join("big.log");
+    std::fs::write(&big, "x".repeat(1_048_576 + 64)).unwrap();
+    let sniffed = temp.path().join("mystery.dat");
+    std::fs::write(&sniffed, b"hello\x00world").unwrap();
+    let png = temp.path().join("pixel.png");
+    std::fs::write(&png, [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]).unwrap();
+    let svg = temp.path().join("icon.svg");
+    std::fs::write(&svg, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").unwrap();
+    let spaced = temp.path().join("with space.txt");
+    std::fs::write(&spaced, "spaced").unwrap();
+
+    // Absolute text path.
+    let resp = fetch_preview(
+        &client,
+        &base_url,
+        &[("path", notes.to_str().unwrap())],
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: FsPreviewResponse = resp.json().await.unwrap();
+    assert_eq!(body.kind, FsPreviewKind::Text);
+    assert_eq!(body.mime_type, "text/plain");
+    assert_eq!(body.language.as_deref(), Some("plaintext"));
+    assert_eq!(body.text.as_deref(), Some(text_content));
+    assert_eq!(body.line_count, Some(3));
+    assert_eq!(body.size, text_content.len() as u64);
+    assert!(!body.is_binary);
+    assert!(!body.truncated);
+    assert_eq!(body.name, "notes.txt");
+
+    // Markdown file.
+    let resp = fetch_preview(&client, &base_url, &[("path", markdown.to_str().unwrap())]).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: FsPreviewResponse = resp.json().await.unwrap();
+    assert_eq!(body.kind, FsPreviewKind::Markdown);
+    assert_eq!(body.mime_type, "text/markdown");
+    assert_eq!(body.language.as_deref(), Some("markdown"));
+
+    // Relative path resolved through base_dir.
+    let base = temp.path().to_str().unwrap().to_string();
+    let resp = fetch_preview(
+        &client,
+        &base_url,
+        &[("path", "notes.txt"), ("base_dir", base.as_str())],
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: FsPreviewResponse = resp.json().await.unwrap();
+    assert_eq!(body.text.as_deref(), Some(text_content));
+
+    // base_dir supplied as a file:// URI.
+    let base_uri = format!("file://{base}");
+    let resp = fetch_preview(
+        &client,
+        &base_url,
+        &[("path", "notes.txt"), ("base_dir", base_uri.as_str())],
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    // file:// URI (with and without localhost authority).
+    let file_uri = format!("file://{}", notes.display());
+    let resp = fetch_preview(&client, &base_url, &[("path", file_uri.as_str())]).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: FsPreviewResponse = resp.json().await.unwrap();
+    assert_eq!(body.text.as_deref(), Some(text_content));
+
+    let localhost_uri = format!("file://localhost{}", notes.display());
+    let resp = fetch_preview(&client, &base_url, &[("path", localhost_uri.as_str())]).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    // Percent-encoded spaces inside a file:// URI.
+    let encoded = format!("file://{}", spaced.display()).replace(' ', "%20");
+    let resp = fetch_preview(&client, &base_url, &[("path", encoded.as_str())]).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: FsPreviewResponse = resp.json().await.unwrap();
+    assert_eq!(body.text.as_deref(), Some("spaced"));
+
+    // Large text file truncation.
+    let resp = fetch_preview(&client, &base_url, &[("path", big.to_str().unwrap())]).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: FsPreviewResponse = resp.json().await.unwrap();
+    assert_eq!(body.kind, FsPreviewKind::Text);
+    assert!(body.truncated);
+    assert_eq!(body.truncated_bytes, Some(1_048_576));
+    assert_eq!(body.text.as_deref().unwrap().len(), 1_048_576);
+
+    // Binary sniffing (NUL byte in an unknown extension).
+    let resp = fetch_preview(&client, &base_url, &[("path", sniffed.to_str().unwrap())]).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: FsPreviewResponse = resp.json().await.unwrap();
+    assert_eq!(body.kind, FsPreviewKind::Binary);
+    assert!(body.is_binary);
+    assert!(body.text.is_none());
+
+    // Image preview.
+    let resp = fetch_preview(&client, &base_url, &[("path", png.to_str().unwrap())]).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: FsPreviewResponse = resp.json().await.unwrap();
+    assert_eq!(body.kind, FsPreviewKind::Image);
+    assert_eq!(body.mime_type, "image/png");
+    assert!(body.is_binary);
+    assert!(body.text.is_none());
+
+    // SVG preview keeps source text for safe <img> rendering + source toggle.
+    let resp = fetch_preview(&client, &base_url, &[("path", svg.to_str().unwrap())]).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: FsPreviewResponse = resp.json().await.unwrap();
+    assert_eq!(body.kind, FsPreviewKind::Svg);
+    assert_eq!(body.mime_type, "image/svg+xml");
+    assert_eq!(body.language.as_deref(), Some("xml"));
+    assert!(!body.is_binary);
+    assert!(body.text.as_deref().unwrap().contains("<svg"));
+
+    // Missing path -> 404.
+    let missing = temp.path().join("nope.txt");
+    let resp = fetch_preview(&client, &base_url, &[("path", missing.to_str().unwrap())]).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Relative path without base_dir -> 400.
+    let resp = fetch_preview(&client, &base_url, &[("path", "notes.txt")]).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"], "Relative path requires base_dir");
+
+    // Empty path -> 400.
+    let resp = fetch_preview(&client, &base_url, &[("path", "")]).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Special files (e.g. FIFOs) are not previewable.
+    #[cfg(unix)]
+    {
+        let fifo = temp.path().join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let resp =
+            fetch_preview(&client, &base_url, &[("path", fifo.to_str().unwrap())]).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"], "Special files cannot be previewed");
+    }
+
+    manager.shutdown_all().await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn e2e_fs_preview_directory_entries_sorting_and_hidden_toggle() {
+    use hmux::protocol::{FsPreviewKind, FsPreviewResponse};
+
+    let temp = TempDir::new().unwrap();
+    let (base_url, manager, server_handle) = spawn_fs_preview_server(None).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    std::fs::create_dir_all(temp.path().join("adir")).unwrap();
+    std::fs::create_dir_all(temp.path().join("zdir")).unwrap();
+    std::fs::create_dir_all(temp.path().join(".hidden_dir")).unwrap();
+    std::fs::write(temp.path().join("A.txt"), "a").unwrap();
+    std::fs::write(temp.path().join("b.txt"), "b").unwrap();
+    std::fs::write(temp.path().join(".secret"), "s").unwrap();
+
+    let resp = fetch_preview(&client, &base_url, &[("path", temp.path().to_str().unwrap())]).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: FsPreviewResponse = resp.json().await.unwrap();
+    assert_eq!(body.kind, FsPreviewKind::Directory);
+    assert_eq!(body.mime_type, "inode/directory");
+    assert_eq!(body.size, 0);
+    assert!(!body.is_binary);
+    assert!(!body.truncated);
+    assert!(body.text.is_none());
+    assert!(body.line_count.is_none());
+    let entries = body.entries.unwrap();
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["adir", "zdir", "A.txt", "b.txt"]);
+    assert!(entries[0].is_dir && entries[1].is_dir);
+    assert!(!entries[2].is_dir && !entries[3].is_dir);
+
+    let resp = fetch_preview(
+        &client,
+        &base_url,
+        &[("path", temp.path().to_str().unwrap()), ("show_hidden", "true")],
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: FsPreviewResponse = resp.json().await.unwrap();
+    let entries = body.entries.unwrap();
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![".hidden_dir", "adir", "zdir", ".secret", "A.txt", "b.txt"]
+    );
+
+    manager.shutdown_all().await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn e2e_fs_raw_streaming_headers_and_safety() {
+    let temp = TempDir::new().unwrap();
+    let (base_url, manager, server_handle) = spawn_fs_preview_server(None).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let raw_content = "raw file body\n";
+    let notes = temp.path().join("notes.txt");
+    std::fs::write(&notes, raw_content).unwrap();
+    let html = temp.path().join("page.html");
+    std::fs::write(&html, "<html><script>alert(1)</script></html>").unwrap();
+    let svg = temp.path().join("icon.svg");
+    std::fs::write(&svg, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").unwrap();
+
+    // Stream regular file bytes with hardened headers.
+    let resp = client
+        .get(format!("{base_url}/api/fs/raw"))
+        .query(&[("path", notes.to_str().unwrap())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/plain")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+    let expected_len = raw_content.len().to_string();
+    assert_eq!(
+        resp.headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some(expected_len.as_str())
+    );
+    assert!(resp.headers().get("content-security-policy").is_none());
+    let bytes = resp.bytes().await.unwrap();
+    assert_eq!(&bytes[..], raw_content.as_bytes());
+
+    // download=true sets an attachment disposition.
+    let resp = client
+        .get(format!("{base_url}/api/fs/raw"))
+        .query(&[("path", notes.to_str().unwrap()), ("download", "true")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok()),
+        Some("attachment; filename=\"notes.txt\"")
+    );
+
+    // Active HTML content is sandboxed so scripts can never execute.
+    let resp = client
+        .get(format!("{base_url}/api/fs/raw"))
+        .query(&[("path", html.to_str().unwrap())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/html")
+    );
+    let csp = resp
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
+    assert!(csp.contains("sandbox"));
+    assert!(csp.contains("default-src 'none'"));
+
+    // SVG raw responses are sandboxed too.
+    let resp = client
+        .get(format!("{base_url}/api/fs/raw"))
+        .query(&[("path", svg.to_str().unwrap())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/svg+xml")
+    );
+    assert!(
+        resp.headers()
+            .get("content-security-policy")
+            .is_some()
+    );
+
+    // Directories cannot be streamed.
+    let resp = client
+        .get(format!("{base_url}/api/fs/raw"))
+        .query(&[("path", temp.path().to_str().unwrap())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    manager.shutdown_all().await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn e2e_fs_preview_and_raw_require_auth() {
+    let temp = TempDir::new().unwrap();
+    let notes = temp.path().join("notes.txt");
+    std::fs::write(&notes, "protected\n").unwrap();
+
+    let (base_url, manager, server_handle) = spawn_fs_preview_server(Some("fs-secret")).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    for endpoint in ["/api/fs/preview", "/api/fs/raw"] {
+        let resp = client
+            .get(format!("{base_url}{endpoint}"))
+            .query(&[("path", notes.to_str().unwrap())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "endpoint {endpoint}"
+        );
+
+        let resp = client
+            .get(format!("{base_url}{endpoint}"))
+            .query(&[("path", notes.to_str().unwrap())])
+            .header("Authorization", "Bearer fs-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "endpoint {endpoint}"
+        );
+    }
+
+    manager.shutdown_all().await;
+    server_handle.abort();
+}

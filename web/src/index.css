@@ -748,3 +748,111 @@ html.dark {
   content-visibility: auto;
   contain-intrinsic-size: auto 24px;
 }
+
+/* File preview: subtle checkerboard for transparent PNG / SVG */
+.hmux-checkerboard {
+  background-color: var(--bg-panel-alt);
+  background-image:
+    linear-gradient(45deg, var(--border-subtle) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--border-subtle) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--border-subtle) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--border-subtle) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+/* Highlight.js theme tokens (light & dark adaptive) */
+.hmux-code-preview .hljs-comment,
+.hmux-code-preview .hljs-quote {
+  color: #64748b;
+  font-style: italic;
+}
+.hmux-code-preview .hljs-keyword,
+.hmux-code-preview .hljs-selector-tag,
+.hmux-code-preview .hljs-subst,
+.hmux-code-preview .hljs-meta-keyword {
+  color: #7c3aed;
+}
+.hmux-code-preview .hljs-string,
+.hmux-code-preview .hljs-doctag,
+.hmux-code-preview .hljs-regexp {
+  color: #059669;
+}
+.hmux-code-preview .hljs-number,
+.hmux-code-preview .hljs-literal,
+.hmux-code-preview .hljs-variable,
+.hmux-code-preview .hljs-template-variable,
+.hmux-code-preview .hljs-attr {
+  color: #d97706;
+}
+.hmux-code-preview .hljs-title,
+.hmux-code-preview .hljs-section,
+.hmux-code-preview .hljs-selector-id,
+.hmux-code-preview .hljs-function {
+  color: #2563eb;
+}
+.hmux-code-preview .hljs-type,
+.hmux-code-preview .hljs-class .hljs-title,
+.hmux-code-preview .hljs-built_in,
+.hmux-code-preview .hljs-builtin-name {
+  color: #0284c7;
+}
+.hmux-code-preview .hljs-tag,
+.hmux-code-preview .hljs-name,
+.hmux-code-preview .hljs-attribute {
+  color: #dc2626;
+}
+.hmux-code-preview .hljs-addition {
+  color: #059669;
+  background-color: var(--diff-add-bg);
+}
+.hmux-code-preview .hljs-deletion {
+  color: #e11d48;
+  background-color: var(--diff-del-bg);
+}
+
+html.dark .hmux-code-preview .hljs-comment,
+html.dark .hmux-code-preview .hljs-quote {
+  color: #64748b;
+}
+html.dark .hmux-code-preview .hljs-keyword,
+html.dark .hmux-code-preview .hljs-selector-tag,
+html.dark .hmux-code-preview .hljs-subst,
+html.dark .hmux-code-preview .hljs-meta-keyword {
+  color: #c084fc;
+}
+html.dark .hmux-code-preview .hljs-string,
+html.dark .hmux-code-preview .hljs-doctag,
+html.dark .hmux-code-preview .hljs-regexp {
+  color: #34d399;
+}
+html.dark .hmux-code-preview .hljs-number,
+html.dark .hmux-code-preview .hljs-literal,
+html.dark .hmux-code-preview .hljs-variable,
+html.dark .hmux-code-preview .hljs-template-variable,
+html.dark .hmux-code-preview .hljs-attr {
+  color: #fbbf24;
+}
+html.dark .hmux-code-preview .hljs-title,
+html.dark .hmux-code-preview .hljs-section,
+html.dark .hmux-code-preview .hljs-selector-id,
+html.dark .hmux-code-preview .hljs-function {
+  color: #60a5fa;
+}
+html.dark .hmux-code-preview .hljs-type,
+html.dark .hmux-code-preview .hljs-class .hljs-title,
+html.dark .hmux-code-preview .hljs-built_in,
+html.dark .hmux-code-preview .hljs-builtin-name {
+  color: #38bdf8;
+}
+html.dark .hmux-code-preview .hljs-tag,
+html.dark .hmux-code-preview .hljs-name,
+html.dark .hmux-code-preview .hljs-attribute {
+  color: #f87171;
+}
+html.dark .hmux-code-preview .hljs-addition {
+  color: #6ee7b7;
+}
+html.dark .hmux-code-preview .hljs-deletion {
+  color: #fda4af;
+}

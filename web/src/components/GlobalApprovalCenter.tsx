@@ -12,8 +12,9 @@ import type {
   PermissionOption,
 } from "../types/protocol";
 import { ElicitationRequestCard } from "./ElicitationBar";
-import { IconCheck, IconColumns, IconShieldAlert } from "./Icons";
+import { IconCheck, IconColumns, IconEye, IconShieldAlert } from "./Icons";
 import { Modal } from "./Modal";
+import { extractToolFileTargets, formatRelativePath } from "../utils/fileLinks";
 
 const EMPTY_PENDING: PendingPermissionItem[] = [];
 const EMPTY_ELICITS: PendingElicitationItem[] = [];
@@ -38,7 +39,7 @@ const GlobalApprovalCenterInner: React.FC = () => {
   const splitMode = useHubSelector(selSplitMode);
   const allPendingPermissions = useHubSelector(selectPendingPermissions);
   const allPendingElicitations = useHubSelector(selectPendingElicitations);
-  const { setApprovalCenterOpen, selectTab, openInSplit, resolvePermission } =
+  const { setApprovalCenterOpen, selectTab, openInSplit, resolvePermission, openFilePreview } =
     useHubActions();
 
   const [submittingId, setSubmittingId] = useState<string | null>(null);
@@ -94,6 +95,7 @@ const GlobalApprovalCenterInner: React.FC = () => {
     const toolTitle = tc?.title ?? "Agent 请求执行操作";
     const toolKind = tc?.kind;
     const rawInput = tc?.rawInput;
+    const fileTargets = extractToolFileTargets(tc, session?.cwd);
     const isBusy = submittingId === request.request_id;
 
     return (
@@ -157,6 +159,25 @@ const GlobalApprovalCenterInner: React.FC = () => {
 
         <div className="mt-2.5 min-w-0 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel-alt)] p-2.5">
           <div className="break-words font-medium text-[var(--text-primary)]">{toolTitle}</div>
+          {fileTargets.length > 0 && (
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {fileTargets.map((target, idx) => (
+                <button
+                  key={`${target.path}-${idx}`}
+                  type="button"
+                  onClick={() => openFilePreview(target)}
+                  title={`预览文件: ${target.path}${target.line ? `:${target.line}` : ""}`}
+                  className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-indigo-500/35 bg-[var(--bg-panel)] px-2 py-0.5 font-mono text-[11px] text-indigo-600 transition-colors hover:border-indigo-500 hover:bg-indigo-500/10 dark:text-indigo-300"
+                >
+                  <IconEye size={11} className="shrink-0" />
+                  <span className="truncate">
+                    {formatRelativePath(target.path, session?.cwd)}
+                    {target.line ? `:${target.line}` : ""}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
           {rawInput !== undefined && rawInput !== null && (
             <pre className="mt-1.5 max-h-32 max-w-full overflow-auto rounded bg-[var(--bg-code)] p-2 font-mono text-[11px] text-slate-200">
               {JSON.stringify(rawInput, null, 2)}

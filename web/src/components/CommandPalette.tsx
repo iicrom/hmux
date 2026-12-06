@@ -2,11 +2,13 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useHub } from "../store/hubStore";
 import {
   IconColumns,
+  IconFileCode,
   IconGauge,
   IconHistory,
   IconKeyboard,
   IconMoon,
   IconNetwork,
+  IconPanelRight,
   IconPlus,
   IconSearch,
   IconShieldAlert,
@@ -46,6 +48,9 @@ export const CommandPalette: React.FC = () => {
     setApprovalCenterOpen,
     setDrawerOpen,
     setShortcutsHelpOpen,
+    setFilePreviewMode,
+    setFilePreviewOpen,
+    closeAllFilePreviews,
     cycleThemeMode,
     setSidebarCollapsed,
     sendPrompt,
@@ -167,6 +172,37 @@ export const CommandPalette: React.FC = () => {
         subtitle: "左右互换当前展示的两个会话",
         icon: <IconSwap size={15} />,
         action: () => swapPanes(),
+      });
+    }
+
+    list.push({
+      id: "toggle-file-preview-mode",
+      category: "工作台命令",
+      title: `切换文件预览方式 (当前: ${state.filePreviewMode === "split" ? "工作台分屏" : "居中弹窗"})`,
+      subtitle: "选择点击工具或 Markdown 文件链接时在右侧分屏停靠，或以弹窗打开",
+      icon: <IconPanelRight size={15} className="text-indigo-500" />,
+      action: () =>
+        setFilePreviewMode(state.filePreviewMode === "split" ? "modal" : "split"),
+    });
+
+    if (state.filePreviewTabs.length > 0) {
+      list.push({
+        id: "toggle-file-preview-open",
+        category: "工作台命令",
+        title: state.filePreviewOpen
+          ? "收起文件预览面板"
+          : `重新打开文件预览 (${state.filePreviewTabs.length} 个标签)`,
+        subtitle: "保留已打开的文件预览标签页并快速切换显隐",
+        icon: <IconFileCode size={15} className="text-indigo-500" />,
+        action: () => setFilePreviewOpen(!state.filePreviewOpen),
+      });
+      list.push({
+        id: "close-all-file-previews",
+        category: "工作台命令",
+        title: "关闭全部文件预览标签页",
+        subtitle: `清空当前打开的 ${state.filePreviewTabs.length} 个文件预览`,
+        icon: <IconTrash size={15} className="text-amber-500" />,
+        action: () => closeAllFilePreviews(),
       });
     }
 

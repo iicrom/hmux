@@ -49,10 +49,16 @@ MarkdownFallback.displayName = "MarkdownFallback";
  * `remark-gfm` out of the initial bundle until the first markdown message
  * renders, while short-circuiting re-parses when `content` is unchanged.
  */
-const MemoMarkdown = memo(function MemoMarkdown({ content }: { content: string }) {
+const MemoMarkdown = memo(function MemoMarkdown({
+  content,
+  baseDir,
+}: {
+  content: string;
+  baseDir?: string | null;
+}) {
   return (
     <Suspense fallback={<MarkdownFallback content={content} />}>
-      <LazyMarkdownRenderer content={content} />
+      <LazyMarkdownRenderer content={content} baseDir={baseDir} />
     </Suspense>
   );
 });
@@ -166,8 +172,8 @@ const UserBubble = memo<{ text: string }>(({ text }) => (
 ));
 UserBubble.displayName = "UserBubble";
 
-const AssistantBubble = memo<{ text: string; isStreaming: boolean }>(
-  ({ text, isStreaming }) => {
+const AssistantBubble = memo<{ text: string; isStreaming: boolean; baseDir?: string | null }>(
+  ({ text, isStreaming, baseDir }) => {
     const split = useMemo(
       () => (isStreaming ? splitMarkdownForStreaming(text) : null),
       [text, isStreaming]
@@ -179,11 +185,11 @@ const AssistantBubble = memo<{ text: string; isStreaming: boolean }>(
         <div className="hmux-elevated markdown-body rounded-2xl rounded-tl-sm border px-4 py-3 text-sm select-text">
           {split ? (
             <>
-              {split.stable && <MemoMarkdown content={split.stable} />}
-              <MemoMarkdown content={deferredTail} />
+              {split.stable && <MemoMarkdown content={split.stable} baseDir={baseDir} />}
+              <MemoMarkdown content={deferredTail} baseDir={baseDir} />
             </>
           ) : (
-            <MemoMarkdown content={text} />
+            <MemoMarkdown content={text} baseDir={baseDir} />
           )}
         </div>
         <div className="mt-1 flex justify-start opacity-0 transition-opacity group-hover:opacity-100">
@@ -255,7 +261,8 @@ const ThoughtBlock = memo<{
   updatedAt?: number;
   endedAt?: number;
   isStreaming: boolean;
-}>(({ text, timestamp, updatedAt, endedAt, isStreaming }) => {
+  baseDir?: string | null;
+}>(({ text, timestamp, updatedAt, endedAt, isStreaming, baseDir }) => {
   const [open, setOpen] = useState(false);
   const [expandedHeight, setExpandedHeight] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -439,11 +446,11 @@ const ThoughtBlock = memo<{
             <div className="markdown-body hmux-thought-markdown select-text">
               {split ? (
                 <>
-                  {split.stable && <MemoMarkdown content={split.stable} />}
-                  <MemoMarkdown content={deferredTail} />
+                  {split.stable && <MemoMarkdown content={split.stable} baseDir={baseDir} />}
+                  <MemoMarkdown content={deferredTail} baseDir={baseDir} />
                 </>
               ) : (
-                <MemoMarkdown content={text} />
+                <MemoMarkdown content={text} baseDir={baseDir} />
               )}
             </div>
           </div>
@@ -485,8 +492,11 @@ const ThoughtBlock = memo<{
 });
 ThoughtBlock.displayName = "ThoughtBlock";
 
-const PlanCard = memo<{ entries: PlanEntry[]; markdown?: string }>(
-  ({ entries, markdown }) => {
+const PlanCard = memo<{
+  entries: PlanEntry[];
+  markdown?: string;
+  baseDir?: string | null;
+}>(({ entries, markdown, baseDir }) => {
     const completed = entries.filter((e) => e.status === "completed").length;
     const pct =
       entries.length > 0 ? Math.round((completed / entries.length) * 100) : 0;
@@ -549,7 +559,7 @@ const PlanCard = memo<{ entries: PlanEntry[]; markdown?: string }>(
         )}
         {markdown && (
           <div className="markdown-body mt-2 text-xs select-text">
-            <MemoMarkdown content={markdown} />
+            <MemoMarkdown content={markdown} baseDir={baseDir} />
           </div>
         )}
       </div>
@@ -575,7 +585,8 @@ const SubAgentEventCard = memo<{
   agentName: string;
   subAgentMode: string | null;
   summary?: SubAgentSummary;
-}>(({ childTabId, agentName, subAgentMode, summary }) => {
+  parentCwd?: string | null;
+}>(({ childTabId, agentName, subAgentMode, summary, parentCwd }) => {
   const { selectTab, openInSplit, setApprovalCenterOpen, cancelSession, closeSession } =
     useHubActions();
   const [promptExpanded, setPromptExpanded] = useState(false);
@@ -795,7 +806,10 @@ const SubAgentEventCard = memo<{
           </button>
           {responseExpanded ? (
             <div className="prose prose-xs max-w-none break-words dark:prose-invert">
-              <MemoMarkdown content={finalResponse} />
+              <MemoMarkdown
+                content={finalResponse}
+                baseDir={childSession?.cwd ?? parentCwd}
+              />
             </div>
           ) : (
             <div className="line-clamp-2 whitespace-pre-wrap">{finalResponse}</div>
@@ -1092,7 +1106,13 @@ export const ChatStream = memo(function ChatStream({
               node = <UserBubble text={item.text} />;
               break;
             case "assistant":
-              node = <AssistantBubble text={item.text} isStreaming={streaming} />;
+              node = (
+                <AssistantBubble
+                  text={item.text}
+                  isStreaming={streaming}
+                  baseDir={session.cwd}
+                />
+              );
               break;
             case "thought":
               node = (
@@ -1102,16 +1122,27 @@ export const ChatStream = memo(function ChatStream({
                   updatedAt={item.updatedAt}
                   endedAt={item.endedAt}
                   isStreaming={streaming}
+                  baseDir={session.cwd}
                 />
               );
               break;
             case "tool":
               node = (
-                <ToolCard tool={item.tool} sessionTabId={session.tab_id} />
+                <ToolCard
+                  tool={item.tool}
+                  sessionTabId={session.tab_id}
+                  sessionCwd={session.cwd}
+                />
               );
               break;
             case "plan":
-              node = <PlanCard entries={item.entries} markdown={item.markdown} />;
+              node = (
+                <PlanCard
+                  entries={item.entries}
+                  markdown={item.markdown}
+                  baseDir={session.cwd}
+                />
+              );
               break;
             case "subagent":
               node = (
@@ -1120,6 +1151,7 @@ export const ChatStream = memo(function ChatStream({
                   agentName={item.agentName}
                   subAgentMode={item.subAgentMode}
                   summary={item.summary}
+                  parentCwd={session.cwd}
                 />
               );
               break;

@@ -19,6 +19,9 @@ import type {
   DebugLogEntry,
   ElicitationDecisionPayload,
   ElicitationRequestPayload,
+  FilePreviewMode,
+  FilePreviewTab,
+  FilePreviewTarget,
   ListHistoricalSessionsResponse,
   LoadHistoricalSessionPayload,
   NewModalTab,
@@ -45,12 +48,26 @@ import type {
   WsEnvelope,
 } from "../types/protocol";
 
+import { getBasename, normalizePreviewTabId } from "../utils/fileLinks";
+
 const STORAGE_KEYS = {
   THEME: "hmux.theme",
   RECENT_CWDS: "hmux.recent_cwds",
   SIDEBAR_WIDTH: "hmux.sidebar_width",
   DRAWER_HEIGHT: "hmux.drawer_height",
+  FILE_PREVIEW_MODE: "hmux.file_preview_mode",
 };
+
+function loadInitialFilePreviewMode(): FilePreviewMode {
+  if (typeof window === "undefined") return "split";
+  try {
+    const saved = window.localStorage.getItem(STORAGE_KEYS.FILE_PREVIEW_MODE);
+    if (saved === "split" || saved === "modal") return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return "split";
+}
 
 function loadInitialThemeMode(): ThemeMode {
   if (typeof window === "undefined") return "dark";
@@ -128,6 +145,10 @@ export interface HubState {
   sessionCollabModalTabId: string | null;
   approvalCenterOpen: boolean;
   commandPaletteOpen: boolean;
+  filePreviewMode: FilePreviewMode;
+  filePreviewOpen: boolean;
+  filePreviewTabs: FilePreviewTab[];
+  activeFilePreviewTabId: string | null;
   themeMode: ThemeMode;
   resolvedTheme: ResolvedTheme;
   recentCwds: string[];
@@ -168,6 +189,10 @@ const initialState: HubState = {
   sessionCollabModalTabId: null,
   approvalCenterOpen: false,
   commandPaletteOpen: false,
+  filePreviewMode: loadInitialFilePreviewMode(),
+  filePreviewOpen: false,
+  filePreviewTabs: [],
+  activeFilePreviewTabId: null,
   themeMode: initialThemeMode,
   resolvedTheme: resolveTheme(initialThemeMode),
   recentCwds: loadRecentCwds(),
@@ -212,6 +237,18 @@ type Action =
   | { type: "SET_SESSION_COLLAB_MODAL_TAB_ID"; tabId: string | null }
   | { type: "SET_APPROVAL_CENTER_OPEN"; open: boolean }
   | { type: "SET_COMMAND_PALETTE_OPEN"; open: boolean }
+  | { type: "OPEN_FILE_PREVIEW"; target: FilePreviewTarget }
+  | { type: "SELECT_FILE_PREVIEW_TAB"; tabId: string }
+  | { type: "CLOSE_FILE_PREVIEW_TAB"; tabId: string }
+  | { type: "CLOSE_ALL_FILE_PREVIEWS" }
+  | { type: "SET_FILE_PREVIEW_OPEN"; open: boolean }
+  | { type: "SET_FILE_PREVIEW_MODE"; mode: FilePreviewMode }
+  | {
+      type: "UPDATE_FILE_PREVIEW_TAB_META";
+      tabId: string;
+      resolvedPath: string;
+      label: string;
+    }
   | { type: "SET_THEME_MODE"; mode: ThemeMode; resolved: ResolvedTheme }
   | { type: "SET_RECENT_CWDS"; cwds: string[] }
   | { type: "APPEND_USER_PROMPT"; tabId: string; text: string }
@@ -1227,6 +1264,10 @@ function reducer(state: HubState, action: Action): HubState {
     }
 
     case "OPEN_IN_SPLIT": {
+      const nextPreviewOpen =
+        state.filePreviewOpen && state.filePreviewMode === "split"
+          ? false
+          : state.filePreviewOpen;
       if (!state.activeTabId) {
         return {
           ...state,
@@ -1234,6 +1275,7 @@ function reducer(state: HubState, action: Action): HubState {
           splitMode: true,
           secondaryTabId: null,
           focusedPane: "primary",
+          filePreviewOpen: nextPreviewOpen,
         };
       }
       if (state.activeTabId === action.tabId) {
@@ -1248,6 +1290,7 @@ function reducer(state: HubState, action: Action): HubState {
           splitMode: true,
           secondaryTabId: candidate,
           focusedPane: "secondary",
+          filePreviewOpen: nextPreviewOpen,
         };
       }
       return {
@@ -1255,6 +1298,7 @@ function reducer(state: HubState, action: Action): HubState {
         splitMode: true,
         secondaryTabId: action.tabId,
         focusedPane: "secondary",
+        filePreviewOpen: nextPreviewOpen,
       };
     }
 
@@ -1373,6 +1417,133 @@ function reducer(state: HubState, action: Action): HubState {
 
     case "SET_COMMAND_PALETTE_OPEN":
       return { ...state, commandPaletteOpen: action.open };
+
+    case "OPEN_FILE_PREVIEW": {
+      const { target } = action;
+      const cleanPath = target.path.trim();
+      if (!cleanPath) return state;
+      const tabId = normalizePreviewTabId(cleanPath, target.baseDir);
+      const label = (target.label && target.label.trim()) || getBasename(cleanPath);
+      const existingIdx = state.filePreviewTabs.findIndex(
+        (t) => t.id === tabId || t.path === cleanPath
+      );
+      if (existingIdx >= 0) {
+        const existing = state.filePreviewTabs[existingIdx];
+        const updated: FilePreviewTab = {
+          ...existing,
+          path: cleanPath,
+          baseDir: target.baseDir !== undefined ? target.baseDir : existing.baseDir,
+          line: target.line !== undefined ? target.line : existing.line,
+          endLine: target.endLine !== undefined ? target.endLine : target.line !== undefined ? null : existing.endLine,
+          label: label || existing.label,
+          revision: existing.revision + 1,
+        };
+        const nextTabs = state.filePreviewTabs.map((t, i) =>
+          i === existingIdx ? updated : t
+        );
+        return {
+          ...state,
+          filePreviewOpen: true,
+          filePreviewTabs: nextTabs,
+          activeFilePreviewTabId: existing.id,
+        };
+      }
+      const nextTab: FilePreviewTab = {
+        id: tabId,
+        path: cleanPath,
+        baseDir: target.baseDir ?? null,
+        line: target.line ?? null,
+        endLine: target.endLine ?? null,
+        label,
+        revision: 1,
+      };
+      return {
+        ...state,
+        filePreviewOpen: true,
+        filePreviewTabs: [...state.filePreviewTabs, nextTab],
+        activeFilePreviewTabId: nextTab.id,
+      };
+    }
+
+    case "SELECT_FILE_PREVIEW_TAB": {
+      if (!state.filePreviewTabs.some((t) => t.id === action.tabId)) return state;
+      return {
+        ...state,
+        filePreviewOpen: true,
+        activeFilePreviewTabId: action.tabId,
+      };
+    }
+
+    case "CLOSE_FILE_PREVIEW_TAB": {
+      const idx = state.filePreviewTabs.findIndex((t) => t.id === action.tabId);
+      if (idx < 0) return state;
+      const nextTabs = state.filePreviewTabs.filter((t) => t.id !== action.tabId);
+      if (nextTabs.length === 0) {
+        return {
+          ...state,
+          filePreviewOpen: false,
+          filePreviewTabs: [],
+          activeFilePreviewTabId: null,
+        };
+      }
+      const nextActive =
+        state.activeFilePreviewTabId === action.tabId
+          ? nextTabs[Math.min(idx, nextTabs.length - 1)].id
+          : state.activeFilePreviewTabId;
+      return {
+        ...state,
+        filePreviewTabs: nextTabs,
+        activeFilePreviewTabId: nextActive,
+      };
+    }
+
+    case "CLOSE_ALL_FILE_PREVIEWS":
+      return {
+        ...state,
+        filePreviewOpen: false,
+        filePreviewTabs: [],
+        activeFilePreviewTabId: null,
+      };
+
+    case "SET_FILE_PREVIEW_OPEN":
+      return {
+        ...state,
+        filePreviewOpen: action.open && state.filePreviewTabs.length > 0,
+      };
+
+    case "SET_FILE_PREVIEW_MODE":
+      return {
+        ...state,
+        filePreviewMode: action.mode,
+      };
+
+    case "UPDATE_FILE_PREVIEW_TAB_META": {
+      const idx = state.filePreviewTabs.findIndex((t) => t.id === action.tabId);
+      if (idx < 0) return state;
+      const existing = state.filePreviewTabs[idx];
+      if (
+        existing.path === action.resolvedPath &&
+        existing.label === action.label &&
+        existing.baseDir === null
+      ) {
+        return state;
+      }
+      // If another tab already exists for this canonical path, keep tabs distinct only if needed
+      const nextTabs = state.filePreviewTabs.map((t, i) =>
+        i === idx
+          ? {
+              ...t,
+              path: action.resolvedPath,
+              baseDir: null,
+              label: action.label || t.label,
+            }
+          : t
+      );
+      return {
+        ...state,
+        filePreviewTabs: nextTabs,
+      };
+    }
 
     case "SET_THEME_MODE":
       return {
@@ -1594,6 +1765,13 @@ export interface HubActions {
   clearLogs: (tabId: string) => void;
   clearTimeline: (tabId: string) => void;
   appendLocalAssistantMessage: (tabId: string, text: string) => void;
+  openFilePreview: (target: FilePreviewTarget) => void;
+  selectFilePreviewTab: (tabId: string) => void;
+  closeFilePreviewTab: (tabId: string) => void;
+  closeAllFilePreviews: () => void;
+  setFilePreviewOpen: (open: boolean) => void;
+  setFilePreviewMode: (mode: FilePreviewMode) => void;
+  updateFilePreviewTabMeta: (tabId: string, resolvedPath: string, label: string) => void;
   loginWithToken: (token: string) => Promise<void>;
   logout: () => Promise<void>;
 }
@@ -2571,6 +2749,42 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     dispatch({ type: "APPEND_ASSISTANT_MESSAGE", tabId, text });
   }, []);
 
+  const openFilePreview = useCallback((target: FilePreviewTarget) => {
+    dispatch({ type: "OPEN_FILE_PREVIEW", target });
+  }, []);
+
+  const selectFilePreviewTab = useCallback((tabId: string) => {
+    dispatch({ type: "SELECT_FILE_PREVIEW_TAB", tabId });
+  }, []);
+
+  const closeFilePreviewTab = useCallback((tabId: string) => {
+    dispatch({ type: "CLOSE_FILE_PREVIEW_TAB", tabId });
+  }, []);
+
+  const closeAllFilePreviews = useCallback(() => {
+    dispatch({ type: "CLOSE_ALL_FILE_PREVIEWS" });
+  }, []);
+
+  const setFilePreviewOpen = useCallback((open: boolean) => {
+    dispatch({ type: "SET_FILE_PREVIEW_OPEN", open });
+  }, []);
+
+  const setFilePreviewMode = useCallback((mode: FilePreviewMode) => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.FILE_PREVIEW_MODE, mode);
+    } catch {
+      // ignore storage errors
+    }
+    dispatch({ type: "SET_FILE_PREVIEW_MODE", mode });
+  }, []);
+
+  const updateFilePreviewTabMeta = useCallback(
+    (tabId: string, resolvedPath: string, label: string) => {
+      dispatch({ type: "UPDATE_FILE_PREVIEW_TAB_META", tabId, resolvedPath, label });
+    },
+    []
+  );
+
   const loginWithToken = useCallback(
     async (token: string) => {
       const res = await fetch("/api/auth/login", {
@@ -2651,6 +2865,13 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       clearLogs,
       clearTimeline,
       appendLocalAssistantMessage,
+      openFilePreview,
+      selectFilePreviewTab,
+      closeFilePreviewTab,
+      closeAllFilePreviews,
+      setFilePreviewOpen,
+      setFilePreviewMode,
+      updateFilePreviewTabMeta,
       loginWithToken,
       logout,
     }),
@@ -2701,6 +2922,13 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       clearLogs,
       clearTimeline,
       appendLocalAssistantMessage,
+      openFilePreview,
+      selectFilePreviewTab,
+      closeFilePreviewTab,
+      closeAllFilePreviews,
+      setFilePreviewOpen,
+      setFilePreviewMode,
+      updateFilePreviewTabMeta,
       loginWithToken,
       logout,
     ]

@@ -10,6 +10,7 @@ export type TabStatus =
 export type ThemeMode = "dark" | "light" | "system";
 export type ResolvedTheme = "dark" | "light";
 export type PaneTarget = "primary" | "secondary";
+export type FilePreviewMode = "split" | "modal";
 export type NewModalTab = "new" | "history";
 export type SessionOrigin = "new" | "loaded" | "resumed";
 export type SessionRestoreMode = "auto" | "load" | "resume";
@@ -229,6 +230,60 @@ export interface FsBrowseResponse {
   roots: FsRootShortcut[];
   is_git_repo: boolean;
   has_hub_config: boolean;
+}
+
+export type FsPreviewKind =
+  | "text"
+  | "markdown"
+  | "image"
+  | "svg"
+  | "pdf"
+  | "audio"
+  | "video"
+  | "binary"
+  | "directory";
+
+export interface FsPreviewDirEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  modified_at?: number | null;
+}
+
+export interface FsPreviewResponse {
+  kind: FsPreviewKind;
+  path: string;
+  name: string;
+  parent_path: string | null;
+  mime_type: string;
+  language?: string | null;
+  size: number;
+  modified_at?: number | null;
+  is_binary: boolean;
+  truncated: boolean;
+  truncated_bytes?: number | null;
+  line_count?: number | null;
+  text?: string | null;
+  entries?: FsPreviewDirEntry[] | null;
+}
+
+export interface FilePreviewTarget {
+  path: string;
+  baseDir?: string | null;
+  line?: number | null;
+  endLine?: number | null;
+  label?: string | null;
+}
+
+export interface FilePreviewTab {
+  id: string;
+  path: string;
+  baseDir?: string | null;
+  line?: number | null;
+  endLine?: number | null;
+  label: string;
+  revision: number;
 }
 
 export interface ProjectCheckResponse {
