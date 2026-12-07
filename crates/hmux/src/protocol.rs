@@ -289,6 +289,7 @@ pub enum WsEventType {
     ElicitationRequested,
     ElicitationResolved,
     ElicitationCompleted,
+    ApprovalsSynced,
     AgentStderr,
     AgentQuotaUpdated,
     SessionClosed,
@@ -409,6 +410,17 @@ pub enum ElicitationDecisionRequest {
     },
     Decline,
     Cancel,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PendingApprovalsSnapshot {
+    pub version: u64,
+    #[serde(default)]
+    pub permissions: BTreeMap<String, Vec<Value>>,
+    #[serde(default)]
+    pub elicitations: BTreeMap<String, Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

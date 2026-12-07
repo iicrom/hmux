@@ -5952,6 +5952,204 @@ async fn e2e_fs_preview_and_raw_require_auth() {
         );
     }
 
+    let approvals_unauth = client
+        .get(format!("{base_url}/api/approvals"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approvals_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let approvals_auth = client
+        .get(format!("{base_url}/api/approvals"))
+        .header("Authorization", "Bearer fs-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approvals_auth.status(), reqwest::StatusCode::OK);
+
+    manager.shutdown_all().await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn e2e_approvals_sync_across_frontends_and_reconnect() {
+    let temp = TempDir::new().unwrap();
+    let log_dir = temp.path().join("logs");
+    let project_dir = temp.path().join("proj");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let script = write_mock_agent_script(temp.path());
+    let agents = vec![AgentDefinition {
+        id: "agent_a".to_string(),
+        name: "Agent A".to_string(),
+        description: "Mock approval agent".to_string(),
+        command: script.display().to_string(),
+        args: vec![],
+        env: HashMap::from([
+            ("MOCK_LOG_DIR".to_string(), log_dir.display().to_string()),
+            ("MOCK_AGENT_TAG".to_string(), "agent_a".to_string()),
+        ]),
+        context_window: None,
+        ..Default::default()
+    }];
+
+    let (base_url, manager, server_handle) = start_test_server(agents).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
+
+    // Frontend A connects and receives an initial `approvals_synced` snapshot.
+    let (mut ws_a, _) = connect_async(&ws_url).await.unwrap();
+    let first_msg = tokio::time::timeout(Duration::from_secs(3), ws_a.next())
+        .await
+        .expect("timed out waiting for initial approvals_synced")
+        .unwrap()
+        .unwrap();
+    let first_txt = first_msg.into_text().unwrap();
+    let initial_env: WsEnvelope = serde_json::from_str(&first_txt).unwrap();
+    assert!(matches!(
+        initial_env.event_type,
+        hmux::protocol::WsEventType::ApprovalsSynced
+    ));
+    assert_eq!(initial_env.payload["reason"], "connected");
+    assert_eq!(initial_env.payload["permissions"], json!({}));
+
+    // Create session and trigger a permission request.
+    let snap: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({ "agent_id": "agent_a", "cwd": project_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tab_id = snap["tab_id"].as_str().unwrap().to_string();
+
+    let resp = client
+        .post(format!("{base_url}/api/sessions/{tab_id}/prompt"))
+        .json(&json!({ "text": "ASK_PERMISSION please" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+
+    let mut perm_request_id = None;
+    let mut requested_version = 0u64;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_millis(500), ws_a.next()).await
+            && let tokio_tungstenite::tungstenite::Message::Text(txt) = msg
+            && let Ok(env) = serde_json::from_str::<WsEnvelope>(&txt)
+            && env.tab_id == tab_id
+            && matches!(
+                env.event_type,
+                hmux::protocol::WsEventType::PermissionRequested
+            )
+        {
+            perm_request_id = env.payload["request_id"].as_str().map(str::to_string);
+            requested_version = env.payload["approvals_version"].as_u64().unwrap_or(0);
+            break;
+        }
+    }
+    let req_id = perm_request_id.expect("Did not receive permission_requested on WS A");
+    assert!(requested_version >= 1);
+
+    // Authoritative HTTP endpoint returns the pending approval.
+    let approvals_before: Value = client
+        .get(format!("{base_url}/api/approvals"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(approvals_before["version"].as_u64().unwrap(), requested_version);
+    assert_eq!(
+        approvals_before["permissions"][&tab_id][0]["request_id"],
+        req_id
+    );
+
+    // Frontend B connects while approval is pending and immediately receives it via `approvals_synced`.
+    let (mut ws_b, _) = connect_async(&ws_url).await.unwrap();
+    let b_first = tokio::time::timeout(Duration::from_secs(3), ws_b.next())
+        .await
+        .expect("timed out waiting for WS B initial approvals_synced")
+        .unwrap()
+        .unwrap();
+    let b_env: WsEnvelope = serde_json::from_str(&b_first.into_text().unwrap()).unwrap();
+    assert!(matches!(
+        b_env.event_type,
+        hmux::protocol::WsEventType::ApprovalsSynced
+    ));
+    assert_eq!(b_env.payload["permissions"][&tab_id][0]["request_id"], req_id);
+
+    // Frontend B resolves the approval; Frontend A must receive `permission_resolved`.
+    let approve_resp = client
+        .post(format!("{base_url}/api/permissions/{req_id}"))
+        .json(&json!({ "outcome": "selected", "option_id": "allow_1" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(approve_resp.status().is_success());
+
+    let mut saw_resolved = false;
+    let mut resolved_version = 0u64;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline2 {
+        if let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_millis(500), ws_a.next()).await
+            && let tokio_tungstenite::tungstenite::Message::Text(txt) = msg
+            && let Ok(env) = serde_json::from_str::<WsEnvelope>(&txt)
+            && env.tab_id == tab_id
+            && matches!(
+                env.event_type,
+                hmux::protocol::WsEventType::PermissionResolved
+            )
+            && env.payload["request_id"] == req_id
+        {
+            saw_resolved = true;
+            resolved_version = env.payload["approvals_version"].as_u64().unwrap_or(0);
+            break;
+        }
+    }
+    assert!(saw_resolved, "WS A did not receive permission_resolved");
+    assert!(resolved_version > requested_version);
+
+    // A stale duplicate resolution returns 404, and `/api/approvals` confirms it is gone.
+    let stale_resp = client
+        .post(format!("{base_url}/api/permissions/{req_id}"))
+        .json(&json!({ "outcome": "selected", "option_id": "allow_1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let approvals_after: Value = client
+        .get(format!("{base_url}/api/approvals"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(approvals_after["version"].as_u64().unwrap(), resolved_version);
+    assert_eq!(approvals_after["permissions"], json!({}));
+
+    // A reconnecting client immediately gets an empty `approvals_synced` snapshot.
+    let (mut ws_c, _) = connect_async(&ws_url).await.unwrap();
+    let c_first = tokio::time::timeout(Duration::from_secs(3), ws_c.next())
+        .await
+        .expect("timed out waiting for WS C initial approvals_synced")
+        .unwrap()
+        .unwrap();
+    let c_env: WsEnvelope = serde_json::from_str(&c_first.into_text().unwrap()).unwrap();
+    assert!(matches!(
+        c_env.event_type,
+        hmux::protocol::WsEventType::ApprovalsSynced
+    ));
+    assert_eq!(c_env.payload["permissions"], json!({}));
+    assert_eq!(c_env.payload["version"].as_u64().unwrap(), resolved_version);
+
     manager.shutdown_all().await;
     server_handle.abort();
 }

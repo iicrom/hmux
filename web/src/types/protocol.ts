@@ -440,6 +440,7 @@ export type WsEventType =
   | "elicitation_requested"
   | "elicitation_resolved"
   | "elicitation_completed"
+  | "approvals_synced"
   | "agent_stderr"
   | "agent_quota_updated"
   | "session_closed";
@@ -578,6 +579,7 @@ export interface PermissionRequestPayload {
   tool_call?: Partial<ToolCallData> & { toolCallId: string };
   options: PermissionOption[];
   is_read_only_subagent: boolean;
+  approvals_version?: number;
 }
 
 export interface PendingPermissionItem {
@@ -681,7 +683,15 @@ export interface ElicitationRequestPayload {
   elicitationId?: string;
   url?: string;
   is_read_only_subagent: boolean;
+  approvals_version?: number;
   [key: string]: unknown;
+}
+
+export interface PendingApprovalsSnapshot {
+  version: number;
+  permissions: Record<string, PermissionRequestPayload[]>;
+  elicitations: Record<string, ElicitationRequestPayload[]>;
+  reason?: string | null;
 }
 
 export type ElicitationDecisionPayload =

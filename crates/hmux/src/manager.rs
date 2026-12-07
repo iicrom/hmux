@@ -15,10 +15,10 @@ use crate::protocol::{
     ElicitationDecisionRequest, HistoricalSessionItem, InternalAgentQuotaBrief,
     InternalAgentSummary, InternalDelegateRequest, InternalDelegateStreamItem,
     InternalWaitSubAgentsRequest, ListHistoricalSessionsResponse, LoadHistoricalSessionRequest,
-    PermissionDecisionRequest, ProbeAgentModesResponse, SessionCost, SessionModesSnapshot,
-    SessionOrigin, SessionSnapshot, SubAgentCompactSummary, SubAgentPendingPermission,
-    SubAgentSummary, TabStatus, TestAgentQuotaRequest, TokenUsageBreakdown, WsEnvelope,
-    WsEventType, now_millis,
+    PendingApprovalsSnapshot, PermissionDecisionRequest, ProbeAgentModesResponse, SessionCost,
+    SessionModesSnapshot, SessionOrigin, SessionSnapshot, SubAgentCompactSummary,
+    SubAgentPendingPermission, SubAgentSummary, TabStatus, TestAgentQuotaRequest,
+    TokenUsageBreakdown, WsEnvelope, WsEventType, now_millis,
 };
 use crate::quota::{QuotaManager, QuotaQueryContext};
 use agent_client_protocol::v1::schema::{
@@ -30,9 +30,10 @@ use agent_client_protocol::v1::schema::{
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::process::Child;
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc, oneshot};
@@ -51,11 +52,15 @@ fn paths_equivalent(a: &Path, b: &Path) -> bool {
 
 struct PendingPermission {
     tab_id: String,
+    seq: u64,
+    payload: Value,
     tx: oneshot::Sender<RequestPermissionOutcome>,
 }
 
 struct PendingElicitation {
     tab_id: String,
+    seq: u64,
+    payload: Value,
     tx: oneshot::Sender<CreateElicitationResponse>,
 }
 
@@ -496,6 +501,8 @@ pub struct SessionManager {
     sub_agent_watch_tx: tokio::sync::watch::Sender<u64>,
     pending_permissions: Mutex<HashMap<String, PendingPermission>>,
     pending_elicitations: Mutex<HashMap<String, PendingElicitation>>,
+    approvals_seq: AtomicU64,
+    approvals_version: AtomicU64,
     event_history: RwLock<HashMap<String, VecDeque<WsEnvelope>>>,
     ws_tx: broadcast::Sender<WsEnvelope>,
     callback_tx: mpsc::UnboundedSender<ManagerCallbackMsg>,
@@ -551,7 +558,7 @@ enum ManagerCallbackMsg {
 
 impl SessionManager {
     pub fn new(config: HubConfig, internal_mcp_url: String) -> Arc<Self> {
-        let (ws_tx, _) = broadcast::channel(1024);
+        let (ws_tx, _) = broadcast::channel(4096);
         let (callback_tx, mut callback_rx) = mpsc::unbounded_channel::<ManagerCallbackMsg>();
         let (sub_agent_watch_tx, _) = tokio::sync::watch::channel(0u64);
         let manager = Arc::new(Self {
@@ -566,6 +573,8 @@ impl SessionManager {
             sub_agent_watch_tx,
             pending_permissions: Mutex::new(HashMap::new()),
             pending_elicitations: Mutex::new(HashMap::new()),
+            approvals_seq: AtomicU64::new(0),
+            approvals_version: AtomicU64::new(0),
             event_history: RwLock::new(HashMap::new()),
             ws_tx,
             callback_tx,
@@ -587,6 +596,106 @@ impl SessionManager {
 
     fn bump_sub_agent_watch(&self) {
         self.sub_agent_watch_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    fn next_approval_seq(&self) -> u64 {
+        self.approvals_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn bump_approvals_version(&self) -> u64 {
+        self.approvals_version.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub async fn list_pending_approvals(&self, reason: Option<&str>) -> PendingApprovalsSnapshot {
+        for _ in 0..4 {
+            let v_before = self.approvals_version.load(Ordering::Acquire);
+            let mut perm_by_tab: BTreeMap<String, Vec<(u64, Value)>> = BTreeMap::new();
+            {
+                let map = self.pending_permissions.lock().await;
+                for item in map.values() {
+                    perm_by_tab
+                        .entry(item.tab_id.clone())
+                        .or_default()
+                        .push((item.seq, item.payload.clone()));
+                }
+            }
+            let mut elicit_by_tab: BTreeMap<String, Vec<(u64, Value)>> = BTreeMap::new();
+            {
+                let map = self.pending_elicitations.lock().await;
+                for item in map.values() {
+                    elicit_by_tab
+                        .entry(item.tab_id.clone())
+                        .or_default()
+                        .push((item.seq, item.payload.clone()));
+                }
+            }
+            let v_after = self.approvals_version.load(Ordering::Acquire);
+            if v_before == v_after || v_before > v_after {
+                let permissions = perm_by_tab
+                    .into_iter()
+                    .map(|(tab_id, mut list)| {
+                        list.sort_by_key(|(seq, _)| *seq);
+                        (tab_id, list.into_iter().map(|(_, p)| p).collect())
+                    })
+                    .collect();
+                let elicitations = elicit_by_tab
+                    .into_iter()
+                    .map(|(tab_id, mut list)| {
+                        list.sort_by_key(|(seq, _)| *seq);
+                        (tab_id, list.into_iter().map(|(_, p)| p).collect())
+                    })
+                    .collect();
+                return PendingApprovalsSnapshot {
+                    version: v_before,
+                    permissions,
+                    elicitations,
+                    reason: reason.map(str::to_string),
+                };
+            }
+        }
+
+        // Fallback if under extreme churn: take a conservative version bound (v_before).
+        let version = self.approvals_version.load(Ordering::Acquire);
+        let mut perm_by_tab: BTreeMap<String, Vec<(u64, Value)>> = BTreeMap::new();
+        {
+            let map = self.pending_permissions.lock().await;
+            for item in map.values() {
+                perm_by_tab
+                    .entry(item.tab_id.clone())
+                    .or_default()
+                    .push((item.seq, item.payload.clone()));
+            }
+        }
+        let mut elicit_by_tab: BTreeMap<String, Vec<(u64, Value)>> = BTreeMap::new();
+        {
+            let map = self.pending_elicitations.lock().await;
+            for item in map.values() {
+                elicit_by_tab
+                    .entry(item.tab_id.clone())
+                    .or_default()
+                    .push((item.seq, item.payload.clone()));
+            }
+        }
+        let permissions = perm_by_tab
+            .into_iter()
+            .map(|(tab_id, mut list)| {
+                list.sort_by_key(|(seq, _)| *seq);
+                (tab_id, list.into_iter().map(|(_, p)| p).collect())
+            })
+            .collect();
+        let elicitations = elicit_by_tab
+            .into_iter()
+            .map(|(tab_id, mut list)| {
+                list.sort_by_key(|(seq, _)| *seq);
+                (tab_id, list.into_iter().map(|(_, p)| p).collect())
+            })
+            .collect();
+        PendingApprovalsSnapshot {
+            version,
+            permissions,
+            elicitations,
+            reason: reason.map(str::to_string),
+        }
     }
 
     async fn emit_sub_agent_updated(&self, sub_session_id: &str) {
@@ -934,17 +1043,6 @@ impl SessionManager {
                 req_json,
                 responder_tx,
             } => {
-                {
-                    let mut map = self.pending_permissions.lock().await;
-                    map.insert(
-                        request_id.clone(),
-                        PendingPermission {
-                            tab_id: tab_id.clone(),
-                            tx: responder_tx,
-                        },
-                    );
-                }
-
                 let (parent_tab_id, is_read_only_subagent) = {
                     let mut sessions = self.sessions.write().await;
                     if let Some(node) = sessions.get_mut(&tab_id) {
@@ -979,6 +1077,22 @@ impl SessionManager {
                     "is_read_only_subagent".to_string(),
                     Value::Bool(is_read_only_subagent),
                 );
+                let stored_payload = Value::Object(payload.clone());
+
+                let approvals_version = {
+                    let mut map = self.pending_permissions.lock().await;
+                    map.insert(
+                        request_id.clone(),
+                        PendingPermission {
+                            tab_id: tab_id.clone(),
+                            seq: self.next_approval_seq(),
+                            payload: stored_payload,
+                            tx: responder_tx,
+                        },
+                    );
+                    self.bump_approvals_version()
+                };
+                payload.insert("approvals_version".to_string(), json!(approvals_version));
 
                 self.emit_event(WsEnvelope::new(
                     WsEventType::PermissionRequested,
@@ -1020,17 +1134,6 @@ impl SessionManager {
                 req_json,
                 responder_tx,
             } => {
-                {
-                    let mut map = self.pending_elicitations.lock().await;
-                    map.insert(
-                        request_id.clone(),
-                        PendingElicitation {
-                            tab_id: tab_id.clone(),
-                            tx: responder_tx,
-                        },
-                    );
-                }
-
                 let (parent_tab_id, is_read_only_subagent, effective_status) = {
                     let mut sessions = self.sessions.write().await;
                     if let Some(node) = sessions.get_mut(&tab_id) {
@@ -1064,11 +1167,27 @@ impl SessionManager {
                     Value::Object(map) => map,
                     _ => serde_json::Map::new(),
                 };
-                payload.insert("request_id".to_string(), Value::String(request_id));
+                payload.insert("request_id".to_string(), Value::String(request_id.clone()));
                 payload.insert(
                     "is_read_only_subagent".to_string(),
                     Value::Bool(is_read_only_subagent),
                 );
+                let stored_payload = Value::Object(payload.clone());
+
+                let approvals_version = {
+                    let mut map = self.pending_elicitations.lock().await;
+                    map.insert(
+                        request_id,
+                        PendingElicitation {
+                            tab_id: tab_id.clone(),
+                            seq: self.next_approval_seq(),
+                            payload: stored_payload,
+                            tx: responder_tx,
+                        },
+                    );
+                    self.bump_approvals_version()
+                };
+                payload.insert("approvals_version".to_string(), json!(approvals_version));
 
                 self.emit_event(WsEnvelope::new(
                     WsEventType::ElicitationRequested,
@@ -2450,11 +2569,13 @@ impl SessionManager {
         request_id: &str,
         decision: PermissionDecisionRequest,
     ) -> Result<()> {
-        let pending = {
+        let (pending, approvals_version) = {
             let mut map = self.pending_permissions.lock().await;
-            map.remove(request_id).with_context(|| {
+            let pending = map.remove(request_id).with_context(|| {
                 format!("Permission request '{request_id}' not found or already resolved")
-            })?
+            })?;
+            let version = self.bump_approvals_version();
+            (pending, version)
         };
 
         let acp_outcome = match &decision {
@@ -2511,6 +2632,7 @@ impl SessionManager {
             json!({
                 "request_id": request_id,
                 "outcome": decision,
+                "approvals_version": approvals_version,
             }),
         ))
         .await;
@@ -2564,11 +2686,13 @@ impl SessionManager {
         request_id: &str,
         decision: ElicitationDecisionRequest,
     ) -> Result<()> {
-        let pending = {
+        let (pending, approvals_version) = {
             let mut map = self.pending_elicitations.lock().await;
-            map.remove(request_id).with_context(|| {
+            let pending = map.remove(request_id).with_context(|| {
                 format!("Elicitation request '{request_id}' not found or already resolved")
-            })?
+            })?;
+            let version = self.bump_approvals_version();
+            (pending, version)
         };
 
         let acp_action = match &decision {
@@ -2626,6 +2750,7 @@ impl SessionManager {
             json!({
                 "request_id": request_id,
                 "decision": decision,
+                "approvals_version": approvals_version,
             }),
         ))
         .await;
@@ -2681,7 +2806,7 @@ impl SessionManager {
     }
 
     async fn cancel_pending_permissions_for_tabs(&self, tab_ids: &[String]) {
-        let cancelled_items: Vec<(String, PendingPermission)> = {
+        let (cancelled_items, approvals_version): (Vec<(String, PendingPermission)>, u64) = {
             let mut map = self.pending_permissions.lock().await;
             let keys: Vec<String> = map
                 .iter()
@@ -2694,7 +2819,12 @@ impl SessionManager {
                     out.push((k, v));
                 }
             }
-            out
+            let version = if out.is_empty() {
+                self.approvals_version.load(Ordering::Acquire)
+            } else {
+                self.bump_approvals_version()
+            };
+            (out, version)
         };
 
         let mut affected_sub_tabs = Vec::new();
@@ -2730,6 +2860,7 @@ impl SessionManager {
                 json!({
                     "request_id": request_id,
                     "outcome": PermissionDecisionRequest::Cancelled,
+                    "approvals_version": approvals_version,
                 }),
             ))
             .await;
@@ -2741,7 +2872,7 @@ impl SessionManager {
     }
 
     async fn cancel_pending_elicitations_for_tabs(&self, tab_ids: &[String]) {
-        let cancelled_items: Vec<(String, PendingElicitation)> = {
+        let (cancelled_items, approvals_version): (Vec<(String, PendingElicitation)>, u64) = {
             let mut map = self.pending_elicitations.lock().await;
             let keys: Vec<String> = map
                 .iter()
@@ -2754,7 +2885,12 @@ impl SessionManager {
                     out.push((k, v));
                 }
             }
-            out
+            let version = if out.is_empty() {
+                self.approvals_version.load(Ordering::Acquire)
+            } else {
+                self.bump_approvals_version()
+            };
+            (out, version)
         };
 
         for (request_id, pending) in cancelled_items {
@@ -2774,6 +2910,7 @@ impl SessionManager {
                 json!({
                     "request_id": request_id,
                     "decision": ElicitationDecisionRequest::Cancel,
+                    "approvals_version": approvals_version,
                 }),
             ))
             .await;

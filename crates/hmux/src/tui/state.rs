@@ -2464,6 +2464,39 @@ impl TuiState {
                     &payload,
                 );
             }
+            WsEventType::ApprovalsSynced => {
+                if let Ok(snap) =
+                    serde_json::from_value::<crate::protocol::PendingApprovalsSnapshot>(
+                        payload.clone(),
+                    )
+                {
+                    let mut next_perms: HashMap<String, Vec<PermissionRequestPayload>> =
+                        HashMap::new();
+                    for (tid, items) in snap.permissions {
+                        let parsed: Vec<PermissionRequestPayload> = items
+                            .into_iter()
+                            .filter_map(|v| serde_json::from_value(v).ok())
+                            .collect();
+                        if !parsed.is_empty() {
+                            next_perms.insert(tid, parsed);
+                        }
+                    }
+                    let mut next_elicits: HashMap<String, Vec<ElicitationRequestPayload>> =
+                        HashMap::new();
+                    for (tid, items) in snap.elicitations {
+                        let parsed: Vec<ElicitationRequestPayload> = items
+                            .into_iter()
+                            .filter_map(|v| serde_json::from_value(v).ok())
+                            .collect();
+                        if !parsed.is_empty() {
+                            next_elicits.insert(tid, parsed);
+                        }
+                    }
+                    self.pending_permissions = next_perms;
+                    self.pending_elicitations = next_elicits;
+                    self.sync_pane_elicitation_forms();
+                }
+            }
             WsEventType::AgentStderr => {
                 let line = payload
                     .get("line")

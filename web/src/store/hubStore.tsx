@@ -26,6 +26,7 @@ import type {
   LoadHistoricalSessionPayload,
   NewModalTab,
   PaneTarget,
+  PendingApprovalsSnapshot,
   PendingElicitationItem,
   PendingPermissionItem,
   PermissionRequestPayload,
@@ -120,6 +121,7 @@ export interface HubState {
   timelines: Record<string, TimelineItem[]>;
   pendingPermissions: Record<string, PermissionRequestPayload[]>;
   pendingElicitations: Record<string, ElicitationRequestPayload[]>;
+  approvalsVersion: number;
   activeUrlElicitations: Record<string, ActiveUrlElicitation[]>;
   logs: Record<string, DebugLogEntry[]>;
   authStatus: "checking" | "required" | "authenticated";
@@ -167,6 +169,7 @@ const initialState: HubState = {
   timelines: {},
   pendingPermissions: {},
   pendingElicitations: {},
+  approvalsVersion: 0,
   activeUrlElicitations: {},
   logs: {},
   authStatus: "checking",
@@ -202,6 +205,13 @@ type Action =
   | { type: "SET_AGENTS"; agents: AgentInfo[] }
   | { type: "HYDRATE_SESSIONS"; sessions: SessionSnapshot[] }
   | { type: "HYDRATE_TAB_EVENTS"; tabId: string; events: WsEnvelope[] }
+  | {
+      type: "SYNC_APPROVALS";
+      snapshot: PendingApprovalsSnapshot;
+      force?: boolean;
+    }
+  | { type: "REMOVE_PENDING_PERMISSION"; requestId: string }
+  | { type: "REMOVE_PENDING_ELICITATION"; requestId: string }
   | { type: "SELECT_TAB"; tabId: string | null; pane?: PaneTarget }
   | { type: "OPEN_IN_SPLIT"; tabId: string }
   | { type: "SET_SPLIT_MODE"; enabled: boolean }
@@ -352,6 +362,79 @@ function sameSessionCost(
   if (a === b) return true;
   if (!a || !b) return false;
   return a.amount === b.amount && a.currency === b.currency;
+}
+
+function removePendingItemById<T extends { request_id: string }>(
+  map: Record<string, T[]>,
+  requestId: string,
+  preferredTabId?: string
+): Record<string, T[]> {
+  if (!requestId) return map;
+  if (preferredTabId && map[preferredTabId]?.some((item) => item.request_id === requestId)) {
+    const filtered = map[preferredTabId].filter((item) => item.request_id !== requestId);
+    const next = { ...map };
+    if (filtered.length > 0) {
+      next[preferredTabId] = filtered;
+    } else {
+      delete next[preferredTabId];
+    }
+    return next;
+  }
+  let changed = false;
+  const next: Record<string, T[]> = {};
+  for (const [tid, list] of Object.entries(map)) {
+    if (!list || list.length === 0) continue;
+    if (list.some((item) => item.request_id === requestId)) {
+      changed = true;
+      const filtered = list.filter((item) => item.request_id !== requestId);
+      if (filtered.length > 0) {
+        next[tid] = filtered;
+      }
+    } else {
+      next[tid] = list;
+    }
+  }
+  return changed ? next : map;
+}
+
+function applyApprovalsSnapshot(
+  state: HubState,
+  snapshot: PendingApprovalsSnapshot | null | undefined,
+  force = false
+): HubState {
+  if (!snapshot || typeof snapshot !== "object") return state;
+  const snapVersion =
+    typeof snapshot.version === "number" && Number.isFinite(snapshot.version)
+      ? snapshot.version
+      : 0;
+  if (!force && snapVersion < state.approvalsVersion) {
+    return state;
+  }
+
+  const nextPermissions: Record<string, PermissionRequestPayload[]> = {};
+  if (snapshot.permissions && typeof snapshot.permissions === "object") {
+    for (const [tid, list] of Object.entries(snapshot.permissions)) {
+      if (Array.isArray(list) && list.length > 0) {
+        nextPermissions[tid] = list;
+      }
+    }
+  }
+
+  const nextElicitations: Record<string, ElicitationRequestPayload[]> = {};
+  if (snapshot.elicitations && typeof snapshot.elicitations === "object") {
+    for (const [tid, list] of Object.entries(snapshot.elicitations)) {
+      if (Array.isArray(list) && list.length > 0) {
+        nextElicitations[tid] = list;
+      }
+    }
+  }
+
+  return {
+    ...state,
+    pendingPermissions: nextPermissions,
+    pendingElicitations: nextElicitations,
+    approvalsVersion: force ? snapVersion : Math.max(state.approvalsVersion, snapVersion),
+  };
 }
 
 function applyWsEnvelope(
@@ -537,6 +620,18 @@ function applyWsEnvelope(
         p.status === "idle" || p.status === "error" || p.status === "closed"
           ? { ...state.activeUrlElicitations, [tab_id]: [] }
           : state.activeUrlElicitations;
+      let pendingPermissions = state.pendingPermissions;
+      let pendingElicitations = state.pendingElicitations;
+      if (!isReplay && (p.status === "error" || p.status === "closed")) {
+        if ((pendingPermissions[tab_id]?.length ?? 0) > 0) {
+          pendingPermissions = { ...pendingPermissions };
+          delete pendingPermissions[tab_id];
+        }
+        if ((pendingElicitations[tab_id]?.length ?? 0) > 0) {
+          pendingElicitations = { ...pendingElicitations };
+          delete pendingElicitations[tab_id];
+        }
+      }
       let timelines = state.timelines;
       if (p.status !== "running") {
         const prevList = state.timelines[tab_id];
@@ -547,7 +642,15 @@ function applyWsEnvelope(
           }
         }
       }
-      return { ...state, sessions, timelines, activeUrlElicitations, logs };
+      return {
+        ...state,
+        sessions,
+        timelines,
+        pendingPermissions,
+        pendingElicitations,
+        activeUrlElicitations,
+        logs,
+      };
     }
 
     case "sub_agent_updated": {
@@ -988,11 +1091,27 @@ function applyWsEnvelope(
 
     case "permission_requested": {
       const req = payload as PermissionRequestPayload;
+      const logs = appendLog(state.logs, tab_id, {
+        id: nextId("log"),
+        category: "acp",
+        timestamp,
+        summary: `permission_requested (${req.request_id})`,
+        raw: payload,
+      });
+      if (isReplay) {
+        return { ...state, logs };
+      }
+      const nextVersion = Math.max(
+        state.approvalsVersion,
+        typeof req.approvals_version === "number" ? req.approvals_version : 0
+      );
       const existing = state.pendingPermissions[tab_id] ?? [];
       if (existing.some((p) => p.request_id === req.request_id)) {
-        return state;
+        return nextVersion === state.approvalsVersion
+          ? state
+          : { ...state, approvalsVersion: nextVersion };
       }
-      if (!isReplay && typeof window !== "undefined" && "Notification" in window) {
+      if (typeof window !== "undefined" && "Notification" in window) {
         if (window.Notification.permission === "granted") {
           const title = req.is_read_only_subagent
             ? "只读子代理请求权限"
@@ -1001,27 +1120,19 @@ function applyWsEnvelope(
           new window.Notification(title, { body: toolTitle });
         }
       }
-      const logs = appendLog(state.logs, tab_id, {
-        id: nextId("log"),
-        category: "acp",
-        timestamp,
-        summary: `permission_requested (${req.request_id})`,
-        raw: payload,
-      });
       return {
         ...state,
         pendingPermissions: {
           ...state.pendingPermissions,
           [tab_id]: [...existing, req],
         },
+        approvalsVersion: nextVersion,
         logs,
       };
     }
 
     case "permission_resolved": {
-      const p = payload as { request_id: string };
-      const existing = state.pendingPermissions[tab_id] ?? [];
-      const filtered = existing.filter((item) => item.request_id !== p.request_id);
+      const p = payload as { request_id: string; approvals_version?: number };
       const logs = appendLog(state.logs, tab_id, {
         id: nextId("log"),
         category: "acp",
@@ -1029,28 +1140,28 @@ function applyWsEnvelope(
         summary: `permission_resolved (${p.request_id})`,
         raw: payload,
       });
+      if (isReplay) {
+        return { ...state, logs };
+      }
+      const nextPermissions = removePendingItemById(
+        state.pendingPermissions,
+        p.request_id,
+        tab_id
+      );
+      const nextVersion = Math.max(
+        state.approvalsVersion,
+        typeof p.approvals_version === "number" ? p.approvals_version : 0
+      );
       return {
         ...state,
-        pendingPermissions: {
-          ...state.pendingPermissions,
-          [tab_id]: filtered,
-        },
+        pendingPermissions: nextPermissions,
+        approvalsVersion: nextVersion,
         logs,
       };
     }
 
     case "elicitation_requested": {
       const req = payload as ElicitationRequestPayload;
-      const existing = state.pendingElicitations[tab_id] ?? [];
-      if (existing.some((item) => item.request_id === req.request_id)) {
-        return state;
-      }
-      if (!isReplay && typeof window !== "undefined" && "Notification" in window) {
-        if (window.Notification.permission === "granted") {
-          const title = req.mode === "url" ? "Agent 请求打开外部链接" : "Agent 请求补充信息";
-          new window.Notification(title, { body: req.message });
-        }
-      }
       const logs = appendLog(state.logs, tab_id, {
         id: nextId("log"),
         category: "acp",
@@ -1058,20 +1169,38 @@ function applyWsEnvelope(
         summary: `elicitation_requested (${req.mode}, ${req.request_id})`,
         raw: payload,
       });
+      if (isReplay) {
+        return { ...state, logs };
+      }
+      const nextVersion = Math.max(
+        state.approvalsVersion,
+        typeof req.approvals_version === "number" ? req.approvals_version : 0
+      );
+      const existing = state.pendingElicitations[tab_id] ?? [];
+      if (existing.some((item) => item.request_id === req.request_id)) {
+        return nextVersion === state.approvalsVersion
+          ? state
+          : { ...state, approvalsVersion: nextVersion };
+      }
+      if (typeof window !== "undefined" && "Notification" in window) {
+        if (window.Notification.permission === "granted") {
+          const title = req.mode === "url" ? "Agent 请求打开外部链接" : "Agent 请求补充信息";
+          new window.Notification(title, { body: req.message });
+        }
+      }
       return {
         ...state,
         pendingElicitations: {
           ...state.pendingElicitations,
           [tab_id]: [...existing, req],
         },
+        approvalsVersion: nextVersion,
         logs,
       };
     }
 
     case "elicitation_resolved": {
-      const p = payload as { request_id: string };
-      const existing = state.pendingElicitations[tab_id] ?? [];
-      const filtered = existing.filter((item) => item.request_id !== p.request_id);
+      const p = payload as { request_id: string; approvals_version?: number };
       const logs = appendLog(state.logs, tab_id, {
         id: nextId("log"),
         category: "acp",
@@ -1079,14 +1208,28 @@ function applyWsEnvelope(
         summary: `elicitation_resolved (${p.request_id})`,
         raw: payload,
       });
+      if (isReplay) {
+        return { ...state, logs };
+      }
+      const nextElicitations = removePendingItemById(
+        state.pendingElicitations,
+        p.request_id,
+        tab_id
+      );
+      const nextVersion = Math.max(
+        state.approvalsVersion,
+        typeof p.approvals_version === "number" ? p.approvals_version : 0
+      );
       return {
         ...state,
-        pendingElicitations: {
-          ...state.pendingElicitations,
-          [tab_id]: filtered,
-        },
+        pendingElicitations: nextElicitations,
+        approvalsVersion: nextVersion,
         logs,
       };
+    }
+
+    case "approvals_synced": {
+      return applyApprovalsSnapshot(state, payload as PendingApprovalsSnapshot, true);
     }
 
     case "elicitation_completed": {
@@ -1208,7 +1351,33 @@ function reducer(state: HubState, action: Action): HubState {
         state.secondaryTabId && sessions[state.secondaryTabId]
           ? state.secondaryTabId
           : null;
-      return { ...state, sessions, sessionOrder: order, activeTabId, secondaryTabId };
+      let pendingPermissions = state.pendingPermissions;
+      for (const tid of Object.keys(pendingPermissions)) {
+        if (!sessions[tid]) {
+          if (pendingPermissions === state.pendingPermissions) {
+            pendingPermissions = { ...state.pendingPermissions };
+          }
+          delete pendingPermissions[tid];
+        }
+      }
+      let pendingElicitations = state.pendingElicitations;
+      for (const tid of Object.keys(pendingElicitations)) {
+        if (!sessions[tid]) {
+          if (pendingElicitations === state.pendingElicitations) {
+            pendingElicitations = { ...state.pendingElicitations };
+          }
+          delete pendingElicitations[tid];
+        }
+      }
+      return {
+        ...state,
+        sessions,
+        sessionOrder: order,
+        activeTabId,
+        secondaryTabId,
+        pendingPermissions,
+        pendingElicitations,
+      };
     }
 
     case "HYDRATE_TAB_EVENTS": {
@@ -1216,8 +1385,6 @@ function reducer(state: HubState, action: Action): HubState {
         ...state,
         timelines: { ...state.timelines, [action.tabId]: [] },
         logs: { ...state.logs, [action.tabId]: [] },
-        pendingPermissions: { ...state.pendingPermissions, [action.tabId]: [] },
-        pendingElicitations: { ...state.pendingElicitations, [action.tabId]: [] },
         activeUrlElicitations: { ...state.activeUrlElicitations, [action.tabId]: [] },
       };
       for (const env of action.events) {
@@ -1244,6 +1411,27 @@ function reducer(state: HubState, action: Action): HubState {
         }
       }
       return next;
+    }
+
+    case "SYNC_APPROVALS":
+      return applyApprovalsSnapshot(state, action.snapshot, Boolean(action.force));
+
+    case "REMOVE_PENDING_PERMISSION": {
+      const nextPermissions = removePendingItemById(
+        state.pendingPermissions,
+        action.requestId
+      );
+      if (nextPermissions === state.pendingPermissions) return state;
+      return { ...state, pendingPermissions: nextPermissions };
+    }
+
+    case "REMOVE_PENDING_ELICITATION": {
+      const nextElicitations = removePendingItemById(
+        state.pendingElicitations,
+        action.requestId
+      );
+      if (nextElicitations === state.pendingElicitations) return state;
+      return { ...state, pendingElicitations: nextElicitations };
     }
 
     case "SELECT_TAB": {
@@ -1666,6 +1854,7 @@ function reducer(state: HubState, action: Action): HubState {
         authStatus: action.authStatus,
         authRequired: action.authRequired,
         wsConnected: action.authStatus === "authenticated" ? state.wsConnected : false,
+        approvalsVersion: action.authStatus === "authenticated" ? state.approvalsVersion : 0,
       };
 
     case "WS_EVENT_BATCH": {
@@ -2042,8 +2231,8 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
   }, [checkAuthStatus]);
 
   const hydrateTabEvents = useCallback(
-    async (tabId: string) => {
-      if (hydratedTabsRef.current.has(tabId)) return;
+    async (tabId: string, force = false) => {
+      if (!force && hydratedTabsRef.current.has(tabId)) return;
       hydratedTabsRef.current.add(tabId);
       try {
         const res = await fetch(`/api/sessions/${encodeURIComponent(tabId)}/events`);
@@ -2067,17 +2256,32 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     [dispatch]
   );
 
-  useEffect(() => {
-    if (authStatus !== "authenticated") return;
-    let active = true;
-    (async () => {
+  const initialBootstrapOkRef = useRef(false);
+  const lastSyncAtRef = useRef(0);
+
+  const syncFromServer = useCallback(
+    async (opts?: {
+      includeAgents?: boolean;
+      rehydrateAllTabs?: boolean;
+      rehydrateVisibleTabs?: boolean;
+      forceApprovals?: boolean;
+    }) => {
+      const includeAgents = opts?.includeAgents ?? false;
+      const rehydrateAllTabs = opts?.rehydrateAllTabs ?? false;
+      const rehydrateVisibleTabs = opts?.rehydrateVisibleTabs ?? false;
+      const forceApprovals = opts?.forceApprovals ?? false;
+      lastSyncAtRef.current = Date.now();
       try {
-        const [agentsRes, sessionsRes] = await Promise.all([
-          fetch("/api/agents"),
+        const [agentsRes, sessionsRes, approvalsRes] = await Promise.all([
+          includeAgents ? fetch("/api/agents") : Promise.resolve(null),
           fetch("/api/sessions"),
+          fetch("/api/approvals"),
         ]);
-        if (!active) return;
-        if (agentsRes.status === 401 || sessionsRes.status === 401) {
+        if (
+          agentsRes?.status === 401 ||
+          sessionsRes.status === 401 ||
+          approvalsRes.status === 401
+        ) {
           dispatch({
             type: "SET_AUTH_STATE",
             authStatus: "required",
@@ -2085,30 +2289,64 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
           });
           return;
         }
-        if (agentsRes.ok) {
+        if (agentsRes?.ok) {
           const agents = (await agentsRes.json()) as AgentInfo[];
           dispatch({ type: "SET_AGENTS", agents });
         }
         if (sessionsRes.ok) {
           const sessions = (await sessionsRes.json()) as SessionSnapshot[];
+          initialBootstrapOkRef.current = true;
           dispatch({ type: "HYDRATE_SESSIONS", sessions });
-          for (const s of sessions) {
-            void hydrateTabEvents(s.tab_id);
+          if (rehydrateAllTabs) {
+            for (const s of sessions) {
+              void hydrateTabEvents(s.tab_id);
+            }
+          } else if (rehydrateVisibleTabs) {
+            hydratedTabsRef.current.clear();
+            const current = store.getState();
+            const visibleIds = new Set<string>();
+            if (current.activeTabId && current.sessions[current.activeTabId]) {
+              visibleIds.add(current.activeTabId);
+            }
+            if (
+              current.splitMode &&
+              current.secondaryTabId &&
+              current.sessions[current.secondaryTabId]
+            ) {
+              visibleIds.add(current.secondaryTabId);
+            }
+            for (const tid of visibleIds) {
+              void hydrateTabEvents(tid, true);
+            }
           }
         }
+        if (approvalsRes.ok) {
+          const snapshot = (await approvalsRes.json()) as PendingApprovalsSnapshot;
+          dispatch({ type: "SYNC_APPROVALS", snapshot, force: forceApprovals });
+        }
       } catch {
-        // Initial fetch failure will recover on WS reconnect.
+        // Transient network failure will recover on WS reconnect or next focus.
       }
-    })();
+    },
+    [dispatch, hydrateTabEvents, store]
+  );
 
-    return () => {
-      active = false;
-    };
-  }, [authStatus, hydrateTabEvents, dispatch]);
+  useEffect(() => {
+    if (authStatus !== "authenticated") {
+      initialBootstrapOkRef.current = false;
+      return;
+    }
+    void syncFromServer({
+      includeAgents: true,
+      rehydrateAllTabs: true,
+      forceApprovals: false,
+    });
+  }, [authStatus, syncFromServer]);
 
   useEffect(() => {
     if (authStatus !== "authenticated") return;
     let closedByCleanup = false;
+    let hasConnectedOnce = false;
     let ws: WebSocket | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let retryMs = 500;
@@ -2152,12 +2390,26 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
 
     const connect = () => {
       if (closedByCleanup) return;
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       ws = new WebSocket(`${proto}//${window.location.host}/ws`);
 
       ws.onopen = () => {
         retryMs = 500;
+        const isReconnect = hasConnectedOnce;
+        hasConnectedOnce = true;
         dispatch({ type: "SET_WS_CONNECTED", connected: true });
+        if (isReconnect || !initialBootstrapOkRef.current) {
+          void syncFromServer({
+            includeAgents: true,
+            rehydrateVisibleTabs: isReconnect,
+            rehydrateAllTabs: !initialBootstrapOkRef.current,
+            forceApprovals: true,
+          });
+        }
       };
 
       ws.onmessage = (evt) => {
@@ -2178,6 +2430,16 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
           } else {
             if (pending.length > 0) flush();
             dispatch({ type: "WS_EVENT", envelope });
+            if (
+              envelope.type === "approvals_synced" &&
+              (envelope.payload as PendingApprovalsSnapshot | undefined)?.reason === "lagged"
+            ) {
+              void syncFromServer({
+                includeAgents: false,
+                rehydrateVisibleTabs: true,
+                forceApprovals: false,
+              });
+            }
           }
         } catch {
           // Ignore malformed frame
@@ -2199,16 +2461,48 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       };
     };
 
+    const handleResumeSync = () => {
+      if (closedByCleanup) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      if (!ws || ws.readyState === WebSocket.CLOSED) {
+        retryMs = 500;
+        connect();
+      }
+      if (Date.now() - lastSyncAtRef.current >= 1500) {
+        void syncFromServer({
+          includeAgents: false,
+          rehydrateVisibleTabs: false,
+          forceApprovals: false,
+        });
+      }
+    };
+
     connect();
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleResumeSync);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", handleResumeSync);
+      window.addEventListener("focus", handleResumeSync);
+    }
 
     return () => {
       closedByCleanup = true;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleResumeSync);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", handleResumeSync);
+        window.removeEventListener("focus", handleResumeSync);
+      }
       cancelScheduledFlush();
       pending = [];
       if (retryTimer) clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [authStatus, checkAuthStatus, dispatch]);
+  }, [authStatus, checkAuthStatus, dispatch, syncFromServer]);
 
   const selectTab = useCallback(
     (tabId: string, pane: PaneTarget = "primary") => {
@@ -2687,12 +2981,24 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(decision),
       });
+      if (res.status === 404) {
+        // Already resolved or cancelled on another frontend — remove stale entry
+        // and reconcile sessions/approvals with the server instead of getting stuck.
+        dispatch({ type: "REMOVE_PENDING_PERMISSION", requestId });
+        void syncFromServer({
+          includeAgents: false,
+          rehydrateVisibleTabs: false,
+          forceApprovals: false,
+        });
+        return;
+      }
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(body.error ?? `Failed to resolve permission (${res.status})`);
       }
+      dispatch({ type: "REMOVE_PENDING_PERMISSION", requestId });
     },
-    []
+    [dispatch, syncFromServer]
   );
 
   const resolveElicitation = useCallback(
@@ -2707,10 +3013,22 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(decision),
       });
+      if (res.status === 404) {
+        // Already resolved or cancelled on another frontend — remove stale entry
+        // and reconcile sessions/approvals with the server instead of getting stuck.
+        dispatch({ type: "REMOVE_PENDING_ELICITATION", requestId });
+        void syncFromServer({
+          includeAgents: false,
+          rehydrateVisibleTabs: false,
+          forceApprovals: false,
+        });
+        return;
+      }
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(body.error ?? `Failed to resolve elicitation (${res.status})`);
       }
+      dispatch({ type: "REMOVE_PENDING_ELICITATION", requestId });
       if (
         decision.action === "accept" &&
         tabId &&
@@ -2730,7 +3048,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         });
       }
     },
-    []
+    [dispatch, syncFromServer]
   );
 
   const dismissUrlElicitation = useCallback((tabId: string, elicitationId: string) => {

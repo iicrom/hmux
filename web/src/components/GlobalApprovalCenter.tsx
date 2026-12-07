@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   selectAllPendingElicitations,
   selectAllPendingPermissions,
@@ -43,6 +43,13 @@ const GlobalApprovalCenterInner: React.FC = () => {
     useHubActions();
 
   const [submittingId, setSubmittingId] = useState<string | null>(null);
+  const [errorById, setErrorById] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (!approvalCenterOpen) {
+      setErrorById({});
+    }
+  }, [approvalCenterOpen]);
 
   // Tabs currently visible in the primary/secondary panes.
   const visibleTabIds = useMemo(() => {
@@ -72,8 +79,19 @@ const GlobalApprovalCenterInner: React.FC = () => {
     decision: { outcome: "selected"; option_id: string } | { outcome: "cancelled" }
   ) => {
     setSubmittingId(requestId);
+    setErrorById((prev) => {
+      if (!(requestId in prev)) return prev;
+      const next = { ...prev };
+      delete next[requestId];
+      return next;
+    });
     try {
       await resolvePermission(requestId, decision);
+    } catch (err) {
+      setErrorById((prev) => ({
+        ...prev,
+        [requestId]: err instanceof Error ? err.message : String(err),
+      }));
     } finally {
       setSubmittingId(null);
     }
@@ -97,6 +115,7 @@ const GlobalApprovalCenterInner: React.FC = () => {
     const rawInput = tc?.rawInput;
     const fileTargets = extractToolFileTargets(tc, session?.cwd);
     const isBusy = submittingId === request.request_id;
+    const cardError = errorById[request.request_id];
 
     return (
       <div
@@ -215,6 +234,9 @@ const GlobalApprovalCenterInner: React.FC = () => {
             取消请求
           </button>
         </div>
+        {cardError && (
+          <div className="mt-2 text-xs text-rose-500">{cardError}</div>
+        )}
       </div>
     );
   };

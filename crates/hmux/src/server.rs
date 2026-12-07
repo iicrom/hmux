@@ -13,7 +13,7 @@ use crate::protocol::{
     InternalWaitSubAgentsRequest, LoadHistoricalSessionRequest, PermissionDecisionRequest,
     ProbeAgentModesRequest, ProjectCheckResponse, SaveProjectCollaborationRequest,
     SendPromptRequest, ServerInfoResponse, SetConfigOptionRequest, SetSessionModePayload,
-    TestAgentQuotaRequest, UpdateSessionCollaborationRequest, now_millis,
+    TestAgentQuotaRequest, UpdateSessionCollaborationRequest, WsEnvelope, WsEventType, now_millis,
 };
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket};
@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
 use tokio_stream::StreamExt;
@@ -109,6 +110,7 @@ pub fn build_router_with_control(
         .route("/api/sessions/{tab_id}/mode", post(set_session_mode))
         .route("/api/sessions/{tab_id}/collaboration", put(update_session_collab))
         .route("/api/sessions/{tab_id}/cancel", post(cancel_session))
+        .route("/api/approvals", get(list_pending_approvals))
         .route("/api/permissions/{request_id}", post(resolve_permission))
         .route("/api/elicitations/{request_id}", post(resolve_elicitation))
         .route("/ws", get(ws_handler))
@@ -1930,6 +1932,11 @@ async fn close_session(
     }
 }
 
+async fn list_pending_approvals(State(state): State<AppState>) -> Json<Value> {
+    let snap = state.manager.list_pending_approvals(None).await;
+    Json(serde_json::to_value(snap).unwrap_or_else(|_| json!({ "version": 0, "permissions": {}, "elicitations": {} })))
+}
+
 async fn resolve_permission(
     State(state): State<AppState>,
     Path(request_id): Path<String>,
@@ -1961,7 +1968,24 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl
 }
 
 async fn handle_ws_connection(mut socket: WebSocket, state: AppState) {
+    // Subscribe before taking the initial snapshot so any approval change that happens
+    // concurrently is still delivered on the stream after the snapshot (subscribe-before-snapshot).
     let mut rx = BroadcastStream::new(state.manager.subscribe());
+
+    let initial_approvals = state.manager.list_pending_approvals(Some("connected")).await;
+    if let Ok(text) = serde_json::to_string(&WsEnvelope::new(
+        WsEventType::ApprovalsSynced,
+        "",
+        None,
+        serde_json::to_value(&initial_approvals).unwrap_or_default(),
+    )) && socket.send(Message::Text(text.into())).await.is_err()
+    {
+        return;
+    }
+
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_interval.tick().await;
 
     loop {
         tokio::select! {
@@ -1975,10 +1999,27 @@ async fn handle_ws_connection(mut socket: WebSocket, state: AppState) {
                         }
                     }
                     Some(Err(_lagged)) => {
-                        // Broadcast receiver lagged; continue receiving subsequent events.
+                        // Broadcast receiver lagged and dropped events (which may include
+                        // permission_resolved / elicitation_resolved). Push an authoritative
+                        // approvals snapshot so clients reconcile stale items immediately.
+                        let synced = state.manager.list_pending_approvals(Some("lagged")).await;
+                        if let Ok(text) = serde_json::to_string(&WsEnvelope::new(
+                            WsEventType::ApprovalsSynced,
+                            "",
+                            None,
+                            serde_json::to_value(&synced).unwrap_or_default(),
+                        )) && socket.send(Message::Text(text.into())).await.is_err()
+                        {
+                            break;
+                        }
                         continue;
                     }
                     None => break,
+                }
+            }
+            _ = ping_interval.tick() => {
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
                 }
             }
             incoming = socket.recv() => {

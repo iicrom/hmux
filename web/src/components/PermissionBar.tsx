@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { useHubActions, useHubSelector } from "../store/hubStore";
 import type { PermissionOption, PermissionRequestPayload } from "../types/protocol";
 import { extractToolFileTargets, formatRelativePath } from "../utils/fileLinks";
@@ -15,11 +15,17 @@ export const PermissionBar = memo(function PermissionBar({ tabId }: { tabId: str
   const queue = useHubSelector((s) => s.pendingPermissions[tabId] ?? EMPTY_PERMISSIONS);
   const sessionCwd = useHubSelector((s) => s.sessions[tabId]?.cwd ?? null);
   const current = queue[0];
+  const currentRequestId = current?.request_id ?? null;
   const tc = current?.toolCall ?? current?.tool_call;
   const fileTargets = useMemo(
     () => extractToolFileTargets(tc, sessionCwd),
     [tc, sessionCwd]
   );
+
+  useEffect(() => {
+    setError(null);
+    setShowDetails(false);
+  }, [currentRequestId]);
 
   if (!current) return null;
 
