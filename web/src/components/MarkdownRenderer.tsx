@@ -12,7 +12,9 @@ import remarkMath, { type Options as RemarkMathOptions } from "remark-math";
 import { useHubActions } from "../store/hubStore";
 import { buildFsRawUrl, parseFileLinkHref, resolveLocalImageSrc } from "../utils/fileLinks";
 import { preprocessMarkdownMath } from "../utils/markdownMath";
+import { isMermaidLanguage } from "../utils/mermaid";
 import { IconCheck, IconCopy, IconFile } from "./Icons";
+import { MermaidBlock } from "./MermaidBlock";
 
 const REMARK_MATH_OPTIONS: RemarkMathOptions = {
   singleDollarTextMath: false,
@@ -55,18 +57,26 @@ const markdownUrlTransform: UrlTransform = (url) => {
   return defaultUrlTransform(url);
 };
 
-interface MarkdownFileContextValue {
+interface MarkdownRenderContextValue {
   baseDir?: string | null;
+  isStreaming?: boolean;
 }
 
-const MarkdownFileContext = createContext<MarkdownFileContextValue>({});
+const MarkdownRenderContext = createContext<MarkdownRenderContextValue>({});
+
+function extractCodeText(children: React.ReactNode): string {
+  const text = Array.isArray(children)
+    ? children.map((part) => (typeof part === "string" ? part : String(part ?? ""))).join("")
+    : String(children ?? "");
+  return text.replace(/\n$/, "");
+}
 
 const CodeBlockWithCopy: React.FC<{
   className?: string;
   children?: React.ReactNode;
 }> = ({ className, children }) => {
   const [copied, setCopied] = useState(false);
-  const rawText = String(children ?? "").replace(/\n$/, "");
+  const rawText = extractCodeText(children);
   const match = /language-([\w+-]+)/.exec(className || "");
   const lang = match?.[1] ?? "code";
 
@@ -115,7 +125,11 @@ const MarkdownPre: Components["pre"] = ({ children }) => (
 
 const MarkdownCode: Components["code"] = ({ className, children }) => {
   const inPre = useContext(PreBlockContext);
+  const { isStreaming } = useContext(MarkdownRenderContext);
   if (inPre) {
+    if (isMermaidLanguage(className)) {
+      return <MermaidBlock code={extractCodeText(children)} isStreaming={isStreaming} />;
+    }
     return <CodeBlockWithCopy className={className}>{children}</CodeBlockWithCopy>;
   }
   return <code className={className}>{children}</code>;
@@ -128,7 +142,7 @@ const MarkdownTable: Components["table"] = ({ children }) => (
 );
 
 const MarkdownAnchor: Components["a"] = ({ href, children, title }) => {
-  const { baseDir } = useContext(MarkdownFileContext);
+  const { baseDir } = useContext(MarkdownRenderContext);
   const { openFilePreview } = useHubActions();
   const fileTarget = useMemo(() => parseFileLinkHref(href, baseDir), [href, baseDir]);
 
@@ -164,7 +178,7 @@ const MarkdownAnchor: Components["a"] = ({ href, children, title }) => {
 };
 
 const MarkdownImage: Components["img"] = ({ src, alt, title }) => {
-  const { baseDir } = useContext(MarkdownFileContext);
+  const { baseDir } = useContext(MarkdownRenderContext);
   const { openFilePreview } = useHubActions();
   const { resolvedSrc, target } = useMemo(
     () => resolveLocalImageSrc(src, baseDir),
@@ -218,14 +232,16 @@ const MARKDOWN_COMPONENTS: Components = {
 const MarkdownRenderer = memo(function MarkdownRenderer({
   content,
   baseDir,
+  isStreaming = false,
 }: {
   content: string;
   baseDir?: string | null;
+  isStreaming?: boolean;
 }) {
-  const fileCtx = useMemo(() => ({ baseDir }), [baseDir]);
+  const renderCtx = useMemo(() => ({ baseDir, isStreaming }), [baseDir, isStreaming]);
   const processedContent = useMemo(() => preprocessMarkdownMath(content), [content]);
   return (
-    <MarkdownFileContext.Provider value={fileCtx}>
+    <MarkdownRenderContext.Provider value={renderCtx}>
       <ReactMarkdown
         remarkPlugins={REMARK_PLUGINS}
         rehypePlugins={REHYPE_PLUGINS}
@@ -234,7 +250,7 @@ const MarkdownRenderer = memo(function MarkdownRenderer({
       >
         {processedContent}
       </ReactMarkdown>
-    </MarkdownFileContext.Provider>
+    </MarkdownRenderContext.Provider>
   );
 });
 MarkdownRenderer.displayName = "MarkdownRenderer";

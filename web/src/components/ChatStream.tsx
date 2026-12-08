@@ -47,20 +47,22 @@ MarkdownFallback.displayName = "MarkdownFallback";
 
 /**
  * Memoized, lazily-loaded markdown renderer. Keeps `react-markdown`,
- * `remark-gfm`, `remark-math`, `rehype-katex`, and `katex` out of the initial
- * bundle until the first markdown message renders, while short-circuiting
- * re-parses when `content` is unchanged.
+ * `remark-gfm`, `remark-math`, `rehype-katex`, `katex`, and on-demand `mermaid`
+ * out of the initial bundle until needed, while short-circuiting re-parses when
+ * `content` is unchanged.
  */
 const MemoMarkdown = memo(function MemoMarkdown({
   content,
   baseDir,
+  isStreaming = false,
 }: {
   content: string;
   baseDir?: string | null;
+  isStreaming?: boolean;
 }) {
   return (
     <Suspense fallback={<MarkdownFallback content={content} />}>
-      <LazyMarkdownRenderer content={content} baseDir={baseDir} />
+      <LazyMarkdownRenderer content={content} baseDir={baseDir} isStreaming={isStreaming} />
     </Suspense>
   );
 });
@@ -144,7 +146,7 @@ const AssistantBubble = memo<{ text: string; isStreaming: boolean; baseDir?: str
           {split ? (
             <>
               {split.stable && <MemoMarkdown content={split.stable} baseDir={baseDir} />}
-              <MemoMarkdown content={deferredTail} baseDir={baseDir} />
+              <MemoMarkdown content={deferredTail} baseDir={baseDir} isStreaming={true} />
             </>
           ) : (
             <MemoMarkdown content={text} baseDir={baseDir} />
@@ -405,7 +407,7 @@ const ThoughtBlock = memo<{
               {split ? (
                 <>
                   {split.stable && <MemoMarkdown content={split.stable} baseDir={baseDir} />}
-                  <MemoMarkdown content={deferredTail} baseDir={baseDir} />
+                  <MemoMarkdown content={deferredTail} baseDir={baseDir} isStreaming={true} />
                 </>
               ) : (
                 <MemoMarkdown content={text} baseDir={baseDir} />

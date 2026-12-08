@@ -626,6 +626,34 @@ html.dark {
   word-break: break-word;
 }
 
+/* Mermaid Diagram Rendering inside Markdown */
+.hmux-mermaid-block {
+  cursor: default;
+}
+
+.hmux-mermaid-canvas {
+  cursor: zoom-in;
+}
+
+.hmux-mermaid-svg svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.hmux-mermaid-svg-fit svg {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto !important;
+  height: auto !important;
+}
+
+.hmux-mermaid-svg-zoomed svg {
+  width: 100% !important;
+  max-width: none !important;
+  height: auto !important;
+}
+
 /* Thinking / Reasoning Card Styling */
 @keyframes hmux-thought-shimmer {
   0% {
@@ -776,6 +804,14 @@ html.dark {
 .hmux-thought-markdown .katex-display {
   margin: 0.45rem 0;
   padding: 0.15rem 0.1rem;
+}
+
+.hmux-thought-markdown .hmux-mermaid-block {
+  margin: 0.45rem 0;
+}
+
+.hmux-thought-markdown .hmux-mermaid-canvas {
+  padding: 0.75rem;
 }
 
 /* Off-screen layout skipping for long, scrollable lists */

@@ -1,7 +1,7 @@
 {
   "name": "hmux-web",
   "private": true,
-  "version": "0.3.3",
+  "version": "0.3.4",
   "type": "module",
   "description": "Hmux V0.1 single-window web console for the local ACP multiplexer",
   "scripts": {
@@ -14,6 +14,7 @@
   "dependencies": {
     "highlight.js": "^11.12.0",
     "katex": "^0.19.1",
+    "mermaid": "^12.4.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-markdown": "^10.1.0",
