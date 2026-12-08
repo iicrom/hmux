@@ -11,12 +11,16 @@ use crate::tui::ui::sidebar::status_symbol_and_color;
 use agent_client_protocol::v1::schema::{SessionConfigKind, SessionConfigOptionCategory};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Block, BorderType, Borders, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 use unicode_width::UnicodeWidthStr;
+
+const GUTTER: u16 = 1;
+const COMPOSER_PROMPT_W: u16 = 2;
+const COMPOSER_SEND_W: u16 = 6;
 
 #[derive(Debug, Clone, Default)]
 pub struct PaneRenderInfo {
@@ -33,6 +37,27 @@ fn format_k_tokens(tokens: u64) -> String {
     } else {
         tokens.to_string()
     }
+}
+
+fn spans_width(spans: &[Span<'static>]) -> u16 {
+    spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()) as u16)
+        .sum()
+}
+
+fn diff_line_stats(old: &str, new: &str) -> (usize, usize) {
+    let o: Vec<&str> = if old.is_empty() { Vec::new() } else { old.lines().collect() };
+    let n: Vec<&str> = new.lines().collect();
+    let mut pre = 0;
+    while pre < o.len() && pre < n.len() && o[pre] == n[pre] {
+        pre += 1;
+    }
+    let mut suf = 0;
+    while suf < o.len() - pre && suf < n.len() - pre && o[o.len() - 1 - suf] == n[n.len() - 1 - suf] {
+        suf += 1;
+    }
+    (n.len() - pre - suf, o.len() - pre - suf)
 }
 
 fn current_select_label(session: &SessionSnapshot, target: SessionConfigOptionCategory, fallback: &str) -> Option<String> {
@@ -75,87 +100,57 @@ fn render_empty_pane(
     focused: bool,
     hits: &mut HitMap,
 ) {
-    let border_color = if focused {
-        state.theme.border_focus
-    } else {
-        state.theme.border_subtle
-    };
-    let title = if pane == PaneTarget::Secondary {
-        " 副屏 (分屏对比) "
-    } else {
-        " Hmux 工作台 "
-    };
-    let block = Block::default()
-        .title(Line::from(Span::styled(
-            title,
-            Style::default()
-                .fg(if focused {
-                    state.theme.accent
-                } else {
-                    state.theme.text_secondary
-                })
-                .add_modifier(Modifier::BOLD),
-        )))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border_color))
-        .style(Style::default().bg(state.theme.bg_app));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let th = &state.theme;
+    frame.render_widget(Block::default().style(Style::default().bg(th.bg_app)), area);
     hits.push_hit(area, HitTarget::PaneFocus(pane));
 
-    if inner.width < 12 || inner.height < 6 {
+    let body = Rect::new(
+        area.x + GUTTER,
+        area.y,
+        area.width.saturating_sub(GUTTER * 2),
+        area.height,
+    );
+    if body.width < 12 || body.height < 6 {
         return;
     }
+    let bw = body.width as usize;
 
-    let mut lines = vec![
+    let key = Style::default().fg(th.accent).add_modifier(Modifier::BOLD);
+    let mut lines: Vec<Line<'static>> = vec![
         Line::default(),
         Line::from(Span::styled(
             if pane == PaneTarget::Secondary {
-                "选择或新建副屏并列会话"
+                "选择或新建副屏会话"
             } else {
-                "欢迎使用 Hmux 本地多 Agent 终端工作台"
+                "Hmux 本地多 Agent 终端工作台"
             },
             Style::default()
-                .fg(state.theme.text_primary)
+                .fg(if focused { th.accent } else { th.text_primary })
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
-            format!("当前工作目录: {}", state.default_cwd_string()),
-            Style::default().fg(state.theme.text_muted),
+            truncate_to_width(
+                &format!("当前工作目录  {}", state.default_cwd_string()),
+                bw,
+            ),
+            Style::default().fg(th.text_muted),
         )),
         Line::default(),
         Line::from(vec![
-            Span::styled(
-                " [n] 新建会话 ",
-                Style::default()
-                    .fg(state.theme.bg_app)
-                    .bg(state.theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                " [H] 恢复历史会话 ",
-                Style::default()
-                    .fg(state.theme.text_primary)
-                    .bg(state.theme.bg_surface),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                " [Ctrl+P] 命令面板 ",
-                Style::default()
-                    .fg(state.theme.text_secondary)
-                    .bg(state.theme.bg_surface),
-            ),
+            Span::styled("n", key),
+            Span::styled(" 新建会话    ", Style::default().fg(th.text_secondary)),
+            Span::styled("H", key),
+            Span::styled(" 恢复历史    ", Style::default().fg(th.text_secondary)),
+            Span::styled("^P", key),
+            Span::styled(" 命令面板", Style::default().fg(th.text_secondary)),
         ]),
         Line::default(),
         Line::from(Span::styled(
-            "提示: 退出 TUI (`Esc` -> `q` 或 `Ctrl+Q`) 后后台 hmux-server 持续运行",
-            Style::default().fg(state.theme.text_muted),
-        )),
-        Line::from(Span::styled(
-            "      可通过 `hmux ls` 查看会话，或 `hmux kill-server` 关闭后台服务",
-            Style::default().fg(state.theme.text_muted),
+            truncate_to_width(
+                "退出 TUI 后 hmux-server 仍在后台运行 · hmux ls 查看会话 · hmux kill-server 关闭服务",
+                bw,
+            ),
+            Style::default().fg(th.text_muted),
         )),
     ];
 
@@ -168,34 +163,24 @@ fn render_empty_pane(
     if !candidates.is_empty() {
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(
-            "已有会话可在此屏打开:",
+            "已有会话",
             Style::default()
-                .fg(state.theme.text_secondary)
+                .fg(th.text_secondary)
                 .add_modifier(Modifier::BOLD),
         )));
     }
 
-    let pad_y = inner.height.saturating_sub((lines.len() + candidates.len()).min(inner.height as usize) as u16) / 3;
-    let body_area = Rect::new(
-        inner.x + 2,
-        inner.y + pad_y,
-        inner.width.saturating_sub(4),
-        inner.height.saturating_sub(pad_y),
-    );
-    frame.render_widget(
-        Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
-        body_area,
-    );
+    let list_y = body.y + lines.len() as u16;
+    frame.render_widget(Paragraph::new(lines), body);
 
-    let list_y = body_area.y + 9;
     for (idx, s) in candidates.iter().take(6).enumerate() {
         let y = list_y + idx as u16;
-        if y >= inner.bottom() {
+        if y >= body.bottom() {
             break;
         }
-        let r = Rect::new(body_area.x, y, body_area.width.min(54), 1);
+        let r = Rect::new(body.x, y, body.width.min(54), 1);
         let label = format!(
-            " • {} ({}) [{}]",
+            "▸ {}  {}  {}",
             s.agent_name,
             s.cwd.file_name().and_then(|n| n.to_str()).unwrap_or(""),
             if s.depth > 0 { "子代理" } else { "主会话" }
@@ -203,9 +188,7 @@ fn render_empty_pane(
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 truncate_to_width(&label, r.width as usize),
-                Style::default()
-                    .fg(state.theme.text_primary)
-                    .bg(state.theme.bg_surface),
+                Style::default().fg(th.text_primary),
             ))),
             r,
         );
@@ -228,6 +211,7 @@ pub fn render_session_pane(
     pane: PaneTarget,
     hits: &mut HitMap,
 ) -> PaneRenderInfo {
+    let th = &state.theme;
     let focused = match pane {
         PaneTarget::Primary => state.focus == FocusZone::PrimaryPane,
         PaneTarget::Secondary => state.focus == FocusZone::SecondaryPane,
@@ -242,50 +226,24 @@ pub fn render_session_pane(
         return PaneRenderInfo::default();
     };
 
-    let border_color = if focused {
-        if pane == PaneTarget::Secondary {
-            state.theme.accent_secondary
-        } else {
-            state.theme.border_focus
-        }
-    } else {
-        state.theme.border_subtle
-    };
-
-    let pane_tag = if pane == PaneTarget::Primary { "主屏" } else { "副屏" };
-    let block = Block::default()
-        .title(Line::from(Span::styled(
-            format!(" {pane_tag} · {} ", session.agent_name),
-            Style::default()
-                .fg(if focused {
-                    state.theme.accent
-                } else {
-                    state.theme.text_secondary
-                })
-                .add_modifier(Modifier::BOLD),
-        )))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border_color))
-        .style(Style::default().bg(state.theme.bg_app));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    frame.render_widget(Block::default().style(Style::default().bg(th.bg_app)), area);
     hits.push_hit(area, HitTarget::PaneFocus(pane));
 
-    if inner.width < 12 || inner.height < 8 {
+    if area.width < 12 || area.height < 8 {
         return PaneRenderInfo::default();
     }
 
+    let content = Rect::new(
+        area.x + GUTTER,
+        area.y,
+        area.width.saturating_sub(GUTTER * 2),
+        area.height,
+    );
+
     let pane_state = state.pane_state(pane);
-    let pending_perm = state
-        .pending_permissions
-        .get(tid)
-        .and_then(|q| q.first());
+    let pending_perm = state.pending_permissions.get(tid).and_then(|q| q.first());
     let perm_count = state.pending_permissions.get(tid).map(Vec::len).unwrap_or(0);
-    let pending_elicit = state
-        .pending_elicitations
-        .get(tid)
-        .and_then(|q| q.first());
+    let pending_elicit = state.pending_elicitations.get(tid).and_then(|q| q.first());
     let elicit_count = state.pending_elicitations.get(tid).map(Vec::len).unwrap_or(0);
     let active_urls = state
         .active_url_elicitations
@@ -321,25 +279,36 @@ pub fn render_session_pane(
         0
     };
 
-    let composer_inner_w = inner.width.saturating_sub(10).max(8) as usize;
+    let composer_inner_w = content
+        .width
+        .saturating_sub(2 + COMPOSER_PROMPT_W + COMPOSER_SEND_W + 1)
+        .max(4) as usize;
     let (wrapped_composer, (cur_row, cur_col)) = pane_state.composer.visual_lines(composer_inner_w);
-    let composer_lines_h = wrapped_composer.len().clamp(1, 5) as u16;
-    let composer_box_h = composer_lines_h + 2; // borders + status error line handled cleanly
+    let composer_lines_h = wrapped_composer.len().clamp(1, 6) as u16;
+    let composer_box_h = composer_lines_h + 2;
     let error_line_h = if pane_state.send_error.is_some() { 1 } else { 0 };
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2),                               // header
-            Constraint::Min(3),                                  // chat stream
-            Constraint::Length(perm_h),                          // permission bar
-            Constraint::Length(elicit_h),                        // elicitation bar
-            Constraint::Length(composer_box_h + error_line_h),   // composer
+            Constraint::Length(3),                              // header + hairline
+            Constraint::Min(3),                                 // chat stream
+            Constraint::Length(perm_h),                         // permission bar
+            Constraint::Length(elicit_h),                       // elicitation bar
+            Constraint::Length(composer_box_h + error_line_h),  // composer
         ])
-        .split(inner);
+        .split(area);
 
-    // ---- 1. Header Bar ----
-    render_pane_header(frame, chunks[0], state, session, pane, hits);
+    // ---- 1. Header ----
+    render_pane_header(
+        frame,
+        Rect::new(content.x, chunks[0].y, content.width, chunks[0].height),
+        state,
+        session,
+        pane,
+        focused,
+        hits,
+    );
 
     // ---- 2. Chat Stream ----
     let chat_area = chunks[1];
@@ -382,7 +351,7 @@ pub fn render_session_pane(
     if let Some(perm) = pending_perm {
         render_inline_permission(
             frame,
-            chunks[2],
+            Rect::new(content.x, chunks[2].y, content.width, chunks[2].height),
             state,
             pane,
             pane_state,
@@ -397,7 +366,7 @@ pub fn render_session_pane(
     if let Some(el) = pending_elicit {
         elicit_cursor = render_inline_elicitation(
             frame,
-            chunks[3],
+            Rect::new(content.x, chunks[3].y, content.width, chunks[3].height),
             state,
             session.tab_id.as_str(),
             pane,
@@ -411,15 +380,18 @@ pub fn render_session_pane(
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(state.theme.status_elicit))
-            .style(Style::default().bg(state.theme.bg_panel));
+            .border_style(Style::default().fg(th.status_elicit))
+            .style(Style::default().bg(th.bg_panel));
         let u_inner = block.inner(chunks[3]);
         frame.render_widget(block, chunks[3]);
         if u_inner.height >= 1 {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    format!("等待外部链接完成回调: {}", first_url.url),
-                    Style::default().fg(state.theme.status_elicit),
+                    truncate_to_width(
+                        &format!("◆ 等待外部链接回调  {}", first_url.url),
+                        u_inner.width as usize,
+                    ),
+                    Style::default().fg(th.status_elicit),
                 ))),
                 u_inner,
             );
@@ -427,64 +399,77 @@ pub fn render_session_pane(
     }
 
     // ---- 5. Composer + Slash Popup ----
-    let composer_area = chunks[4];
+    let composer_slot = chunks[4];
     let composer_rect = Rect::new(
-        composer_area.x,
-        composer_area.y + error_line_h,
-        composer_area.width,
+        content.x,
+        composer_slot.y + error_line_h,
+        content.width,
         composer_box_h,
     );
     if let Some(err) = &pane_state.send_error {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                truncate_to_width(&format!("⚠ {err}"), composer_area.width as usize),
-                Style::default().fg(state.theme.status_error),
+                truncate_to_width(&format!("✕ {err}"), content.width as usize),
+                Style::default().fg(th.status_error),
             ))),
-            Rect::new(composer_area.x, composer_area.y, composer_area.width, 1),
+            Rect::new(content.x, composer_slot.y, content.width, 1),
         );
     }
 
     let can_send = matches!(session.status, TabStatus::Idle | TabStatus::Starting);
-    let comp_border_color = if focused && state.mode == InteractionMode::Input {
-        state.theme.border_focus
+    let input_active = focused
+        && state.mode == InteractionMode::Input
+        && matches!(state.modal, crate::tui::state::ActiveModal::None);
+    let comp_border_color = if input_active {
+        th.border_focus
     } else {
-        state.theme.border_subtle
-    };
-    let comp_title = if state.mode == InteractionMode::Input && focused {
-        " 输入 (Enter发送 · Shift+Enter/Ctrl+J换行 · /命令 · Esc导航) "
-    } else if can_send {
-        " 按 i / Enter 输入消息 "
-    } else {
-        " Agent 执行中 (Esc/K 停止) "
+        th.border_subtle
     };
     let comp_block = Block::default()
-        .title(Line::from(Span::styled(
-            truncate_to_width(comp_title, composer_rect.width.saturating_sub(2) as usize),
-            Style::default().fg(state.theme.text_muted),
-        )))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(comp_border_color))
-        .style(Style::default().bg(state.theme.bg_panel));
+        .style(Style::default().bg(th.bg_panel));
     let comp_inner = comp_block.inner(composer_rect);
     frame.render_widget(comp_block, composer_rect);
     hits.push_hit(composer_rect, HitTarget::PaneComposer(pane));
 
     let mut composer_cursor: Option<(u16, u16)> = None;
     if comp_inner.width >= 6 && comp_inner.height >= 1 {
-        let send_btn_w = 7u16;
-        let text_w = comp_inner.width.saturating_sub(send_btn_w + 1);
-        let text_rect = Rect::new(comp_inner.x, comp_inner.y, text_w, comp_inner.height);
-        let send_rect = Rect::new(comp_inner.x + text_w + 1, comp_inner.y, send_btn_w, 1);
+        let text_w = comp_inner
+            .width
+            .saturating_sub(COMPOSER_PROMPT_W + COMPOSER_SEND_W + 1);
+        let text_rect = Rect::new(
+            comp_inner.x + COMPOSER_PROMPT_W,
+            comp_inner.y,
+            text_w,
+            comp_inner.height,
+        );
+        let send_rect = Rect::new(
+            comp_inner.right().saturating_sub(COMPOSER_SEND_W),
+            comp_inner.y,
+            COMPOSER_SEND_W,
+            1,
+        );
+
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "› ",
+                Style::default().fg(if input_active { th.accent } else { th.text_muted }),
+            ))),
+            Rect::new(comp_inner.x, comp_inner.y, COMPOSER_PROMPT_W, 1),
+        );
 
         if pane_state.composer.is_empty() {
+            let hint = if can_send {
+                format!("给 {} 发送指令，/ 查看命令", session.agent_name)
+            } else {
+                "Agent 执行中 · Esc 或 K 停止".to_string()
+            };
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    truncate_to_width(
-                        &format!("给 {} 发送指令 (/help 查看斜杠命令)...", session.agent_name),
-                        text_w as usize,
-                    ),
-                    Style::default().fg(state.theme.text_muted),
+                    truncate_to_width(&hint, text_w as usize),
+                    Style::default().fg(th.text_muted),
                 ))),
                 text_rect,
             );
@@ -496,7 +481,7 @@ pub fn render_session_pane(
                 .iter()
                 .skip(scroll_r)
                 .take(max_vis)
-                .map(|l| Line::from(Span::styled(l.clone(), Style::default().fg(state.theme.text_primary))))
+                .map(|l| Line::from(Span::styled(l.clone(), Style::default().fg(th.text_primary))))
                 .collect();
             frame.render_widget(Paragraph::new(vis_lines), text_rect);
             let cy = text_rect.y + cur_row.saturating_sub(scroll_r) as u16;
@@ -506,16 +491,14 @@ pub fn render_session_pane(
 
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                " 发送▸ ",
+                " 发送 ",
                 if can_send && !pane_state.composer.is_empty() {
                     Style::default()
-                        .fg(state.theme.bg_app)
-                        .bg(state.theme.accent)
+                        .fg(th.bg_app)
+                        .bg(th.accent)
                         .add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default()
-                        .fg(state.theme.text_muted)
-                        .bg(state.theme.bg_surface)
+                    Style::default().fg(th.text_muted).bg(th.bg_surface)
                 },
             ))),
             send_rect,
@@ -523,11 +506,9 @@ pub fn render_session_pane(
         hits.push_hit(send_rect, HitTarget::PaneSend(pane));
     }
 
-    // Floating Slash Autocomplete Popup above composer
-    if focused
-        && state.mode == InteractionMode::Input
+    // Floating slash autocomplete popup above composer
+    if input_active
         && !pane_state.slash_dismissed
-        && matches!(state.modal, crate::tui::state::ActiveModal::None)
         && let Some(sq) = parse_slash_query(pane_state.composer.as_str())
     {
         let entries = build_slash_entries(session, &sq);
@@ -544,13 +525,13 @@ pub fn render_session_pane(
             crate::tui::ui::modals::clear_overlay_rect(frame, pop_rect);
             let pop_block = Block::default()
                 .title(Line::from(Span::styled(
-                    " / 斜杠命令补全 (↑/↓ 选择 · Tab/Enter 确认) ",
-                    Style::default().fg(state.theme.accent),
+                    " / 命令补全 ",
+                    Style::default().fg(th.text_muted),
                 )))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(state.theme.border_focus))
-                .style(Style::default().bg(state.theme.bg_panel));
+                .border_style(Style::default().fg(th.border_focus))
+                .style(Style::default().bg(th.bg_panel));
             let pop_inner = pop_block.inner(pop_rect);
             frame.render_widget(pop_block, pop_rect);
 
@@ -559,12 +540,12 @@ pub fn render_session_pane(
             for (row_off, (idx, entry)) in entries.iter().enumerate().skip(start).take(show_n).enumerate() {
                 let row_r = Rect::new(pop_inner.x, pop_inner.y + row_off as u16, pop_inner.width, 1);
                 let active = idx == sel;
-                let bg = if active { state.theme.bg_active } else { state.theme.bg_panel };
+                let bg = if active { th.bg_active } else { th.bg_panel };
                 let line = Line::from(vec![
                     Span::styled(
                         format!("{:<14}", truncate_to_width(&entry.title, 14)),
                         Style::default()
-                            .fg(state.theme.accent)
+                            .fg(th.accent)
                             .bg(bg)
                             .add_modifier(Modifier::BOLD),
                     ),
@@ -573,7 +554,7 @@ pub fn render_session_pane(
                             &format!(" {} [{}]", entry.subtitle, entry.category),
                             pop_inner.width.saturating_sub(14) as usize,
                         ),
-                        Style::default().fg(state.theme.text_secondary).bg(bg),
+                        Style::default().fg(th.text_secondary).bg(bg),
                     ),
                 ]);
                 frame.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), row_r);
@@ -582,10 +563,7 @@ pub fn render_session_pane(
         }
     }
 
-    let final_cursor = if focused
-        && state.mode == InteractionMode::Input
-        && matches!(state.modal, crate::tui::state::ActiveModal::None)
-    {
+    let final_cursor = if input_active {
         elicit_cursor.or(composer_cursor)
     } else {
         None
@@ -604,199 +582,203 @@ fn render_pane_header(
     state: &TuiState,
     session: &SessionSnapshot,
     pane: PaneTarget,
+    focused: bool,
     hits: &mut HitMap,
 ) {
-    if area.height < 2 || area.width < 10 {
+    if area.height < 1 || area.width < 10 {
         return;
     }
+    let th = &state.theme;
     let row1 = Rect::new(area.x, area.y, area.width, 1);
     let row2 = Rect::new(area.x, area.y + 1, area.width, 1);
 
+    // ---- Row 1: status · agent · title · badges ----
     let (dot, dot_color) = status_symbol_and_color(session.status, state.tick, state);
-    let mut left_spans = vec![
-        Span::styled(format!("{dot} "), Style::default().fg(dot_color)),
-        Span::styled(
-            session.agent_name.clone(),
-            Style::default()
-                .fg(state.theme.text_primary)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ];
-    if let Some(title) = session.title.as_deref() {
-        left_spans.push(Span::styled(
-            format!(" · {}", truncate_to_width(title, area.width.saturating_sub(32) as usize)),
-            Style::default().fg(state.theme.text_secondary),
-        ));
-    }
-    if session.depth > 0 {
-        left_spans.push(Span::styled(
-            if session.sub_agent_mode.as_deref() == Some("read-only") {
-                " [只读子代理]"
-            } else {
-                " [子代理]"
-            },
-            Style::default().fg(state.theme.status_warn),
-        ));
-        if let Some(m) = &session.applied_session_mode {
-            left_spans.push(Span::styled(
-                format!(" [ACP:{m}]"),
-                Style::default().fg(state.theme.accent_secondary),
-            ));
-        }
-        if let Some(m) = &session.applied_model {
-            left_spans.push(Span::styled(
-                format!(" [模型:{m}]"),
-                Style::default().fg(state.theme.accent),
-            ));
-        }
-    } else if session.collaboration_enabled {
-        left_spans.push(Span::styled(
-            format!(" [协作MCP D0..{}]", session.max_depth),
-            Style::default().fg(state.theme.accent),
-        ));
-    } else if session.mcp_injected {
-        left_spans.push(Span::styled(
-            " [协作MCP:暂停]",
-            Style::default().fg(state.theme.status_warn),
-        ));
-    }
-    frame.render_widget(Paragraph::new(Line::from(left_spans)), row1);
+    let name_color = if focused { th.accent } else { th.text_primary };
 
-    // Right actions on row 1
-    let mut rx = row1.right();
+    // Right actions are measured first so the left cluster can be budgeted against them.
     let can_stop = matches!(
         session.status,
         TabStatus::Running | TabStatus::WaitingPermission | TabStatus::WaitingElicitation
     );
-    let mut btns: Vec<(&str, Style, HitTarget)> = vec![(
-        " ×关闭 ",
-        Style::default()
-            .fg(state.theme.status_error)
-            .bg(state.theme.bg_surface),
+    let mut btns: Vec<(&str, Color, HitTarget)> = vec![(
+        "× 关闭",
+        th.status_error,
         HitTarget::PaneClose(pane),
     )];
     if can_stop {
-        btns.push((
-            " ■停止 ",
-            Style::default()
-                .fg(state.theme.status_warn)
-                .bg(state.theme.bg_surface),
-            HitTarget::PaneStop(pane),
-        ));
+        btns.push(("■ 停止", th.status_warn, HitTarget::PaneStop(pane)));
     }
     if state.split_mode && state.secondary_tab_id.is_some() {
-        btns.push((
-            " ⇄ ",
-            Style::default()
-                .fg(state.theme.text_secondary)
-                .bg(state.theme.bg_surface),
-            HitTarget::PaneSwap(pane),
-        ));
+        btns.push(("⇄", th.text_secondary, HitTarget::PaneSwap(pane)));
     }
     btns.push((
-        if state.split_mode { " 单屏 " } else { " 分屏 " },
-        Style::default()
-            .fg(state.theme.accent_secondary)
-            .bg(state.theme.bg_surface),
+        if state.split_mode { "单屏" } else { "分屏" },
+        th.accent_secondary,
         HitTarget::PaneToggleSplit(pane),
     ));
+    let right_w = btns
+        .iter()
+        .map(|(lbl, _, _)| UnicodeWidthStr::width(*lbl) as u16 + 2)
+        .sum::<u16>()
+        .saturating_sub(2)
+        .min(row1.width / 2);
+    let left_budget = row1.width.saturating_sub(right_w + 1);
 
-    for (lbl, st, target) in btns {
+    let mut left_spans = vec![
+        Span::styled(format!("{dot} "), Style::default().fg(dot_color)),
+        Span::styled(
+            session.agent_name.clone(),
+            Style::default().fg(name_color).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    let mut used = spans_width(&left_spans);
+
+    if let Some(title) = session.title.as_deref() {
+        let budget = (left_budget.saturating_sub(used + 2) as usize)
+            .min((area.width / 3).max(10) as usize);
+        if budget >= 4 {
+            let text = format!("  {}", truncate_to_width(title, budget.saturating_sub(2)));
+            used += UnicodeWidthStr::width(text.as_str()) as u16;
+            left_spans.push(Span::styled(text, Style::default().fg(th.text_muted)));
+        }
+    }
+
+    let mut badges: Vec<(String, Color)> = Vec::new();
+    if session.depth > 0 {
+        badges.push((
+            if session.sub_agent_mode.as_deref() == Some("read-only") {
+                "  只读子代理".to_string()
+            } else {
+                "  子代理".to_string()
+            },
+            th.status_warn,
+        ));
+        if let Some(m) = &session.applied_session_mode {
+            badges.push((format!("  ACP {m}"), th.accent_secondary));
+        }
+        if let Some(m) = &session.applied_model {
+            badges.push((format!("  模型 {m}"), th.accent));
+        }
+    } else if session.collaboration_enabled {
+        badges.push((format!("  协作 D0..{}", session.max_depth), th.accent));
+    } else if session.mcp_injected {
+        badges.push(("  协作已暂停".to_string(), th.status_warn));
+    }
+    for (text, color) in badges {
+        let w = UnicodeWidthStr::width(text.as_str()) as u16;
+        if used + w > left_budget {
+            break;
+        }
+        used += w;
+        left_spans.push(Span::styled(text, Style::default().fg(color)));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(left_spans)),
+        Rect::new(row1.x, row1.y, left_budget, 1),
+    );
+
+    // Right actions on row 1 — quiet text, no filled blocks
+    let mut rx = row1.right();
+    for (lbl, color, target) in btns {
         let w = UnicodeWidthStr::width(lbl) as u16;
-        if rx < row1.x + w + 12 {
+        if rx < row1.x + left_budget + w + 1 {
             break;
         }
         rx -= w;
         let r = Rect::new(rx, row1.y, w, 1);
-        frame.render_widget(Paragraph::new(Line::from(Span::styled(lbl, st))), r);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(lbl, Style::default().fg(color)))),
+            r,
+        );
         hits.push_hit(r, target);
-        rx = rx.saturating_sub(1);
+        rx = rx.saturating_sub(2);
     }
 
-    // Row 2: CWD, parent jump, model/effort pills, context usage
+    if area.height < 2 {
+        return;
+    }
+
+    // ---- Row 2: cwd · collaboration · model · mode · effort ----
     let mut x = row2.x;
     let max_x = row2.right();
-    let mut push_chip = |lbl: String, style: Style, target: Option<HitTarget>| {
-        let w = UnicodeWidthStr::width(lbl.as_str()) as u16;
-        if x + w > max_x {
+    let sep_style = Style::default().fg(th.text_muted);
+    let mut first = true;
+    let mut push_chip = |frame: &mut Frame,
+                         hits: &mut HitMap,
+                         lbl: &str,
+                         color: Color,
+                         target: Option<HitTarget>| {
+        let lead = if first { "" } else { "  ·  " };
+        first = false;
+        let lw = UnicodeWidthStr::width(lead) as u16;
+        let w = UnicodeWidthStr::width(lbl) as u16;
+        if x + lw + w > max_x {
             return;
         }
-        let r = Rect::new(x, row2.y, w, 1);
-        frame.render_widget(Paragraph::new(Line::from(Span::styled(lbl, style))), r);
-        if let Some(t) = target {
-            hits.push_hit(r, t);
+        let mut spans = Vec::new();
+        if lw > 0 {
+            spans.push(Span::styled(lead, sep_style));
         }
-        x += w + 1;
+        spans.push(Span::styled(lbl.to_string(), Style::default().fg(color)));
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect::new(x, row2.y, lw + w, 1),
+        );
+        if let Some(t) = target {
+            hits.push_hit(Rect::new(x + lw, row2.y, w, 1), t);
+        }
+        x += lw + w;
     };
 
     if let Some(pid) = &session.parent_tab_id {
-        push_chip(
-            " ↑父会话 ".to_string(),
-            Style::default()
-                .fg(state.theme.accent)
-                .bg(state.theme.bg_surface),
-            Some(HitTarget::PaneJumpParent(pid.clone())),
-        );
+        push_chip(frame, hits, "父会话", th.accent, Some(HitTarget::PaneJumpParent(pid.clone())));
     }
 
     if session.depth == 0 {
         let (lbl, fg) = if session.collaboration_enabled {
-            (
-                format!(" ⚙协作:D0..{} ", session.max_depth),
-                state.theme.accent,
-            )
+            (format!("协作 D0..{}", session.max_depth), th.accent)
         } else if session.mcp_injected {
-            (" ⚙协作:暂停 ".to_string(), state.theme.status_warn)
+            ("协作 已暂停".to_string(), th.status_warn)
         } else {
-            (" ⚙独立/协作 ".to_string(), state.theme.text_secondary)
+            ("独立 / 协作".to_string(), th.text_secondary)
         };
-        push_chip(
-            lbl,
-            Style::default().fg(fg).bg(state.theme.bg_surface),
-            Some(HitTarget::PaneEditCollab(pane)),
-        );
+        push_chip(frame, hits, &lbl, fg, Some(HitTarget::PaneEditCollab(pane)));
     }
 
     let cwd_str = session.cwd.display().to_string();
     let cwd_short = truncate_to_width(&cwd_str, (area.width / 3).max(12) as usize);
-    push_chip(
-        format!("📁 {cwd_short}"),
-        Style::default().fg(state.theme.text_muted),
-        Some(HitTarget::PaneCopyCwd(pane)),
-    );
+    push_chip(frame, hits, &cwd_short, th.text_muted, Some(HitTarget::PaneCopyCwd(pane)));
 
     if let Some(model) = current_select_label(session, SessionConfigOptionCategory::Model, "model") {
-        push_chip(
-            format!(" 模型:{} ", truncate_to_width(&model, 18)),
-            Style::default()
-                .fg(state.theme.text_primary)
-                .bg(state.theme.bg_surface),
-            Some(HitTarget::PaneSelectModel(pane)),
-        );
+        let lbl = format!("模型 {}", truncate_to_width(&model, 18));
+        push_chip(frame, hits, &lbl, th.text_primary, Some(HitTarget::PaneSelectModel(pane)));
     }
     if let Some(mode_lbl) = current_session_mode_label(session) {
         let clickable = session.session_modes.is_some()
             || find_config_option(&session.config_options, SessionConfigOptionCategory::Mode, "mode")
                 .is_some();
+        let lbl = format!("模式 {}", truncate_to_width(&mode_lbl, 12));
         push_chip(
-            format!(" 模式:{} ", truncate_to_width(&mode_lbl, 12)),
-            Style::default()
-                .fg(state.theme.status_warn)
-                .bg(state.theme.bg_surface),
+            frame,
+            hits,
+            &lbl,
+            th.status_warn,
             clickable.then_some(HitTarget::PaneSelectMode(pane)),
         );
     }
     if let Some(effort) = current_select_label(session, SessionConfigOptionCategory::ThoughtLevel, "effort") {
+        let lbl = format!("推理 {}", truncate_to_width(&effort, 10));
         push_chip(
-            format!(" 推理:{} ", truncate_to_width(&effort, 10)),
-            Style::default()
-                .fg(state.theme.accent_secondary)
-                .bg(state.theme.bg_surface),
+            frame,
+            hits,
+            &lbl,
+            th.accent_secondary,
             Some(HitTarget::PaneSelectEffort(pane)),
         );
     }
 
-    // Context window & cost on right side of row 2
+    // Context window & cost, right-aligned on row 2
     if let (Some(used), Some(win)) = (session.context_used, session.context_window)
         && win > 0
     {
@@ -806,21 +788,34 @@ fn render_pane_header(
             .as_ref()
             .map(|c| format!(" · {:.3}{}", c.amount, c.currency))
             .unwrap_or_default();
-        let ctx_lbl = format!("{}% ({}/{}){}", pct, format_k_tokens(used), format_k_tokens(win), cost_str);
+        let ctx_lbl = format!(
+            "{}% · {}/{}{}",
+            pct,
+            format_k_tokens(used),
+            format_k_tokens(win),
+            cost_str
+        );
         let cw = UnicodeWidthStr::width(ctx_lbl.as_str()) as u16;
-        if max_x >= x + cw + 1 {
+        if max_x >= x + cw + 2 {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     ctx_lbl,
-                    Style::default().fg(if pct >= 85 {
-                        state.theme.status_warn
-                    } else {
-                        state.theme.text_muted
-                    }),
+                    Style::default().fg(if pct >= 85 { th.status_warn } else { th.text_muted }),
                 ))),
                 Rect::new(max_x - cw, row2.y, cw, 1),
             );
         }
+    }
+
+    // ---- Row 3: hairline ----
+    if area.height >= 3 {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "─".repeat(area.width as usize),
+                Style::default().fg(th.divider),
+            ))),
+            Rect::new(area.x, area.y + 2, area.width, 1),
+        );
     }
 }
 
@@ -836,7 +831,14 @@ fn render_chat_stream(
     focused: bool,
     hits: &mut HitMap,
 ) -> (usize, usize) {
-    let inner_w = area.width.saturating_sub(2).max(12) as usize;
+    let th = &state.theme;
+    let text_rect = Rect::new(
+        area.x + GUTTER,
+        area.y,
+        area.width.saturating_sub(GUTTER * 2),
+        area.height,
+    );
+    let inner_w = text_rect.width.max(12) as usize;
     let vh = area.height as usize;
 
     if timeline.is_empty() {
@@ -845,37 +847,39 @@ fn render_chat_stream(
             Line::from(Span::styled(
                 format!("与 {} 开始对话", session.agent_name),
                 Style::default()
-                    .fg(state.theme.text_primary)
+                    .fg(th.text_primary)
                     .add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
-                format!(
-                    "目录: {}{}",
-                    session.cwd.display(),
-                    if session.collaboration_enabled {
-                        " · 已启用 Loopback MCP 协作"
-                    } else {
-                        ""
-                    }
+                truncate_to_width(
+                    &format!(
+                        "{}{}",
+                        session.cwd.display(),
+                        if session.collaboration_enabled {
+                            " · 已启用协作"
+                        } else {
+                            ""
+                        }
+                    ),
+                    inner_w,
                 ),
-                Style::default().fg(state.theme.text_muted),
+                Style::default().fg(th.text_muted),
             )),
         ];
         if let Some(err) = &session.error_message {
             lines.push(Line::default());
             lines.push(Line::from(Span::styled(
-                format!("错误: {err}"),
-                Style::default().fg(state.theme.status_error),
+                truncate_to_width(&format!("✕ {err}"), inner_w),
+                Style::default().fg(th.status_error),
             )));
         }
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(
-            "推荐快捷提问 (点击即可发送):",
-            Style::default().fg(state.theme.text_secondary),
+            "推荐提问（点击发送）",
+            Style::default().fg(th.text_muted),
         )));
-
-        let body_r = Rect::new(area.x + 1, area.y, area.width.saturating_sub(2), area.height);
-        frame.render_widget(Paragraph::new(lines), body_r);
+        let suggest_y = text_rect.y + lines.len() as u16;
+        frame.render_widget(Paragraph::new(lines), text_rect);
 
         let suggestions = if session.collaboration_enabled {
             [
@@ -892,18 +896,19 @@ fn render_chat_stream(
         };
 
         for (i, prompt) in suggestions.iter().enumerate() {
-            let py = body_r.y + 6 + i as u16;
+            let py = suggest_y + i as u16;
             if py >= area.bottom() {
                 break;
             }
-            let pr = Rect::new(body_r.x, py, body_r.width, 1);
+            let pr = Rect::new(text_rect.x, py, text_rect.width, 1);
             frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    truncate_to_width(&format!("▸ “{prompt}”"), pr.width as usize),
-                    Style::default()
-                        .fg(state.theme.accent)
-                        .bg(state.theme.bg_surface),
-                ))),
+                Paragraph::new(Line::from(vec![
+                    Span::styled("▸ ", Style::default().fg(th.accent)),
+                    Span::styled(
+                        truncate_to_width(prompt, pr.width.saturating_sub(2) as usize),
+                        Style::default().fg(th.text_secondary),
+                    ),
+                ])),
                 pr,
             );
             hits.push_hit(
@@ -927,19 +932,22 @@ fn render_chat_stream(
 
         match item {
             TimelineItem::User { text, .. } => {
-                let ustyle = Style::default()
-                    .fg(state.theme.accent)
+                let label_style = Style::default()
+                    .fg(th.accent)
                     .add_modifier(Modifier::BOLD);
                 let body_style = Style::default()
-                    .fg(state.theme.text_primary)
-                    .bg(state.theme.bg_user_bubble);
+                    .fg(th.text_primary)
+                    .bg(th.bg_user_bubble);
                 all_lines.push(Line::from(Span::styled(
-                    format!("{focus_marker}你 ›"),
-                    ustyle,
+                    format!("{focus_marker}你"),
+                    label_style,
                 )));
                 line_hits.push(None);
                 for wrapped in wrap_plain_text(text, inner_w.saturating_sub(2)) {
-                    all_lines.push(Line::from(Span::styled(format!("  {wrapped}"), body_style)));
+                    all_lines.push(
+                        Line::from(Span::styled(format!("  {wrapped}"), body_style))
+                            .style(body_style),
+                    );
                     line_hits.push(None);
                 }
                 all_lines.push(Line::default());
@@ -947,13 +955,13 @@ fn render_chat_stream(
             }
             TimelineItem::Assistant { text, .. } => {
                 all_lines.push(Line::from(Span::styled(
-                    format!("{focus_marker}{} ›", session.agent_name),
+                    format!("{focus_marker}{}", session.agent_name),
                     Style::default()
-                        .fg(state.theme.accent_secondary)
+                        .fg(th.accent_secondary)
                         .add_modifier(Modifier::BOLD),
                 )));
                 line_hits.push(None);
-                let rendered = render_markdown(text, inner_w, &state.theme);
+                let rendered = render_markdown(text, inner_w, th);
                 let count = rendered.len();
                 all_lines.extend(rendered);
                 line_hits.extend(std::iter::repeat_n(None, count));
@@ -982,41 +990,35 @@ fn render_chat_stream(
                 } else {
                     String::new()
                 };
-                let arrow = if *collapsed { "▶" } else { "▼" };
-                let label = if is_streaming { "思考中…" } else { "思考过程" };
+                let arrow = if *collapsed { "▸" } else { "▾" };
+                let label = if is_streaming { "思考中" } else { "思考" };
                 let preview = if *collapsed {
                     let first = text
                         .lines()
                         .map(str::trim)
                         .find(|l| !l.is_empty())
                         .unwrap_or("");
-                    format!(" · {}", truncate_to_width(first, inner_w.saturating_sub(28)))
+                    format!("  {}", truncate_to_width(first, inner_w.saturating_sub(28)))
                 } else {
                     String::new()
                 };
                 all_lines.push(Line::from(vec![
                     Span::styled(
-                        format!("{focus_marker}{arrow} 🧠 {label}{dur_lbl}"),
+                        format!("{focus_marker}{arrow} {label}{dur_lbl}"),
                         Style::default()
-                            .fg(state.theme.status_elicit)
-                            .bg(state.theme.bg_thought)
+                            .fg(th.status_elicit)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(
-                        preview,
-                        Style::default()
-                            .fg(state.theme.text_muted)
-                            .bg(state.theme.bg_thought),
-                    ),
+                    Span::styled(preview, Style::default().fg(th.text_muted)),
                 ]));
                 line_hits.push(Some(HitTarget::PaneToggleCard { pane, item_idx: idx }));
 
                 if !*collapsed {
-                    let md_lines = render_markdown(text, inner_w.saturating_sub(3), &state.theme);
+                    let md_lines = render_markdown(text, inner_w.saturating_sub(3), th);
                     for l in md_lines {
                         let mut spans = vec![Span::styled(
                             "  │ ",
-                            Style::default().fg(state.theme.status_elicit),
+                            Style::default().fg(th.status_elicit),
                         )];
                         spans.extend(l.spans);
                         all_lines.push(Line::from(spans));
@@ -1032,58 +1034,67 @@ fn render_chat_stream(
                 diff_split,
                 ..
             } => {
-                let arrow = if *collapsed { "▶" } else { "▼" };
+                let arrow = if *collapsed { "▸" } else { "▾" };
                 let status_str = tool.status.as_deref().unwrap_or("pending");
-                let st_color = match status_str {
-                    "completed" => state.theme.status_idle,
-                    "failed" => state.theme.status_error,
-                    "in_progress" => state.theme.status_running,
-                    _ => state.theme.text_muted,
+                let (st_sym, st_color) = match status_str {
+                    "completed" => ("●", th.status_idle),
+                    "failed" => ("✕", th.status_error),
+                    "in_progress" => ("◐", th.status_running),
+                    _ => ("○", th.text_muted),
                 };
                 let kind_str = tool.kind.as_deref().unwrap_or("tool");
-                let has_diff = tool
-                    .content
-                    .iter()
-                    .any(|c| c.get("type").and_then(|v| v.as_str()) == Some("diff"));
+
+                let mut diff_stats: Option<(usize, usize)> = None;
+                for c in &tool.content {
+                    if c.get("type").and_then(|v| v.as_str()) == Some("diff") {
+                        let old_txt = c.get("oldText").and_then(|v| v.as_str()).unwrap_or("");
+                        let new_txt = c.get("newText").and_then(|v| v.as_str()).unwrap_or("");
+                        diff_stats = Some(diff_line_stats(old_txt, new_txt));
+                        break;
+                    }
+                }
 
                 let title_w = inner_w.saturating_sub(28);
-                all_lines.push(Line::from(vec![
+                let mut hdr: Vec<Span<'static>> = vec![
                     Span::styled(
-                        format!("{focus_marker}{arrow} [{kind_str}] "),
-                        Style::default()
-                            .fg(state.theme.accent)
-                            .bg(state.theme.bg_surface),
+                        format!("{focus_marker}{arrow} "),
+                        Style::default().fg(th.text_muted),
                     ),
+                    Span::styled(kind_str.to_string(), Style::default().fg(th.accent)),
+                    Span::raw("  "),
                     Span::styled(
                         truncate_to_width(&tool.title, title_w),
                         Style::default()
-                            .fg(state.theme.text_primary)
-                            .bg(state.theme.bg_surface)
+                            .fg(th.text_primary)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    if has_diff {
-                        Span::styled(
-                            " [DIFF]",
-                            Style::default()
-                                .fg(state.theme.status_warn)
-                                .bg(state.theme.bg_surface),
-                        )
-                    } else {
-                        Span::raw("")
-                    },
-                    Span::styled(
-                        format!(" ({status_str})"),
-                        Style::default().fg(st_color).bg(state.theme.bg_surface),
-                    ),
-                ]));
+                ];
+                if let Some((added, removed)) = diff_stats {
+                    hdr.push(Span::styled(
+                        format!("  +{added}"),
+                        Style::default().fg(th.diff_add_fg),
+                    ));
+                    hdr.push(Span::styled(
+                        format!(" -{removed}"),
+                        Style::default().fg(th.diff_del_fg),
+                    ));
+                }
+                let left_w = spans_width(&hdr) as usize;
+                let pad = inner_w.saturating_sub(left_w + 2);
+                hdr.push(Span::raw(" ".repeat(pad)));
+                hdr.push(Span::styled(st_sym.to_string(), Style::default().fg(st_color)));
+                all_lines.push(Line::from(hdr));
                 line_hits.push(Some(HitTarget::PaneToggleCard { pane, item_idx: idx }));
 
-                if !*collapsed || has_diff {
+                if !*collapsed || diff_stats.is_some() {
                     for loc in &tool.locations {
                         let line_sfx = loc.line.map(|n| format!(":{n}")).unwrap_or_default();
                         all_lines.push(Line::from(Span::styled(
-                            format!("  📍 {}{}", loc.path, line_sfx),
-                            Style::default().fg(state.theme.text_muted),
+                            truncate_to_width(
+                                &format!("  › {}{}", loc.path, line_sfx),
+                                inner_w,
+                            ),
+                            Style::default().fg(th.text_muted),
                         )));
                         line_hits.push(None);
                     }
@@ -1095,23 +1106,18 @@ fn render_chat_stream(
                             let old_txt = c.get("oldText").and_then(|v| v.as_str()).unwrap_or("");
                             let new_txt = c.get("newText").and_then(|v| v.as_str()).unwrap_or("");
                             let mode_lbl = if *diff_split {
-                                "[切换合并]"
+                                "切换合并"
                             } else {
-                                "[切换对比]"
+                                "切换对比"
                             };
                             all_lines.push(Line::from(vec![
                                 Span::styled(
-                                    format!("  Diff: {dpath} "),
+                                    format!("  {dpath}  "),
                                     Style::default()
-                                        .fg(state.theme.text_primary)
+                                        .fg(th.text_primary)
                                         .add_modifier(Modifier::BOLD),
                                 ),
-                                Span::styled(
-                                    mode_lbl,
-                                    Style::default()
-                                        .fg(state.theme.accent)
-                                        .bg(state.theme.bg_surface),
-                                ),
+                                Span::styled(mode_lbl, Style::default().fg(th.accent)),
                             ]));
                             line_hits.push(Some(HitTarget::PaneToggleDiffMode { pane, item_idx: idx }));
 
@@ -1133,18 +1139,18 @@ fn render_chat_stream(
                                         Span::styled(
                                             format!("-{l_clip}{l_pad}"),
                                             if i < old_lines.len() {
-                                                Style::default().fg(state.theme.diff_del_fg).bg(state.theme.diff_del_bg)
+                                                Style::default().fg(th.diff_del_fg).bg(th.diff_del_bg)
                                             } else {
-                                                Style::default().fg(state.theme.text_muted)
+                                                Style::default().fg(th.text_muted)
                                             },
                                         ),
-                                        Span::styled(" │ ", Style::default().fg(state.theme.border_subtle)),
+                                        Span::styled(" │ ", Style::default().fg(th.divider)),
                                         Span::styled(
                                             format!("+{r_clip}"),
                                             if i < new_lines.len() {
-                                                Style::default().fg(state.theme.diff_add_fg).bg(state.theme.diff_add_bg)
+                                                Style::default().fg(th.diff_add_fg).bg(th.diff_add_bg)
                                             } else {
-                                                Style::default().fg(state.theme.text_muted)
+                                                Style::default().fg(th.text_muted)
                                             },
                                         ),
                                     ]));
@@ -1156,8 +1162,8 @@ fn render_chat_stream(
                                         all_lines.push(Line::from(Span::styled(
                                             format!("  {:>3} - {wl}", i + 1),
                                             Style::default()
-                                                .fg(state.theme.diff_del_fg)
-                                                .bg(state.theme.diff_del_bg),
+                                                .fg(th.diff_del_fg)
+                                                .bg(th.diff_del_bg),
                                         )));
                                         line_hits.push(None);
                                     }
@@ -1167,8 +1173,8 @@ fn render_chat_stream(
                                         all_lines.push(Line::from(Span::styled(
                                             format!("  {:>3} + {wl}", i + 1),
                                             Style::default()
-                                                .fg(state.theme.diff_add_fg)
-                                                .bg(state.theme.diff_add_bg),
+                                                .fg(th.diff_add_fg)
+                                                .bg(th.diff_add_bg),
                                         )));
                                         line_hits.push(None);
                                     }
@@ -1181,7 +1187,7 @@ fn render_chat_stream(
                             for wl in wrap_plain_text(txt, inner_w.saturating_sub(4)).into_iter().take(30) {
                                 all_lines.push(Line::from(Span::styled(
                                     format!("    {wl}"),
-                                    Style::default().fg(state.theme.text_secondary),
+                                    Style::default().fg(th.text_secondary),
                                 )));
                                 line_hits.push(None);
                             }
@@ -1194,14 +1200,14 @@ fn render_chat_stream(
                         {
                             let pretty = serde_json::to_string_pretty(ri).unwrap_or_default();
                             all_lines.push(Line::from(Span::styled(
-                                "  Input:",
-                                Style::default().fg(state.theme.text_muted),
+                                "  输入",
+                                Style::default().fg(th.text_muted),
                             )));
                             line_hits.push(None);
                             for wl in wrap_plain_text(&pretty, inner_w.saturating_sub(4)).into_iter().take(20) {
                                 all_lines.push(Line::from(Span::styled(
                                     format!("    {wl}"),
-                                    Style::default().fg(state.theme.text_muted),
+                                    Style::default().fg(th.text_muted),
                                 )));
                                 line_hits.push(None);
                             }
@@ -1211,14 +1217,14 @@ fn render_chat_stream(
                         {
                             let pretty = serde_json::to_string_pretty(ro).unwrap_or_default();
                             all_lines.push(Line::from(Span::styled(
-                                "  Output:",
-                                Style::default().fg(state.theme.text_muted),
+                                "  输出",
+                                Style::default().fg(th.text_muted),
                             )));
                             line_hits.push(None);
                             for wl in wrap_plain_text(&pretty, inner_w.saturating_sub(4)).into_iter().take(20) {
                                 all_lines.push(Line::from(Span::styled(
                                     format!("    {wl}"),
-                                    Style::default().fg(state.theme.text_secondary),
+                                    Style::default().fg(th.text_secondary),
                                 )));
                                 line_hits.push(None);
                             }
@@ -1230,23 +1236,34 @@ fn render_chat_stream(
             }
             TimelineItem::Plan { entries, markdown, .. } => {
                 let done = entries.iter().filter(|e| e.status == "completed").count();
-                let pct = if entries.is_empty() {
-                    0
-                } else {
-                    (done * 100) / entries.len()
-                };
-                all_lines.push(Line::from(Span::styled(
-                    format!("{focus_marker}✦ Agent 执行计划 ({done}/{} · {pct}%)", entries.len()),
-                    Style::default()
-                        .fg(state.theme.accent)
-                        .add_modifier(Modifier::BOLD),
-                )));
+                let total = entries.len();
+                let pct = if total == 0 { 0 } else { (done * 100) / total };
+                let bar_cells = 12usize;
+                let filled = if total == 0 { 0 } else { (done * bar_cells) / total };
+                let bar = format!(
+                    "{}{}",
+                    "█".repeat(filled),
+                    "░".repeat(bar_cells.saturating_sub(filled))
+                );
+                all_lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{focus_marker}▸ 计划 {done}/{total}  "),
+                        Style::default()
+                            .fg(th.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(bar, Style::default().fg(th.accent_secondary)),
+                    Span::styled(
+                        format!("  {pct}%"),
+                        Style::default().fg(th.text_muted),
+                    ),
+                ]));
                 line_hits.push(None);
                 for entry in entries {
                     let (icon, col) = match entry.status.as_str() {
-                        "completed" => ("✓", state.theme.status_idle),
-                        "in_progress" => ("◐", state.theme.status_running),
-                        _ => ("○", state.theme.text_muted),
+                        "completed" => ("●", th.status_idle),
+                        "in_progress" => ("◐", th.status_running),
+                        _ => ("○", th.text_muted),
                     };
                     for (li, wl) in wrap_plain_text(&entry.content, inner_w.saturating_sub(6))
                         .into_iter()
@@ -1257,13 +1274,13 @@ fn render_chat_stream(
                                 if li == 0 { format!("  {icon} ") } else { "    ".to_string() },
                                 Style::default().fg(col),
                             ),
-                            Span::styled(wl, Style::default().fg(state.theme.text_primary)),
+                            Span::styled(wl, Style::default().fg(th.text_primary)),
                         ]));
                         line_hits.push(None);
                     }
                 }
                 if let Some(md) = markdown {
-                    let rendered = render_markdown(md, inner_w.saturating_sub(2), &state.theme);
+                    let rendered = render_markdown(md, inner_w.saturating_sub(2), th);
                     let cnt = rendered.len();
                     all_lines.extend(rendered);
                     line_hits.extend(std::iter::repeat_n(None, cnt));
@@ -1295,13 +1312,13 @@ fn render_chat_stream(
                     .as_ref()
                     .and_then(|s| s.applied_session_mode.as_deref())
                     .or_else(|| child.and_then(|c| c.applied_session_mode.as_deref()))
-                    .map(|m| format!(" [ACP:{m}]"))
+                    .map(|m| format!("  ACP {m}"))
                     .unwrap_or_default();
                 let acp_model_tag = summary
                     .as_ref()
                     .and_then(|s| s.applied_model.as_deref())
                     .or_else(|| child.and_then(|c| c.applied_model.as_deref()))
-                    .map(|m| format!(" [模型:{m}]"))
+                    .map(|m| format!("  模型 {m}"))
                     .unwrap_or_default();
                 let process_alive = summary
                     .as_ref()
@@ -1311,26 +1328,25 @@ fn render_chat_stream(
                     .as_ref()
                     .map(|s| s.title.as_str())
                     .filter(|t| !t.trim().is_empty())
-                    .map(|t| format!(" · {}", truncate_to_width(t, 36)))
+                    .map(|t| format!("  {}", truncate_to_width(t, 36)))
                     .unwrap_or_default();
                 let mut hdr_spans = vec![
                     Span::styled(
-                        format!("{focus_marker}↳ 协作子代理 · {cname}{mode_tag}{acp_mode_tag}{acp_model_tag}{title_suffix} "),
+                        format!("{focus_marker}└ 子代理 {cname}{mode_tag}"),
                         Style::default()
-                            .fg(state.theme.accent)
+                            .fg(th.accent)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        "[分屏查看]",
-                        Style::default()
-                            .fg(state.theme.bg_app)
-                            .bg(state.theme.accent),
+                        format!("{acp_mode_tag}{acp_model_tag}{title_suffix}  "),
+                        Style::default().fg(th.text_muted),
                     ),
+                    Span::styled("分屏查看", Style::default().fg(th.accent_secondary)),
                 ];
                 if !process_alive {
                     hdr_spans.push(Span::styled(
-                        " (进程已释放·保留摘要)",
-                        Style::default().fg(state.theme.text_muted),
+                        "  进程已释放，保留摘要",
+                        Style::default().fg(th.text_muted),
                     ));
                 }
                 all_lines.push(Line::from(hdr_spans));
@@ -1342,8 +1358,11 @@ fn render_chat_stream(
                         .filter(|s| !s.trim().is_empty());
                     if let Some(act) = act {
                         all_lines.push(Line::from(Span::styled(
-                            format!("    活动: {}", truncate_to_width(&sanitize_terminal_text(act), inner_w.saturating_sub(12))),
-                            Style::default().fg(state.theme.text_secondary),
+                            truncate_to_width(
+                                &format!("    活动  {}", sanitize_terminal_text(act)),
+                                inner_w,
+                            ),
+                            Style::default().fg(th.text_secondary),
                         )));
                         line_hits.push(Some(HitTarget::PaneJumpChild(child_tab_id.clone())));
                     }
@@ -1351,8 +1370,11 @@ fn render_chat_stream(
                     if !resp.is_empty() {
                         let first = resp.lines().next().unwrap_or(resp);
                         all_lines.push(Line::from(Span::styled(
-                            format!("    摘要: {}", truncate_to_width(&sanitize_terminal_text(first), inner_w.saturating_sub(12))),
-                            Style::default().fg(state.theme.text_primary),
+                            truncate_to_width(
+                                &format!("    摘要  {}", sanitize_terminal_text(first)),
+                                inner_w,
+                            ),
+                            Style::default().fg(th.text_primary),
                         )));
                         line_hits.push(Some(HitTarget::PaneJumpChild(child_tab_id.clone())));
                     }
@@ -1364,14 +1386,14 @@ fn render_chat_stream(
                         let mut act_spans = vec![Span::raw("    ")];
                         if is_busy {
                             act_spans.push(Span::styled(
-                                "[■ 停止]",
-                                Style::default().fg(state.theme.status_warn).bg(state.theme.bg_surface),
+                                "■ 停止",
+                                Style::default().fg(th.status_warn),
                             ));
-                            act_spans.push(Span::raw(" "));
+                            act_spans.push(Span::raw("   "));
                         }
                         act_spans.push(Span::styled(
-                            "[× 关闭]",
-                            Style::default().fg(state.theme.status_error).bg(state.theme.bg_surface),
+                            "× 关闭",
+                            Style::default().fg(th.status_error),
                         ));
                         all_lines.push(Line::from(act_spans));
                         line_hits.push(Some(if is_busy {
@@ -1388,10 +1410,10 @@ fn render_chat_stream(
                         .rev()
                         .find(|it| matches!(it, TimelineItem::Assistant { .. }))
                 {
-                    let summary = truncate_to_width(text, inner_w.saturating_sub(6));
+                    let preview = truncate_to_width(text, inner_w.saturating_sub(12));
                     all_lines.push(Line::from(Span::styled(
-                        format!("  └ 最新预览: {summary}"),
-                        Style::default().fg(state.theme.text_secondary),
+                        format!("    最新  {preview}"),
+                        Style::default().fg(th.text_secondary),
                     )));
                     line_hits.push(Some(HitTarget::PaneJumpChild(child_tab_id.clone())));
                 }
@@ -1412,9 +1434,9 @@ fn render_chat_stream(
         if let Some(t) = maybe_target {
             hits.push_hit(
                 Rect::new(
-                    area.x + 1,
+                    text_rect.x,
                     area.y + row_off as u16,
-                    area.width.saturating_sub(2),
+                    text_rect.width,
                     1,
                 ),
                 t.clone(),
@@ -1423,10 +1445,7 @@ fn render_chat_stream(
     }
 
     let visible: Vec<Line<'static>> = all_lines.into_iter().skip(scroll).take(vh).collect();
-    frame.render_widget(
-        Paragraph::new(visible),
-        Rect::new(area.x + 1, area.y, area.width.saturating_sub(2), area.height),
-    );
+    frame.render_widget(Paragraph::new(visible), text_rect);
 
     if max_scroll > 0 {
         let mut sb_state = ScrollbarState::new(max_scroll + 1).position(scroll);
@@ -1446,10 +1465,10 @@ fn render_chat_stream(
         );
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                " ↓ 回到底部 ",
+                " 回到底部 ",
                 Style::default()
-                    .fg(state.theme.bg_app)
-                    .bg(state.theme.accent)
+                    .fg(th.bg_app)
+                    .bg(th.accent)
                     .add_modifier(Modifier::BOLD),
             ))),
             btn,
@@ -1471,24 +1490,26 @@ fn render_inline_permission(
     queue_total: usize,
     hits: &mut HitMap,
 ) {
+    let th = &state.theme;
     let block = Block::default()
         .title(Line::from(Span::styled(
             format!(
-                " ⚠ 需要人工审批{} ",
+                " ▲ 需要审批{} ",
                 if queue_total > 1 {
-                    format!(" (1/{queue_total})")
+                    format!(" ({queue_total} 项待处理)")
                 } else {
                     String::new()
                 }
             ),
             Style::default()
-                .fg(state.theme.status_warn)
+                .fg(th.status_warn)
                 .add_modifier(Modifier::BOLD),
         )))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(state.theme.border_warn))
-        .style(Style::default().bg(state.theme.bg_panel));
+        .border_style(Style::default().fg(th.border_warn))
+        .padding(Padding::horizontal(1))
+        .style(Style::default().bg(th.bg_panel));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width < 10 {
@@ -1498,21 +1519,21 @@ fn render_inline_permission(
     let mut line1_spans = vec![Span::styled(
         truncate_to_width(&perm.title(), inner.width.saturating_sub(24) as usize),
         Style::default()
-            .fg(state.theme.text_primary)
+            .fg(th.text_primary)
             .add_modifier(Modifier::BOLD),
     )];
     if perm.is_read_only_subagent {
         line1_spans.push(Span::styled(
-            " [只读子代理!]",
+            "  只读子代理",
             Style::default()
-                .fg(state.theme.status_error)
+                .fg(th.status_error)
                 .add_modifier(Modifier::BOLD),
         ));
     }
     if let Some(kind) = perm.kind() {
         line1_spans.push(Span::styled(
-            format!(" [{kind}]"),
-            Style::default().fg(state.theme.text_muted),
+            format!("  {kind}"),
+            Style::default().fg(th.text_muted),
         ));
     }
     frame.render_widget(
@@ -1530,7 +1551,7 @@ fn render_inline_permission(
         let detail_lines: Vec<Line<'static>> = wrap_plain_text(&raw_s, inner.width as usize)
             .into_iter()
             .take((inner.height - 2) as usize)
-            .map(|l| Line::from(Span::styled(l, Style::default().fg(state.theme.text_muted))))
+            .map(|l| Line::from(Span::styled(l, Style::default().fg(th.text_muted))))
             .collect();
         let dh = detail_lines.len() as u16;
         frame.render_widget(
@@ -1553,26 +1574,19 @@ fn render_inline_permission(
             break;
         }
         let selected = pane_state.perm_selected_btn == idx;
-        let bg = if opt.kind.starts_with("allow") {
-            state.theme.status_idle
-        } else if opt.kind.starts_with("reject") {
-            state.theme.status_error
-        } else {
-            state.theme.bg_surface
-        };
+        let is_allow = opt.kind.starts_with("allow");
+        let is_reject = opt.kind.starts_with("reject");
         let style = if selected {
             Style::default()
-                .fg(state.theme.bg_app)
-                .bg(state.theme.accent)
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                .fg(th.bg_app)
+                .bg(th.accent)
+                .add_modifier(Modifier::BOLD)
+        } else if is_allow {
+            Style::default().fg(th.status_idle).bg(th.bg_surface)
+        } else if is_reject {
+            Style::default().fg(th.status_error).bg(th.bg_surface)
         } else {
-            Style::default()
-                .fg(if opt.kind.starts_with("allow") || opt.kind.starts_with("reject") {
-                    state.theme.bg_app
-                } else {
-                    state.theme.text_primary
-                })
-                .bg(bg)
+            Style::default().fg(th.text_primary).bg(th.bg_surface)
         };
         let r = Rect::new(bx, btn_y, w, 1);
         frame.render_widget(Paragraph::new(Line::from(Span::styled(lbl, style))), r);
@@ -1593,9 +1607,7 @@ fn render_inline_permission(
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 cancel_lbl,
-                Style::default()
-                    .fg(state.theme.text_secondary)
-                    .bg(state.theme.bg_surface),
+                Style::default().fg(th.text_secondary),
             ))),
             r,
         );
@@ -1620,7 +1632,7 @@ fn render_inline_permission(
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     det_lbl,
-                    Style::default().fg(state.theme.text_muted),
+                    Style::default().fg(th.text_muted),
                 ))),
                 r,
             );
@@ -1642,25 +1654,27 @@ fn render_inline_elicitation(
     active_input: bool,
     hits: &mut HitMap,
 ) -> Option<(u16, u16)> {
+    let th = &state.theme;
     let block = Block::default()
         .title(Line::from(Span::styled(
             format!(
-                " ◆ ACP 交互请求 ({}){} ",
+                " ◆ 交互请求 {}{} ",
                 elicit.mode,
                 if queue_total > 1 {
-                    format!(" 1/{queue_total}")
+                    format!(" ({queue_total} 项待处理)")
                 } else {
                     String::new()
                 }
             ),
             Style::default()
-                .fg(state.theme.status_elicit)
+                .fg(th.status_elicit)
                 .add_modifier(Modifier::BOLD),
         )))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(state.theme.status_elicit))
-        .style(Style::default().bg(state.theme.bg_panel));
+        .border_style(Style::default().fg(th.status_elicit))
+        .padding(Padding::horizontal(1))
+        .style(Style::default().bg(th.bg_panel));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width < 12 {
@@ -1670,7 +1684,7 @@ fn render_inline_elicitation(
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             truncate_to_width(&sanitize_terminal_text(&elicit.message), inner.width as usize),
-            Style::default().fg(state.theme.text_primary),
+            Style::default().fg(th.text_primary),
         ))),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
@@ -1682,14 +1696,14 @@ fn render_inline_elicitation(
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     truncate_to_width(url, inner.width as usize),
-                    Style::default().fg(state.theme.accent_secondary),
+                    Style::default().fg(th.accent_secondary),
                 ))),
                 Rect::new(inner.x, inner.y + 1, inner.width, 1),
             );
             let btn_y = inner.y + 2.min(inner.height - 1);
             let mut bx = inner.x;
             for (lbl, target) in [
-                (" 🌐 打开链接并确认 ", HitTarget::PaneElicitOpenUrl { url: url.clone() }),
+                (" 打开链接并确认 ", HitTarget::PaneElicitOpenUrl { url: url.clone() }),
                 (" 复制链接 ", HitTarget::PaneElicitCopyUrl { url: url.clone() }),
                 (" 拒绝 ", HitTarget::PaneElicitDecline { request_id: elicit.request_id.clone() }),
                 (" 取消 ", HitTarget::PaneElicitCancel { request_id: elicit.request_id.clone() }),
@@ -1702,9 +1716,7 @@ fn render_inline_elicitation(
                 frame.render_widget(
                     Paragraph::new(Line::from(Span::styled(
                         lbl,
-                        Style::default()
-                            .fg(state.theme.text_primary)
-                            .bg(state.theme.bg_surface),
+                        Style::default().fg(th.text_primary).bg(th.bg_surface),
                     ))),
                     r,
                 );
@@ -1728,11 +1740,7 @@ fn render_inline_elicitation(
             break;
         }
         let is_f = idx == form.focused_field;
-        let bg = if is_f {
-            state.theme.bg_surface
-        } else {
-            state.theme.bg_panel
-        };
+        let bg = if is_f { th.bg_surface } else { th.bg_panel };
         let req_star = if field.required { "*" } else { "" };
         let prefix = format!("{}{}: ", field.label, req_star);
         let pw = UnicodeWidthStr::width(prefix.as_str()) as u16;
@@ -1743,15 +1751,16 @@ fn render_inline_elicitation(
                 let mark = if *b { "[✓]" } else { "[ ]" };
                 frame.render_widget(
                     Paragraph::new(Line::from(vec![
-                        Span::styled(prefix, Style::default().fg(state.theme.text_secondary).bg(bg)),
+                        Span::styled(prefix, Style::default().fg(th.text_secondary).bg(bg)),
                         Span::styled(
                             mark,
                             Style::default()
-                                .fg(state.theme.accent)
+                                .fg(th.accent)
                                 .bg(bg)
                                 .add_modifier(Modifier::BOLD),
                         ),
-                    ])),
+                    ]))
+                    .style(Style::default().bg(bg)),
                     r,
                 );
                 hits.push_hit(r, HitTarget::PaneElicitField { pane, field_idx: idx });
@@ -1763,8 +1772,8 @@ fn render_inline_elicitation(
                 let r = Rect::new(inner.x, y, inner.width, 1);
                 frame.render_widget(
                     Paragraph::new(Line::from(vec![
-                        Span::styled(prefix, Style::default().fg(state.theme.text_secondary).bg(bg)),
-                        Span::styled(vis, Style::default().fg(state.theme.text_primary).bg(bg)),
+                        Span::styled(prefix, Style::default().fg(th.text_secondary).bg(bg)),
+                        Span::styled(vis, Style::default().fg(th.text_primary).bg(bg)),
                     ]))
                     .style(Style::default().bg(bg)),
                     r,
@@ -1780,7 +1789,7 @@ fn render_inline_elicitation(
                 frame.render_widget(
                     Paragraph::new(Line::from(Span::styled(
                         prefix.clone(),
-                        Style::default().fg(state.theme.text_secondary),
+                        Style::default().fg(th.text_secondary),
                     ))),
                     Rect::new(bx, y, pw.min(inner.width), 1),
                 );
@@ -1797,9 +1806,9 @@ fn render_inline_elicitation(
                         Paragraph::new(Line::from(Span::styled(
                             lbl,
                             if active {
-                                Style::default().fg(state.theme.bg_app).bg(state.theme.accent)
+                                Style::default().fg(th.bg_app).bg(th.accent)
                             } else {
-                                Style::default().fg(state.theme.text_secondary).bg(state.theme.bg_surface)
+                                Style::default().fg(th.text_secondary).bg(th.bg_surface)
                             },
                         ))),
                         r,
@@ -1821,14 +1830,14 @@ fn render_inline_elicitation(
                 frame.render_widget(
                     Paragraph::new(Line::from(Span::styled(
                         prefix.clone(),
-                        Style::default().fg(state.theme.text_secondary),
+                        Style::default().fg(th.text_secondary),
                     ))),
                     Rect::new(bx, y, pw.min(inner.width), 1),
                 );
                 bx += pw;
                 for (opt_val, opt_title) in &field.options {
                     let active = sel.contains(opt_val);
-                    let lbl = format!(" {} {opt_title} ", if active { "☑" } else { "☐" });
+                    let lbl = format!(" {} {opt_title} ", if active { "●" } else { "○" });
                     let w = UnicodeWidthStr::width(lbl.as_str()) as u16;
                     if bx + w > inner.right() {
                         break;
@@ -1838,9 +1847,9 @@ fn render_inline_elicitation(
                         Paragraph::new(Line::from(Span::styled(
                             lbl,
                             if active {
-                                Style::default().fg(state.theme.accent).bg(state.theme.bg_active)
+                                Style::default().fg(th.accent).bg(th.bg_active)
                             } else {
-                                Style::default().fg(state.theme.text_secondary).bg(state.theme.bg_surface)
+                                Style::default().fg(th.text_secondary).bg(th.bg_surface)
                             },
                         ))),
                         r,
@@ -1864,8 +1873,8 @@ fn render_inline_elicitation(
         {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    format!("  ⚠ {err}"),
-                    Style::default().fg(state.theme.status_error),
+                    truncate_to_width(&format!("  ✕ {err}"), inner.width as usize),
+                    Style::default().fg(th.status_error),
                 ))),
                 Rect::new(inner.x, y, inner.width, 1),
             );
@@ -1875,10 +1884,10 @@ fn render_inline_elicitation(
 
     // Action footer row
     let mut bx = inner.x;
-    for (lbl, bg, target) in [
+    for (lbl, kind, target) in [
         (
-            " ✓ 确认提交 ",
-            state.theme.accent,
+            " 确认提交 ",
+            0,
             HitTarget::PaneElicitAccept {
                 pane,
                 tab_id: tab_id.to_string(),
@@ -1886,14 +1895,14 @@ fn render_inline_elicitation(
         ),
         (
             " 拒绝 ",
-            state.theme.status_error,
+            1,
             HitTarget::PaneElicitDecline {
                 request_id: elicit.request_id.clone(),
             },
         ),
         (
             " 取消 ",
-            state.theme.bg_surface,
+            2,
             HitTarget::PaneElicitCancel {
                 request_id: elicit.request_id.clone(),
             },
@@ -1903,20 +1912,16 @@ fn render_inline_elicitation(
         if bx + w > inner.right() {
             break;
         }
+        let style = match kind {
+            0 => Style::default()
+                .fg(th.bg_app)
+                .bg(th.accent)
+                .add_modifier(Modifier::BOLD),
+            1 => Style::default().fg(th.status_error).bg(th.bg_surface),
+            _ => Style::default().fg(th.text_secondary),
+        };
         let r = Rect::new(bx, footer_y, w, 1);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                lbl,
-                Style::default()
-                    .fg(if bg == state.theme.bg_surface {
-                        state.theme.text_secondary
-                    } else {
-                        state.theme.bg_app
-                    })
-                    .bg(bg),
-            ))),
-            r,
-        );
+        frame.render_widget(Paragraph::new(Line::from(Span::styled(lbl, style))), r);
         hits.push_hit(r, target);
         bx += w + 1;
     }

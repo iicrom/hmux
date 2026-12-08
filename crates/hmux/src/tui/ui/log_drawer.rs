@@ -3,9 +3,9 @@ use crate::tui::selection::{HitMap, HitTarget, ScrollTarget, SelectablePane};
 use crate::tui::state::{DebugLogEntry, FocusZone, LogCategory, LogFilter, TuiState};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
+use ratatui::widgets::{Block, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 use unicode_width::UnicodeWidthStr;
 
 pub fn active_log_tab_id(state: &TuiState) -> Option<String> {
@@ -48,38 +48,46 @@ pub fn filtered_logs(state: &TuiState) -> Vec<(usize, DebugLogEntry)> {
 }
 
 pub fn render_log_drawer(frame: &mut Frame, area: Rect, state: &TuiState, hits: &mut HitMap) {
+    let th = &state.theme;
     let focused = state.focus == FocusZone::LogDrawer;
-    let border_color = if focused {
-        state.theme.border_focus
-    } else {
-        state.theme.border_subtle
-    };
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border_color))
-        .style(Style::default().bg(state.theme.bg_panel));
+    if area.height == 0 || area.width < 10 {
+        return;
+    }
 
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    frame.render_widget(
+        Block::default().style(Style::default().bg(th.bg_panel)),
+        area,
+    );
 
-    // Top border acts as resize drag handle
+    // Top hairline doubles as the resize drag handle
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(area.width as usize),
+            Style::default().fg(th.divider),
+        ))),
+        Rect::new(area.x, area.y, area.width, 1),
+    );
     hits.push_hit(
         Rect::new(area.x, area.y, area.width, 1),
         HitTarget::DrawerResizeHandle,
     );
 
-    if inner.height == 0 || inner.width < 10 {
+    if area.height < 3 {
         return;
     }
 
-    let chunks = Layout::default()
+    let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1)])
-        .split(inner);
+        .constraints([
+            Constraint::Length(1), // hairline
+            Constraint::Length(1), // header
+            Constraint::Min(1),    // body
+        ])
+        .split(area);
 
-    // Header row
+    // ---- Header row ----
+    let head = rows[1];
     let tab_id_opt = active_log_tab_id(state);
     let total_count = tab_id_opt
         .as_deref()
@@ -92,11 +100,11 @@ pub fn render_log_drawer(frame: &mut Frame, area: Rect, state: &TuiState, hits: 
         .map(|v| v.iter().filter(|e| e.category == LogCategory::Stderr).count())
         .unwrap_or(0);
 
-    let mut x = chunks[0].x;
-    let y = chunks[0].y;
-    let max_x = chunks[0].right();
+    let mut x = head.x + 1;
+    let y = head.y;
+    let max_x = head.right();
 
-    let title_lbl = format!(" ▼ ACP & Stderr 诊断 ({total_count}) ");
+    let title_lbl = format!("▾ ACP & Stderr 诊断  {total_count}");
     let tw = UnicodeWidthStr::width(title_lbl.as_str()) as u16;
     if x + tw <= max_x {
         let r = Rect::new(x, y, tw, 1);
@@ -104,48 +112,46 @@ pub fn render_log_drawer(frame: &mut Frame, area: Rect, state: &TuiState, hits: 
             Paragraph::new(Line::from(Span::styled(
                 title_lbl,
                 Style::default()
-                    .fg(state.theme.text_primary)
+                    .fg(if focused { th.accent } else { th.text_primary })
                     .add_modifier(Modifier::BOLD),
             ))),
             r,
         );
         hits.push_hit(r, HitTarget::DrawerToggle);
-        x += tw + 1;
+        x += tw + 2;
     }
 
     if stderr_count > 0 {
-        let slbl = format!(" {stderr_count} stderr ");
+        let slbl = format!("{stderr_count} stderr");
         let sw = UnicodeWidthStr::width(slbl.as_str()) as u16;
         if x + sw <= max_x {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     slbl,
-                    Style::default()
-                        .fg(state.theme.status_error)
-                        .bg(state.theme.bg_surface),
+                    Style::default().fg(th.status_error),
                 ))),
                 Rect::new(x, y, sw, 1),
             );
-            x += sw + 1;
+            x += sw + 2;
         }
     }
 
-    let mut rx = max_x;
+    let mut rx = max_x.saturating_sub(1);
     let right_controls: [(&str, bool, HitTarget); 5] = [
-        (" 清空 ", false, HitTarget::DrawerClear),
-        (" 自动滚动 ", state.log_auto_scroll, HitTarget::DrawerAutoScroll),
+        ("清空", false, HitTarget::DrawerClear),
+        ("自动滚动", state.log_auto_scroll, HitTarget::DrawerAutoScroll),
         (
-            " Stderr ",
+            "Stderr",
             state.log_filter == LogFilter::Stderr,
             HitTarget::DrawerFilter(LogFilter::Stderr),
         ),
         (
-            " ACP ",
+            "ACP",
             state.log_filter == LogFilter::Acp,
             HitTarget::DrawerFilter(LogFilter::Acp),
         ),
         (
-            " 全部 ",
+            "全部",
             state.log_filter == LogFilter::All,
             HitTarget::DrawerFilter(LogFilter::All),
         ),
@@ -163,23 +169,20 @@ pub fn render_log_drawer(frame: &mut Frame, area: Rect, state: &TuiState, hits: 
                 lbl,
                 if active {
                     Style::default()
-                        .fg(state.theme.bg_app)
-                        .bg(state.theme.accent)
+                        .fg(th.accent)
                         .add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default()
-                        .fg(state.theme.text_secondary)
-                        .bg(state.theme.bg_surface)
+                    Style::default().fg(th.text_muted)
                 },
             ))),
             r,
         );
         hits.push_hit(r, target);
-        rx = rx.saturating_sub(1);
+        rx = rx.saturating_sub(2);
     }
 
-    // Log list body
-    let body_area = chunks[1];
+    // ---- Log list body ----
+    let body_area = rows[2];
     hits.push_scroll(body_area, ScrollTarget::LogDrawer);
     hits.push_selectable(
         Rect::new(
@@ -195,10 +198,10 @@ pub fn render_log_drawer(frame: &mut Frame, area: Rect, state: &TuiState, hits: 
     if entries.is_empty() {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "  暂无匹配的 ACP / Stderr 日志",
-                Style::default().fg(state.theme.text_muted),
+                "  暂无 ACP / Stderr 日志",
+                Style::default().fg(th.text_muted),
             )))
-            .style(Style::default().bg(state.theme.bg_code)),
+            .style(Style::default().bg(th.bg_code)),
             body_area,
         );
         return;
@@ -210,20 +213,10 @@ pub fn render_log_drawer(frame: &mut Frame, area: Rect, state: &TuiState, hits: 
 
     for (pos, (orig_idx, entry)) in entries.iter().enumerate() {
         let is_sel = focused && pos == state.log_selected_idx.min(entries.len().saturating_sub(1));
-        let row_bg = if is_sel {
-            state.theme.bg_active
-        } else {
-            state.theme.bg_code
-        };
-        let cat_style = match entry.category {
-            LogCategory::Stderr => Style::default()
-                .fg(state.theme.status_error)
-                .bg(row_bg)
-                .add_modifier(Modifier::BOLD),
-            LogCategory::Acp => Style::default()
-                .fg(state.theme.accent_secondary)
-                .bg(row_bg)
-                .add_modifier(Modifier::BOLD),
+        let row_bg = if is_sel { th.bg_active } else { th.bg_code };
+        let cat_color: Color = match entry.category {
+            LogCategory::Stderr => th.status_error,
+            LogCategory::Acp => th.accent_secondary,
         };
         let cat_lbl = match entry.category {
             LogCategory::Stderr => "STDERR",
@@ -234,16 +227,28 @@ pub fn render_log_drawer(frame: &mut Frame, area: Rect, state: &TuiState, hits: 
         let mm = (sec % 3600) / 60;
         let ss = sec % 60;
         let time_str = format!("{hh:02}:{mm:02}:{ss:02}");
-        let arrow = if entry.expanded { "▼" } else { "▶" };
+        let arrow = if entry.expanded { "▾" } else { "▸" };
         let summary_clean = truncate_to_width(
             &sanitize_terminal_text(&entry.summary),
             text_w.saturating_sub(20),
         );
 
         lines.push(Line::from(vec![
-            Span::styled(format!("{arrow} {time_str} "), Style::default().fg(state.theme.text_muted).bg(row_bg)),
-            Span::styled(cat_lbl, cat_style),
-            Span::styled(format!(" {summary_clean}"), Style::default().fg(state.theme.text_primary).bg(row_bg)),
+            Span::styled(
+                format!(" {arrow} {time_str}  "),
+                Style::default().fg(th.text_muted).bg(row_bg),
+            ),
+            Span::styled(
+                cat_lbl,
+                Style::default()
+                    .fg(cat_color)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  {summary_clean}"),
+                Style::default().fg(th.text_primary).bg(row_bg),
+            ),
         ]));
         line_to_orig_idx.push(*orig_idx);
 
@@ -251,7 +256,7 @@ pub fn render_log_drawer(frame: &mut Frame, area: Rect, state: &TuiState, hits: 
             for wrapped in wrap_plain_text(&entry.raw_pretty, text_w.saturating_sub(4)) {
                 lines.push(Line::from(Span::styled(
                     format!("    {wrapped}"),
-                    Style::default().fg(state.theme.text_secondary).bg(state.theme.bg_code),
+                    Style::default().fg(th.text_secondary).bg(th.bg_code),
                 )));
                 line_to_orig_idx.push(*orig_idx);
             }
@@ -280,7 +285,7 @@ pub fn render_log_drawer(frame: &mut Frame, area: Rect, state: &TuiState, hits: 
     }
 
     frame.render_widget(
-        Paragraph::new(visible).style(Style::default().bg(state.theme.bg_code)),
+        Paragraph::new(visible).style(Style::default().bg(th.bg_code)),
         Rect::new(
             body_area.x,
             body_area.y,

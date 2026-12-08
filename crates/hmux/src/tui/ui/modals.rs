@@ -237,6 +237,137 @@ fn clear_modal_rect(frame: &mut Frame, rect: Rect, hits: &mut HitMap) {
     hits.push_hit(rect, HitTarget::ModalCard);
 }
 
+/// Dim everything behind an active modal: flat backdrop color plus downgraded text.
+fn dim_backdrop(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let style = Style::default()
+        .bg(state.theme.backdrop)
+        .fg(state.theme.text_muted);
+    let buf = frame.buffer_mut();
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_style(style);
+            }
+        }
+    }
+}
+
+fn btn_primary(state: &TuiState) -> Style {
+    Style::default()
+        .fg(state.theme.bg_app)
+        .bg(state.theme.accent)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn btn_secondary(state: &TuiState) -> Style {
+    Style::default()
+        .fg(state.theme.text_primary)
+        .bg(state.theme.bg_surface)
+}
+
+fn btn_danger(state: &TuiState) -> Style {
+    Style::default()
+        .fg(state.theme.bg_app)
+        .bg(state.theme.status_error)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn draw_button(
+    frame: &mut Frame,
+    rect: Rect,
+    label: &str,
+    style: Style,
+    hits: &mut HitMap,
+    target: HitTarget,
+) {
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(label.to_string(), style))),
+        rect,
+    );
+    hits.push_hit(rect, target);
+}
+
+/// Unified modal chrome: cleared rounded card with an accent border, a bold title,
+/// a top-right close affordance and a bottom key-hint row.
+/// Returns the body rect above the hint row, or `None` when the card is too small.
+fn modal_frame(
+    frame: &mut Frame,
+    rect: Rect,
+    state: &TuiState,
+    title: &str,
+    border_color: ratatui::style::Color,
+    hints: &[(&str, &str)],
+    hits: &mut HitMap,
+) -> Option<Rect> {
+    let th = &state.theme;
+    clear_modal_rect(frame, rect, hits);
+    let block = Block::default()
+        .title(Line::from(Span::styled(
+            format!(" {title} "),
+            Style::default()
+                .fg(th.accent)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(th.bg_panel));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.height < 2 || inner.width < 12 {
+        return None;
+    }
+
+    // Top-right close affordance
+    let close_w = 3u16.min(inner.width);
+    let close_r = Rect::new(inner.right().saturating_sub(close_w), inner.y, close_w, 1);
+    draw_button(
+        frame,
+        close_r,
+        " × ",
+        Style::default().fg(th.text_muted),
+        hits,
+        HitTarget::ModalClose,
+    );
+
+    // Bottom key-hint row
+    let hint_r = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut used = 0u16;
+    for (idx, (key, label)) in hints.iter().enumerate() {
+        let sep = if idx == 0 { "" } else { "  ·  " };
+        let w = UnicodeWidthStr::width(sep) as u16
+            + UnicodeWidthStr::width(*key) as u16
+            + 1
+            + UnicodeWidthStr::width(*label) as u16;
+        if used + w > hint_r.width {
+            break;
+        }
+        if !sep.is_empty() {
+            spans.push(Span::styled(sep.to_string(), Style::default().fg(th.text_muted)));
+        }
+        spans.push(Span::styled(
+            key.to_string(),
+            Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!(" {label}"),
+            Style::default().fg(th.text_muted),
+        ));
+        used += w;
+    }
+    if !spans.is_empty() {
+        frame.render_widget(Paragraph::new(Line::from(spans)), hint_r);
+    }
+
+    Some(Rect::new(
+        inner.x,
+        inner.y,
+        inner.width,
+        inner.height.saturating_sub(1),
+    ))
+}
+
 pub fn render_active_modal(
     frame: &mut Frame,
     area: Rect,
@@ -245,6 +376,7 @@ pub fn render_active_modal(
 ) -> Option<(u16, u16)> {
     if !matches!(state.modal, ActiveModal::None) {
         hits.push_hit(area, HitTarget::ModalBackdrop);
+        dim_backdrop(frame, area, state);
     }
 
     match &state.modal {
@@ -268,21 +400,22 @@ fn render_command_palette(
     hits: &mut HitMap,
 ) -> Option<(u16, u16)> {
     let rect = centered_rect(area, 72, 65, 84, 24);
-    clear_modal_rect(frame, rect, hits);
-    let block = Block::default()
-        .title(Line::from(Span::styled(
-            " 全局命令面板 (Ctrl+P · ↑/↓ 选择 · Enter 执行 · Esc 关闭) ",
-            Style::default()
-                .fg(state.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(state.theme.border_focus))
-        .style(Style::default().bg(state.theme.bg_panel));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
-    if inner.height < 4 || inner.width < 12 {
+    let Some(inner) = modal_frame(
+        frame,
+        rect,
+        state,
+        "全局命令面板",
+        state.theme.border_focus,
+        &[
+            ("↑/↓", "选择"),
+            ("Enter", "执行"),
+            ("Esc", "关闭"),
+        ],
+        hits,
+    ) else {
+        return None;
+    };
+    if inner.height < 4 {
         return None;
     }
 
@@ -296,7 +429,7 @@ fn render_command_palette(
         .single_line_view(chunks[0].width.saturating_sub(4) as usize);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("🔍 ", Style::default().fg(state.theme.accent)),
+            Span::styled("⌕ ", Style::default().fg(state.theme.accent)),
             Span::styled(
                 if cp.query.is_empty() {
                     "输入命令、Agent 或目录快速跳转...".to_string()
@@ -316,7 +449,7 @@ fn render_command_palette(
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             "─".repeat(chunks[1].width as usize),
-            Style::default().fg(state.theme.border_subtle),
+            Style::default().fg(state.theme.divider),
         ))),
         chunks[1],
     );
@@ -367,7 +500,7 @@ fn render_command_palette(
         }
     }
 
-    Some((chunks[0].x + 3 + cur_col as u16, chunks[0].y))
+    Some((chunks[0].x + 2 + cur_col as u16, chunks[0].y))
 }
 
 fn render_new_session_modal(
@@ -378,27 +511,26 @@ fn render_new_session_modal(
     hits: &mut HitMap,
 ) -> Option<(u16, u16)> {
     let rect = centered_rect(area, 82, 82, 92, 32);
-    clear_modal_rect(frame, rect, hits);
-    let block = Block::default()
-        .title(Line::from(Span::styled(
-            format!(
-                " {} · Esc 关闭 ",
-                if ns.tab == NewModalTab::History {
-                    "ACP 历史会话浏览器"
-                } else {
-                    "新建 ACP 会话"
-                }
-            ),
-            Style::default()
-                .fg(state.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(state.theme.border_focus))
-        .style(Style::default().bg(state.theme.bg_panel));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let Some(inner) = modal_frame(
+        frame,
+        rect,
+        state,
+        if ns.tab == NewModalTab::History {
+            "ACP 历史会话浏览器"
+        } else {
+            "新建 ACP 会话"
+        },
+        state.theme.border_focus,
+        &[
+            ("Tab", "切换焦点"),
+            ("↑/↓", "选择"),
+            ("Enter", "确认"),
+            ("Esc", "关闭"),
+        ],
+        hits,
+    ) else {
+        return None;
+    };
     if inner.height < 10 || inner.width < 30 {
         return None;
     }
@@ -406,7 +538,7 @@ fn render_new_session_modal(
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // Tab switch + Close
+            Constraint::Length(1), // Tab switch
             Constraint::Length(1), // Divider
             Constraint::Min(6),    // Body
             Constraint::Length(2), // Error + Footer buttons
@@ -415,7 +547,7 @@ fn render_new_session_modal(
 
     // Tab Header
     let mut tx = chunks[0].x;
-    for (tab, lbl) in [(NewModalTab::New, " + 新建会话 "), (NewModalTab::History, " ⟲ 历史会话 ")] {
+    for (tab, lbl) in [(NewModalTab::New, "新建会话"), (NewModalTab::History, "历史会话")] {
         let active = ns.tab == tab;
         let w = UnicodeWidthStr::width(lbl) as u16;
         let r = Rect::new(tx, chunks[0].y, w, 1);
@@ -424,34 +556,22 @@ fn render_new_session_modal(
                 lbl,
                 if active {
                     Style::default()
-                        .fg(state.theme.bg_app)
-                        .bg(state.theme.accent)
-                        .add_modifier(Modifier::BOLD)
+                        .fg(state.theme.text_primary)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
                 } else {
-                    Style::default()
-                        .fg(state.theme.text_secondary)
-                        .bg(state.theme.bg_surface)
+                    Style::default().fg(state.theme.text_muted)
                 },
             ))),
             r,
         );
         hits.push_hit(r, HitTarget::ModalNewTab(tab));
-        tx += w + 1;
+        tx += w + 3;
     }
-    let close_r = Rect::new(chunks[0].right().saturating_sub(6), chunks[0].y, 6, 1);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            " ×关闭 ",
-            Style::default().fg(state.theme.text_muted).bg(state.theme.bg_surface),
-        ))),
-        close_r,
-    );
-    hits.push_hit(close_r, HitTarget::ModalClose);
 
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             "─".repeat(chunks[1].width as usize),
-            Style::default().fg(state.theme.border_subtle),
+            Style::default().fg(state.theme.divider),
         ))),
         chunks[1],
     );
@@ -543,7 +663,7 @@ fn render_new_session_modal(
             );
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    " 📁 浏览目录 ",
+                    " 浏览目录 ",
                     Style::default()
                         .fg(state.theme.accent)
                         .bg(state.theme.bg_surface),
@@ -561,14 +681,14 @@ fn render_new_session_modal(
             && let Some(chk) = &ns.project_check
         {
             let status_txt = if !chk.exists || !chk.is_dir {
-                "⚠ 目录不存在或不可访问".to_string()
+                "▲ 目录不存在或不可访问".to_string()
             } else if chk.collaboration_enabled {
                 format!(
-                    "✓ 已检测到 .agents/hub.json · 启用子代理协作 (maxDepth={}, maxFanOut={}, mode={})",
+                    "● 已检测到 .agents/hub.json · 启用子代理协作 (maxDepth={}, maxFanOut={}, mode={})",
                     chk.max_depth, chk.max_fan_out, chk.sub_agent_mode
                 )
             } else {
-                "✓ 有效项目目录 (普通独立会话，无额外 MCP 注入)".to_string()
+                "● 有效项目目录 (普通独立会话，无额外 MCP 注入)".to_string()
             };
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
@@ -674,7 +794,7 @@ fn render_new_session_modal(
         if let Some(err) = &ns.error {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    truncate_to_width(&format!("⚠ {err}"), footer.width as usize),
+                    truncate_to_width(&format!("▲ {err}"), footer.width as usize),
                     Style::default().fg(state.theme.status_error),
                 ))),
                 Rect::new(footer.x, footer.y, footer.width, 1),
@@ -683,21 +803,18 @@ fn render_new_session_modal(
         let submit_lbl = if ns.submitting {
             " 启动中... "
         } else {
-            " ✓ 启动会话 (Enter) "
+            " 启动会话 "
         };
         let sw = UnicodeWidthStr::width(submit_lbl) as u16;
         let sr = Rect::new(footer.right().saturating_sub(sw), footer.bottom() - 1, sw, 1);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                submit_lbl,
-                Style::default()
-                    .fg(state.theme.bg_app)
-                    .bg(state.theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            ))),
+        draw_button(
+            frame,
             sr,
+            submit_lbl,
+            btn_primary(state),
+            hits,
+            HitTarget::ModalNewSubmit,
         );
-        hits.push_hit(sr, HitTarget::ModalNewSubmit);
     } else {
         // History Browser Tab
         let mut y = body.y;
@@ -764,9 +881,9 @@ fn render_new_session_modal(
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     if ns.history_query.is_empty() {
-                        "🔍 搜索标题 / 目录 / SessionID...".to_string()
+                        "⌕ 搜索标题 / 目录 / SessionID...".to_string()
                     } else {
-                        format!("🔍 {vis}")
+                        format!("⌕ {vis}")
                     },
                     Style::default()
                         .fg(if ns.history_query.is_empty() {
@@ -789,7 +906,7 @@ fn render_new_session_modal(
             );
             hits.push_hit(mr, HitTarget::ModalHistoryManualToggle);
             if ns.focus == NewModalFocus::HistoryQuery {
-                cursor = Some((body.x + 3 + cur_c as u16, y));
+                cursor = Some((body.x + 2 + cur_c as u16, y));
             }
             y += 1;
         }
@@ -906,7 +1023,7 @@ fn render_new_session_modal(
         if let Some(err) = ns.history_error.as_ref().or(ns.error.as_ref()) {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    truncate_to_width(&format!("⚠ {err}"), footer.width as usize),
+                    truncate_to_width(&format!("▲ {err}"), footer.width as usize),
                     Style::default().fg(state.theme.status_error),
                 ))),
                 Rect::new(footer.x, footer.y, footer.width, 1),
@@ -914,14 +1031,14 @@ fn render_new_session_modal(
         }
         if ns.history_next_cursor.is_some() {
             let lr = Rect::new(footer.right().saturating_sub(12), footer.bottom() - 1, 12, 1);
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    " 加载更多... ",
-                    Style::default().fg(state.theme.accent).bg(state.theme.bg_surface),
-                ))),
+            draw_button(
+                frame,
                 lr,
+                " 加载更多 ",
+                btn_secondary(state),
+                hits,
+                HitTarget::ModalHistoryLoadMore,
             );
-            hits.push_hit(lr, HitTarget::ModalHistoryLoadMore);
         }
     }
 
@@ -936,20 +1053,22 @@ fn render_directory_picker(
     hits: &mut HitMap,
 ) -> Option<(u16, u16)> {
     let rect = centered_rect(area, 86, 84, 98, 34);
-    clear_modal_rect(frame, rect, hits);
-    let block = Block::default()
-        .title(Line::from(Span::styled(
-            " 选择项目工作目录 (↑/↓ 选择 · Enter 进入 · Space/Ctrl+Enter 确认此目录 · Esc 返回) ",
-            Style::default()
-                .fg(state.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(state.theme.border_focus))
-        .style(Style::default().bg(state.theme.bg_panel));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let Some(inner) = modal_frame(
+        frame,
+        rect,
+        state,
+        "选择项目工作目录",
+        state.theme.border_focus,
+        &[
+            ("↑/↓", "选择"),
+            ("Enter", "进入"),
+            ("Space", "确认此目录"),
+            ("Esc", "返回"),
+        ],
+        hits,
+    ) else {
+        return None;
+    };
     if inner.height < 8 || inner.width < 28 {
         return None;
     }
@@ -968,26 +1087,28 @@ fn render_directory_picker(
 
     // Toolbar
     let up_r = Rect::new(chunks[0].x, chunks[0].y, 8, 1);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            " ↑ 上级 ",
-            Style::default().fg(state.theme.text_primary).bg(state.theme.bg_surface),
-        ))),
+    draw_button(
+        frame,
         up_r,
+        " ‹ 上级 ",
+        btn_secondary(state),
+        hits,
+        HitTarget::ModalDirParent,
     );
-    hits.push_hit(up_r, HitTarget::ModalDirParent);
 
     let path_jump_lbl = " 跳转 ";
     let pjw = UnicodeWidthStr::width(path_jump_lbl) as u16;
     let pjr = Rect::new(chunks[0].right().saturating_sub(pjw), chunks[0].y, pjw, 1);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            path_jump_lbl,
-            Style::default().fg(state.theme.accent).bg(state.theme.bg_surface),
-        ))),
+    draw_button(
+        frame,
         pjr,
+        path_jump_lbl,
+        Style::default()
+            .fg(state.theme.accent)
+            .bg(state.theme.bg_surface),
+        hits,
+        HitTarget::ModalDirPathEditToggle,
     );
-    hits.push_hit(pjr, HitTarget::ModalDirPathEditToggle);
 
     let path_area = Rect::new(
         chunks[0].x + 9,
@@ -1025,7 +1146,7 @@ fn render_directory_picker(
     // Filter + toggles
     let mut rx = chunks[1].right();
     for (lbl, target) in [
-        (" +新建文件夹 ", HitTarget::ModalDirMkdirToggle),
+        (" + 新建文件夹 ", HitTarget::ModalDirMkdirToggle),
         (
             if dp.show_hidden { " 隐藏目录:开 " } else { " 隐藏目录:关 " },
             HitTarget::ModalDirShowHidden,
@@ -1035,14 +1156,7 @@ fn render_directory_picker(
         if rx > chunks[1].x + w + 10 {
             rx -= w;
             let r = Rect::new(rx, chunks[1].y, w, 1);
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    lbl,
-                    Style::default().fg(state.theme.text_secondary).bg(state.theme.bg_surface),
-                ))),
-                r,
-            );
-            hits.push_hit(r, target);
+            draw_button(frame, r, lbl, btn_secondary(state), hits, target);
             rx = rx.saturating_sub(1);
         }
     }
@@ -1065,9 +1179,9 @@ fn render_directory_picker(
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 if dp.filter.is_empty() {
-                    "🔍 筛选子目录...".to_string()
+                    "⌕ 筛选子目录...".to_string()
                 } else {
-                    format!("🔍 {vis}")
+                    format!("⌕ {vis}")
                 },
                 Style::default()
                     .fg(if dp.filter.is_empty() {
@@ -1081,7 +1195,7 @@ fn render_directory_picker(
             filter_r,
         );
         if dp.focus == DirPickerFocus::Filter {
-            cursor = Some((filter_r.x + 3 + cur_c as u16, filter_r.y));
+            cursor = Some((filter_r.x + 2 + cur_c as u16, filter_r.y));
         }
     }
 
@@ -1098,7 +1212,7 @@ fn render_directory_picker(
             let bg = if active { state.theme.bg_active } else { state.theme.bg_panel };
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    truncate_to_width(&format!(" 📁 {}", root.name), r.width as usize),
+                    truncate_to_width(&format!(" › {}", root.name), r.width as usize),
                     Style::default().fg(state.theme.text_secondary).bg(bg),
                 )))
                 .style(Style::default().bg(bg)),
@@ -1141,13 +1255,13 @@ fn render_directory_picker(
                 frame.render_widget(
                     Paragraph::new(Line::from(vec![
                         Span::styled(
-                            if active { " ▸ 📁 " } else { "   📁 " },
+                            if active { " ▸ " } else { "   " },
                             Style::default().fg(state.theme.accent).bg(bg),
                         ),
                         Span::styled(
                             truncate_to_width(
                                 &format!("{}{}", entry.name, tags),
-                                r.width.saturating_sub(7) as usize,
+                                r.width.saturating_sub(5) as usize,
                             ),
                             Style::default().fg(state.theme.text_primary).bg(bg),
                         ),
@@ -1177,20 +1291,17 @@ fn render_directory_picker(
     }
 
     // Footer
-    let confirm_lbl = " ✓ 选择此目录 ";
+    let confirm_lbl = " 选择此目录 ";
     let cw = UnicodeWidthStr::width(confirm_lbl) as u16;
     let cr = Rect::new(chunks[3].right().saturating_sub(cw), chunks[3].y, cw, 1);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            confirm_lbl,
-            Style::default()
-                .fg(state.theme.bg_app)
-                .bg(state.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ))),
+    draw_button(
+        frame,
         cr,
+        confirm_lbl,
+        btn_primary(state),
+        hits,
+        HitTarget::ModalDirConfirm,
     );
-    hits.push_hit(cr, HitTarget::ModalDirConfirm);
 
     cursor
 }
@@ -1203,21 +1314,18 @@ fn render_approval_center(
     hits: &mut HitMap,
 ) -> Option<(u16, u16)> {
     let rect = centered_rect(area, 82, 80, 96, 32);
-    clear_modal_rect(frame, rect, hits);
     let total = state.total_pending_count();
-    let block = Block::default()
-        .title(Line::from(Span::styled(
-            format!(" 跨会话全局审批与交互中心 ({total} 项) · Esc 关闭 "),
-            Style::default()
-                .fg(state.theme.status_warn)
-                .add_modifier(Modifier::BOLD),
-        )))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(state.theme.border_warn))
-        .style(Style::default().bg(state.theme.bg_panel));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let Some(inner) = modal_frame(
+        frame,
+        rect,
+        state,
+        &format!("跨会话审批与交互中心  {total} 项"),
+        state.theme.border_warn,
+        &[("↑/↓", "选择"), ("Enter", "确认"), ("Esc", "关闭")],
+        hits,
+    ) else {
+        return None;
+    };
     if inner.height < 4 || inner.width < 20 {
         return None;
     }
@@ -1230,7 +1338,7 @@ fn render_approval_center(
             Paragraph::new(vec![
                 Line::default(),
                 Line::from(Span::styled(
-                    "  ✓ 当前没有任何挂起的审批或信息采集请求",
+                    "  ● 当前没有任何挂起的审批或信息采集请求",
                     Style::default()
                         .fg(state.theme.status_idle)
                         .add_modifier(Modifier::BOLD),
@@ -1294,31 +1402,24 @@ fn render_approval_center(
                 break;
             }
             let br = Rect::new(bx, r2.y, w, 1);
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    lbl,
-                    Style::default().fg(state.theme.text_primary).bg(state.theme.bg_panel),
-                ))),
-                br,
-            );
-            hits.push_hit(br, target);
+            draw_button(frame, br, lbl, btn_secondary(state), hits, target);
             bx += w + 1;
         }
         if req.mode == "url"
             && let Some(url) = &req.url
         {
-            let lbl = " 🌐打开URL ";
+            let lbl = " 打开链接 ";
             let w = UnicodeWidthStr::width(lbl) as u16;
             if bx + w <= r2.right() {
                 let br = Rect::new(bx, r2.y, w, 1);
-                frame.render_widget(
-                    Paragraph::new(Line::from(Span::styled(
-                        lbl,
-                        Style::default().fg(state.theme.bg_app).bg(state.theme.accent),
-                    ))),
+                draw_button(
+                    frame,
                     br,
+                    lbl,
+                    btn_primary(state),
+                    hits,
+                    HitTarget::ModalApprovalElicitOpenUrl(url.clone()),
                 );
-                hits.push_hit(br, HitTarget::ModalApprovalElicitOpenUrl(url.clone()));
             }
         }
         y += 2;
@@ -1340,7 +1441,7 @@ fn render_approval_center(
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(
-                    format!(" ⚠ [{sess_name}] "),
+                    format!(" ▲ [{sess_name}] "),
                     Style::default()
                         .fg(state.theme.status_warn)
                         .bg(bg)
@@ -1351,7 +1452,7 @@ fn render_approval_center(
                     Style::default().fg(state.theme.text_primary).bg(bg),
                 ),
                 if req.is_read_only_subagent {
-                    Span::styled(" [只读子代理]", Style::default().fg(state.theme.status_error).bg(bg))
+                    Span::styled(" 只读子代理", Style::default().fg(state.theme.status_error).bg(bg))
                 } else {
                     Span::raw("")
                 },
@@ -1370,25 +1471,26 @@ fn render_approval_center(
             if bx + w > r2.right() {
                 break;
             }
-            let obg = if active && ac.selected_option_idx == oidx {
-                state.theme.accent
+            let style = if active && ac.selected_option_idx == oidx {
+                btn_primary(state)
             } else if opt.kind.starts_with("allow") {
-                state.theme.status_idle
+                Style::default()
+                    .fg(state.theme.status_idle)
+                    .bg(state.theme.bg_surface)
             } else if opt.kind.starts_with("reject") {
-                state.theme.status_error
+                Style::default()
+                    .fg(state.theme.status_error)
+                    .bg(state.theme.bg_surface)
             } else {
-                state.theme.bg_panel
+                btn_secondary(state)
             };
             let br = Rect::new(bx, r2.y, w, 1);
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    lbl,
-                    Style::default().fg(state.theme.bg_app).bg(obg),
-                ))),
+            draw_button(
+                frame,
                 br,
-            );
-            hits.push_hit(
-                br,
+                &lbl,
+                style,
+                hits,
                 HitTarget::ModalApprovalOption {
                     request_id: req.request_id.clone(),
                     option_id: opt.option_id.clone(),
@@ -1406,14 +1508,7 @@ fn render_approval_center(
                 break;
             }
             let br = Rect::new(bx, r2.y, w, 1);
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    lbl,
-                    Style::default().fg(state.theme.text_secondary).bg(state.theme.bg_panel),
-                ))),
-                br,
-            );
-            hits.push_hit(br, target);
+            draw_button(frame, br, lbl, btn_secondary(state), hits, target);
             bx += w + 1;
         }
         y += 2;
@@ -1430,20 +1525,22 @@ fn render_agents_config(
     hits: &mut HitMap,
 ) -> Option<(u16, u16)> {
     let rect = centered_rect(area, 86, 86, 98, 35);
-    clear_modal_rect(frame, rect, hits);
-    let block = Block::default()
-        .title(Line::from(Span::styled(
-            " Agents 配置管理 (~/.hmux/agents.json) · Tab 切换 · Ctrl+T 测试额度 · Ctrl+S 保存 · Esc 关闭 ",
-            Style::default()
-                .fg(state.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(state.theme.border_focus))
-        .style(Style::default().bg(state.theme.bg_panel));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let Some(inner) = modal_frame(
+        frame,
+        rect,
+        state,
+        "Agents 配置管理  ~/.hmux/agents.json",
+        state.theme.border_focus,
+        &[
+            ("Tab", "切换"),
+            ("^T", "测试额度"),
+            ("^S", "保存"),
+            ("Esc", "关闭"),
+        ],
+        hits,
+    ) else {
+        return None;
+    };
     if inner.height < 10 || inner.width < 36 {
         return None;
     }
@@ -1455,20 +1552,20 @@ fn render_agents_config(
 
     // Left list
     let new_r = Rect::new(cols[0].x, cols[0].y, cols[0].width.saturating_sub(1), 1);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            " + 添加新 Agent ",
-            Style::default()
-                .fg(state.theme.bg_app)
-                .bg(if ag.creating {
-                    state.theme.accent
-                } else {
-                    state.theme.accent_secondary
-                }),
-        ))),
+    draw_button(
+        frame,
         new_r,
+        " + 添加新 Agent ",
+        if ag.creating {
+            btn_primary(state)
+        } else {
+            Style::default()
+                .fg(state.theme.accent_secondary)
+                .bg(state.theme.bg_surface)
+        },
+        hits,
+        HitTarget::ModalAgentConfigNew,
     );
-    hits.push_hit(new_r, HitTarget::ModalAgentConfigNew);
 
     for (idx, a) in state.agents.iter().enumerate() {
         let y = cols[0].y + 2 + idx as u16;
@@ -1569,9 +1666,9 @@ fn render_agents_config(
 
     if ag.is_current_antigravity() && cur_y < form_r.bottom().saturating_sub(2) {
         let warn = if ag.allow_as_sub_agent {
-            "⚠ 注意: 您已手动启用 Antigravity 作为子代理，请确认符合相关平台用户协议。"
+            "▲ 注意: 您已手动启用 Antigravity 作为子代理，请确认符合相关平台用户协议。"
         } else {
-            "⚠ 合规提示: Antigravity (agy) 默认禁止作为 Sub-Agent，仅推荐作为主会话使用。"
+            "▲ 合规提示: Antigravity (agy) 默认禁止作为 Sub-Agent，仅推荐作为主会话使用。"
         };
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
@@ -1614,7 +1711,7 @@ fn render_agents_config(
     if let Some(err) = &ag.error {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                truncate_to_width(&format!("⚠ {err}"), form_r.width as usize),
+                truncate_to_width(&format!("▲ {err}"), form_r.width as usize),
                 Style::default().fg(state.theme.status_error),
             ))),
             Rect::new(form_r.x, footer_y.saturating_sub(1), form_r.width, 1),
@@ -1622,7 +1719,7 @@ fn render_agents_config(
     } else if let Some(qerr) = &ag.quota_test_error {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                truncate_to_width(&format!("⚠ 额度测试失败: {qerr}"), form_r.width as usize),
+                truncate_to_width(&format!("▲ 额度测试失败: {qerr}"), form_r.width as usize),
                 Style::default().fg(state.theme.status_error),
             ))),
             Rect::new(form_r.x, footer_y.saturating_sub(1), form_r.width, 1),
@@ -1657,48 +1754,43 @@ fn render_agents_config(
     } else if let Some(notice) = &ag.notice {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                truncate_to_width(&format!("✓ {notice}"), form_r.width as usize),
+                truncate_to_width(&format!("● {notice}"), form_r.width as usize),
                 Style::default().fg(state.theme.status_idle),
             ))),
             Rect::new(form_r.x, footer_y.saturating_sub(1), form_r.width, 1),
         );
     }
 
-    let save_lbl = " ✓ 保存配置 ";
+    let save_lbl = " 保存配置 ";
     let sw = UnicodeWidthStr::width(save_lbl) as u16;
     let save_r = Rect::new(form_r.right().saturating_sub(sw), footer_y, sw, 1);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            save_lbl,
-            Style::default()
-                .fg(state.theme.bg_app)
-                .bg(state.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ))),
+    draw_button(
+        frame,
         save_r,
+        save_lbl,
+        btn_primary(state),
+        hits,
+        HitTarget::ModalAgentConfigSave,
     );
-    hits.push_hit(save_r, HitTarget::ModalAgentConfigSave);
 
     let test_lbl = if ag.testing_quota {
         " 测试额度中... "
     } else {
-        " 测试额度(^T) "
+        " 测试额度 "
     };
     let tw = UnicodeWidthStr::width(test_lbl) as u16;
     let mut left_anchor = save_r.x;
     if left_anchor > form_r.x + tw + 1 {
         left_anchor -= tw + 1;
         let test_r = Rect::new(left_anchor, footer_y, tw, 1);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                test_lbl,
-                Style::default()
-                    .fg(state.theme.accent)
-                    .bg(state.theme.bg_surface),
-            ))),
+        draw_button(
+            frame,
             test_r,
+            test_lbl,
+            btn_secondary(state),
+            hits,
+            HitTarget::ModalAgentConfigTestQuota,
         );
-        hits.push_hit(test_r, HitTarget::ModalAgentConfigTestQuota);
     }
 
     if !ag.creating {
@@ -1706,16 +1798,14 @@ fn render_agents_config(
         let dw = UnicodeWidthStr::width(del_lbl) as u16;
         if left_anchor > form_r.x + dw + 1 {
             let del_r = Rect::new(left_anchor - dw - 1, footer_y, dw, 1);
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    del_lbl,
-                    Style::default()
-                        .fg(state.theme.bg_app)
-                        .bg(state.theme.status_error),
-                ))),
+            draw_button(
+                frame,
                 del_r,
+                del_lbl,
+                btn_danger(state),
+                hits,
+                HitTarget::ModalAgentConfigDelete,
             );
-            hits.push_hit(del_r, HitTarget::ModalAgentConfigDelete);
         }
     }
 
@@ -1764,43 +1854,43 @@ fn render_quota_overview(
     hits: &mut HitMap,
 ) -> Option<(u16, u16)> {
     let rect = centered_rect(area, 82, 80, 96, 28);
-    clear_modal_rect(frame, rect, hits);
-    let title = if qm.loading {
-        " Agent 额度总览 (刷新中...) · j/k 选择 · r 刷新当前 · R 全部刷新 · e 编辑 · Esc 关闭 "
-    } else {
-        " Agent 额度总览 · j/k 选择 · r 刷新当前 · R 全部刷新 · e 编辑 · Esc 关闭 "
+    let Some(inner) = modal_frame(
+        frame,
+        rect,
+        state,
+        if qm.loading {
+            "Agent 额度总览  刷新中..."
+        } else {
+            "Agent 额度总览"
+        },
+        state.theme.border_focus,
+        &[
+            ("j/k", "选择"),
+            ("r", "刷新当前"),
+            ("R", "全部刷新"),
+            ("e", "编辑"),
+            ("Esc", "关闭"),
+        ],
+        hits,
+    ) else {
+        return None;
     };
-    let block = Block::default()
-        .title(Line::from(Span::styled(
-            title,
-            Style::default()
-                .fg(state.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(state.theme.border_focus))
-        .style(Style::default().bg(state.theme.bg_panel));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
     if inner.height < 6 || inner.width < 32 {
         return None;
     }
 
     // Top action bar
-    let refresh_all_lbl = if qm.loading { " ↻ 刷新中... " } else { " ↻ 全部刷新(R) " };
+    let refresh_all_lbl = if qm.loading { " 刷新中... " } else { " 全部刷新 " };
     let rw = UnicodeWidthStr::width(refresh_all_lbl) as u16;
     let refresh_r = Rect::new(inner.right().saturating_sub(rw), inner.y, rw, 1);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            refresh_all_lbl,
-            Style::default()
-                .fg(state.theme.bg_app)
-                .bg(state.theme.accent),
-        ))),
+    draw_button(
+        frame,
         refresh_r,
+        refresh_all_lbl,
+        btn_primary(state),
+        hits,
+        HitTarget::ModalQuotaRefreshAll,
     );
-    hits.push_hit(refresh_r, HitTarget::ModalQuotaRefreshAll);
 
     let configured_count = state.agents.iter().filter(|a| a.quota.is_some() || a.quota_configured).count();
     frame.render_widget(
@@ -1818,12 +1908,12 @@ fn render_quota_overview(
     );
 
     let mut cur_y = inner.y + 2;
-    let max_y = inner.bottom().saturating_sub(1);
+    let max_y = inner.bottom();
 
     if let Some(err) = &qm.error {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                truncate_to_width(&format!("⚠ {err}"), inner.width as usize),
+                truncate_to_width(&format!("▲ {err}"), inner.width as usize),
                 Style::default().fg(state.theme.status_error),
             ))),
             Rect::new(inner.x, cur_y, inner.width, 1),
@@ -1863,12 +1953,12 @@ fn render_quota_overview(
                 }
             });
         let (badge, badge_color) = match status {
-            QuotaStatus::Ok => ("●正常", state.theme.status_idle),
-            QuotaStatus::Warning => ("▲偏低", state.theme.status_warn),
-            QuotaStatus::Exhausted => ("✕耗尽", state.theme.status_error),
-            QuotaStatus::AuthRequired => ("🔑需登录", state.theme.status_warn),
-            QuotaStatus::Error => ("!失败", state.theme.status_error),
-            QuotaStatus::Unconfigured => ("○未配置", state.theme.text_muted),
+            QuotaStatus::Ok => ("● 正常", state.theme.status_idle),
+            QuotaStatus::Warning => ("▲ 偏低", state.theme.status_warn),
+            QuotaStatus::Exhausted => ("✕ 耗尽", state.theme.status_error),
+            QuotaStatus::AuthRequired => ("▲ 需登录", state.theme.status_warn),
+            QuotaStatus::Error => ("✕ 失败", state.theme.status_error),
+            QuotaStatus::Unconfigured => ("○ 未配置", state.theme.text_muted),
         };
         let is_refreshing = qm.refreshing_ids.contains(&agent.id);
         let mut meta = String::new();
@@ -1887,8 +1977,8 @@ fn render_quota_overview(
         }
 
         let row_r = Rect::new(inner.x, cur_y, inner.width, 1);
-        let edit_lbl = " [配置] ";
-        let ref_lbl = " [刷新] ";
+        let edit_lbl = " 配置 ";
+        let ref_lbl = " 刷新 ";
         let ew = UnicodeWidthStr::width(edit_lbl) as u16;
         let rfw = UnicodeWidthStr::width(ref_lbl) as u16;
         let title_w = inner.width.saturating_sub(ew + rfw + 2);
@@ -2000,7 +2090,7 @@ fn render_quota_overview(
             {
                 frame.render_widget(
                     Paragraph::new(Line::from(Span::styled(
-                        truncate_to_width(&format!("    ⚠ {err}"), inner.width as usize),
+                        truncate_to_width(&format!("    ▲ {err}"), inner.width as usize),
                         Style::default().fg(state.theme.status_error),
                     ))),
                     Rect::new(inner.x, cur_y, inner.width, 1),
@@ -2033,20 +2123,17 @@ fn render_config_select(
     hits: &mut HitMap,
 ) -> Option<(u16, u16)> {
     let rect = centered_rect(area, 64, 55, 72, 20);
-    clear_modal_rect(frame, rect, hits);
-    let block = Block::default()
-        .title(Line::from(Span::styled(
-            format!(" {} (↑/↓ 选择 · Enter 确认 · Esc 关闭) ", cs.title),
-            Style::default()
-                .fg(state.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(state.theme.border_focus))
-        .style(Style::default().bg(state.theme.bg_panel));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let Some(inner) = modal_frame(
+        frame,
+        rect,
+        state,
+        &cs.title,
+        state.theme.border_focus,
+        &[("↑/↓", "选择"), ("Enter", "确认"), ("Esc", "关闭")],
+        hits,
+    ) else {
+        return None;
+    };
     if inner.height == 0 || inner.width < 12 {
         return None;
     }
@@ -2062,7 +2149,7 @@ fn render_config_select(
         let d_txt = desc.as_deref().map(|d| format!(" · {d}")).unwrap_or_default();
         let line = format!(
             " {} {} ({}){}",
-            if is_cur { "✓" } else { " " },
+            if is_cur { "●" } else { "○" },
             name,
             val,
             d_txt
@@ -2095,20 +2182,26 @@ fn render_session_collab_modal(
     hits: &mut HitMap,
 ) -> Option<(u16, u16)> {
     let rect = centered_rect(area, 76, 68, 86, 22);
-    clear_modal_rect(frame, rect, hits);
-    let block = Block::default()
-        .title(Line::from(Span::styled(
-            format!(" 编辑会话 Sub-Agent 协作配置 · {} (Esc 关闭) ", sc.agent_name),
-            Style::default()
-                .fg(state.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(state.theme.border_focus))
-        .style(Style::default().bg(state.theme.bg_panel));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let Some(inner) = modal_frame(
+        frame,
+        rect,
+        state,
+        &format!("Sub-Agent 协作配置  {}", sc.agent_name),
+        state.theme.border_focus,
+        &[
+            ("e", "委派"),
+            ("m", "模式"),
+            ("d", "深度"),
+            ("f", "并发"),
+            ("i", "驻留"),
+            ("s", "写入"),
+            ("Enter", "应用"),
+            ("Esc", "关闭"),
+        ],
+        hits,
+    ) else {
+        return None;
+    };
     if inner.height < 8 || inner.width < 24 {
         return None;
     }
@@ -2125,17 +2218,17 @@ fn render_session_collab_modal(
 
     let (mcp_msg, mcp_fg) = if sc.is_child_session {
         (
-            format!("⚠ 当前为 Sub-Agent 子会话 (D{})，受安全策略保护只读，禁止修改。", sc.depth),
+            format!("▲ 当前为 Sub-Agent 子会话 (D{})，受安全策略保护只读，禁止修改。", sc.depth),
             state.theme.status_error,
         )
     } else if sc.mcp_injected {
         (
-            "✓ Loopback MCP 已挂载 · 修改授权/模式/并发/模型策略可即时热生效".to_string(),
+            "● Loopback MCP 已挂载 · 修改授权/模式/并发/模型策略可即时热生效".to_string(),
             state.theme.accent,
         )
     } else {
         (
-            "⚠ 当前为独立会话 (启动时未注入 MCP)，仅可写入 .agents/hub.json 供新建会话生效".to_string(),
+            "▲ 当前为独立会话 (启动时未注入 MCP)，仅可写入 .agents/hub.json 供新建会话生效".to_string(),
             state.theme.status_warn,
         )
     };
@@ -2153,7 +2246,7 @@ fn render_session_collab_modal(
         let chips = [
             (
                 if sc.enabled {
-                    " [✓] e·委派:开启 ".to_string()
+                    " [●] e·委派:开启 ".to_string()
                 } else {
                     " [ ] e·委派:关闭 ".to_string()
                 },
@@ -2221,7 +2314,7 @@ fn render_session_collab_modal(
                     .allowed_sub_agents
                     .as_ref()
                     .is_none_or(|list| list.iter().any(|id| id == &a.id));
-                let lbl = format!(" [{}] {} ", if selected { "✓" } else { " " }, a.id);
+                let lbl = format!(" [{}] {} ", if selected { "●" } else { " " }, a.id);
                 let w = UnicodeWidthStr::width(lbl.as_str()) as u16;
                 if ax + w > inner.right() {
                     y += 1;
@@ -2298,7 +2391,7 @@ fn render_session_collab_modal(
     {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                truncate_to_width(&format!("⚠ {err}"), inner.width as usize),
+                truncate_to_width(&format!("▲ {err}"), inner.width as usize),
                 Style::default().fg(state.theme.status_error),
             ))),
             Rect::new(inner.x, y, inner.width, 1),
@@ -2308,7 +2401,7 @@ fn render_session_collab_modal(
     {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                truncate_to_width(&format!("✓ {notice}"), inner.width as usize),
+                truncate_to_width(&format!("● {notice}"), inner.width as usize),
                 Style::default().fg(state.theme.status_idle),
             ))),
             Rect::new(inner.x, y, inner.width, 1),
@@ -2322,21 +2415,21 @@ fn render_session_collab_modal(
         let save_lbl = if sc.saving {
             " 处理中... "
         } else {
-            " s·写入.agents/hub.json "
+            " s·写入 .agents/hub.json "
         };
         let sw = UnicodeWidthStr::width(save_lbl) as u16;
         if bx + sw <= inner.right() {
             let r = Rect::new(bx, fy, sw, 1);
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    save_lbl,
-                    Style::default()
-                        .fg(state.theme.accent_secondary)
-                        .bg(state.theme.bg_surface),
-                ))),
+            draw_button(
+                frame,
                 r,
+                save_lbl,
+                Style::default()
+                    .fg(state.theme.accent_secondary)
+                    .bg(state.theme.bg_surface),
+                hits,
+                HitTarget::ModalSessionCollabSaveProject,
             );
-            hits.push_hit(r, HitTarget::ModalSessionCollabSaveProject);
             bx += sw + 2;
         }
 
@@ -2352,17 +2445,13 @@ fn render_session_collab_modal(
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     apply_lbl,
-                    Style::default()
-                        .fg(if can {
-                            state.theme.bg_app
-                        } else {
-                            state.theme.text_muted
-                        })
-                        .bg(if can {
-                            state.theme.accent
-                        } else {
-                            state.theme.bg_surface
-                        }),
+                    if can {
+                        btn_primary(state)
+                    } else {
+                        Style::default()
+                            .fg(state.theme.text_muted)
+                            .bg(state.theme.bg_surface)
+                    },
                 ))),
                 r,
             );
@@ -2372,20 +2461,18 @@ fn render_session_collab_modal(
             bx += aw + 2;
         }
     }
-    let close_lbl = " Esc·关闭 ";
+    let close_lbl = " 关闭 ";
     let cw = UnicodeWidthStr::width(close_lbl) as u16;
     if bx + cw <= inner.right() {
         let r = Rect::new(bx, fy, cw, 1);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                close_lbl,
-                Style::default()
-                    .fg(state.theme.text_secondary)
-                    .bg(state.theme.bg_surface),
-            ))),
+        draw_button(
+            frame,
             r,
+            close_lbl,
+            btn_secondary(state),
+            hits,
+            HitTarget::ModalClose,
         );
-        hits.push_hit(r, HitTarget::ModalClose);
     }
 
     None

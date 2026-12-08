@@ -6,7 +6,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use ratatui::widgets::{Block, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 pub fn status_symbol_and_color(status: TabStatus, tick: u64, state: &TuiState) -> (&'static str, Color) {
@@ -25,152 +25,161 @@ pub fn status_symbol_and_color(status: TabStatus, tick: u64, state: &TuiState) -
 }
 
 pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &TuiState, hits: &mut HitMap) {
+    let th = &state.theme;
     let focused = state.focus == FocusZone::Sidebar;
-    let border_color = if focused {
-        state.theme.border_focus
-    } else {
-        state.theme.border_subtle
-    };
 
-    let block = Block::default()
-        .title(Line::from(Span::styled(
-            " 会话树 ",
-            Style::default()
-                .fg(if focused {
-                    state.theme.accent
-                } else {
-                    state.theme.text_secondary
-                })
-                .add_modifier(Modifier::BOLD),
-        )))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border_color))
-        .style(Style::default().bg(state.theme.bg_panel));
+    frame.render_widget(
+        Block::default().style(Style::default().bg(th.bg_panel)),
+        area,
+    );
 
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.width < 8 || inner.height < 6 {
+    // Last column is the divider (also the drag handle pushed by the caller)
+    let divider_x = area.right().saturating_sub(1);
+    if area.width > 0 {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled("│", Style::default().fg(th.divider)));
+                area.height as usize
+            ]),
+            Rect::new(divider_x, area.y, 1, area.height),
+        );
+    }
+
+    let content = Rect::new(
+        area.x,
+        area.y,
+        area.width.saturating_sub(1),
+        area.height,
+    );
+    if content.width < 8 || content.height < 4 {
         return;
     }
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // search box
+            Constraint::Length(1), // title + count
             Constraint::Length(1), // filter tabs
-            Constraint::Min(3),    // session tree
-            Constraint::Length(3), // quick agents bar
+            Constraint::Length(1), // search box
+            Constraint::Min(1),    // session list
+            Constraint::Length(2), // divider + quick agents
         ])
-        .split(inner);
+        .split(content);
 
-    // 1. Search bar
-    let (search_vis, _) = state.sidebar_query.single_line_view(chunks[0].width.saturating_sub(3) as usize);
-    let search_line = if state.sidebar_query.is_empty() {
-        Line::from(vec![
-            Span::styled("🔍 ", Style::default().fg(state.theme.text_muted)),
-            Span::styled(
-                if focused && state.mode == InteractionMode::Input {
-                    "输入过滤关键字..."
-                } else {
-                    "过滤会话/目录 (/)"
-                },
-                Style::default().fg(state.theme.text_muted),
-            ),
-        ])
-    } else {
-        Line::from(vec![
-            Span::styled("🔍 ", Style::default().fg(state.theme.accent)),
-            Span::styled(search_vis, Style::default().fg(state.theme.text_primary)),
-        ])
-    };
+    // ---- 1. Title row ----
+    let title_style = Style::default()
+        .fg(if focused { th.accent } else { th.text_primary })
+        .add_modifier(Modifier::BOLD);
     frame.render_widget(
-        Paragraph::new(search_line).style(Style::default().bg(state.theme.bg_surface)),
+        Paragraph::new(Line::from(vec![
+            Span::styled(" 会话", title_style),
+        ])),
         chunks[0],
     );
-    hits.push_hit(chunks[0], HitTarget::SidebarSearch);
+    let count_str = state.sessions.len().to_string();
+    let count_w = UnicodeWidthStr::width(count_str.as_str()) as u16;
+    if chunks[0].width > count_w + 1 {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                count_str,
+                Style::default().fg(th.text_muted),
+            ))),
+            Rect::new(
+                chunks[0].right().saturating_sub(count_w + 1),
+                chunks[0].y,
+                count_w,
+                1,
+            ),
+        );
+    }
 
-    // 2. Filter tabs
-    let mut fx = chunks[1].x;
-    let fy = chunks[1].y;
+    // ---- 2. Filter tabs ----
+    let mut fx = chunks[1].x + 1;
     for (filter, label) in [
         (SidebarFilter::All, "全部"),
         (SidebarFilter::Running, "运行"),
         (SidebarFilter::Waiting, "待审"),
     ] {
         let active = state.sidebar_filter == filter;
-        let text = format!(" {label} ");
-        let w = UnicodeWidthStr::width(text.as_str()) as u16;
-        if fx + w <= chunks[1].right() {
-            let r = Rect::new(fx, fy, w, 1);
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    text,
-                    if active {
-                        Style::default()
-                            .fg(state.theme.bg_app)
-                            .bg(state.theme.accent)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(state.theme.text_muted)
-                    },
-                ))),
-                r,
-            );
-            hits.push_hit(r, HitTarget::SidebarFilter(filter));
-            fx += w + 1;
+        let w = UnicodeWidthStr::width(label) as u16;
+        if fx + w > chunks[1].right() {
+            break;
         }
-    }
-    let count_str = format!("{}项", state.sessions.len());
-    let cw = UnicodeWidthStr::width(count_str.as_str()) as u16;
-    if chunks[1].right() > fx + cw {
-        let cr = Rect::new(chunks[1].right() - cw, fy, cw, 1);
+        let r = Rect::new(fx, chunks[1].y, w, 1);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                count_str,
-                Style::default().fg(state.theme.text_muted),
+                label,
+                if active {
+                    Style::default()
+                        .fg(th.text_primary)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                } else {
+                    Style::default().fg(th.text_muted)
+                },
             ))),
-            cr,
+            r,
         );
+        hits.push_hit(r, HitTarget::SidebarFilter(filter));
+        fx += w + 2;
     }
 
-    // 3. Session Tree
-    let nodes = state.visible_sidebar_nodes();
-    hits.push_scroll(chunks[2], ScrollTarget::Sidebar);
+    // ---- 3. Search box ----
+    let (search_vis, _) = state
+        .sidebar_query
+        .single_line_view(chunks[2].width.saturating_sub(4) as usize);
+    let search_line = if state.sidebar_query.is_empty() {
+        Line::from(vec![
+            Span::styled(" ⌕ ", Style::default().fg(th.text_muted)),
+            Span::styled(
+                if focused && state.mode == InteractionMode::Input {
+                    "输入关键字…"
+                } else {
+                    "过滤  /"
+                },
+                Style::default().fg(th.text_muted),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(" ⌕ ", Style::default().fg(th.accent)),
+            Span::styled(search_vis, Style::default().fg(th.text_primary)),
+        ])
+    };
+    frame.render_widget(Paragraph::new(search_line), chunks[2]);
+    hits.push_hit(chunks[2], HitTarget::SidebarSearch);
 
+    // ---- 4. Session list ----
+    let list_area = chunks[3];
+    hits.push_scroll(list_area, ScrollTarget::Sidebar);
+
+    let nodes = state.visible_sidebar_nodes();
     if nodes.is_empty() {
-        let empty_msg = if state.sessions.is_empty() {
+        let empty_lines = if state.sessions.is_empty() {
             vec![
-                Line::default(),
                 Line::from(Span::styled(
-                    "暂无活动 ACP 会话",
-                    Style::default()
-                        .fg(state.theme.text_secondary)
-                        .add_modifier(Modifier::BOLD),
+                    "  暂无会话",
+                    Style::default().fg(th.text_secondary),
                 )),
                 Line::from(Span::styled(
-                    "按 n 新建 或 H 恢复历史",
-                    Style::default().fg(state.theme.text_muted),
+                    "  n 新建 · H 历史",
+                    Style::default().fg(th.text_muted),
                 )),
             ]
         } else {
-            vec![
-                Line::default(),
-                Line::from(Span::styled(
-                    "无匹配的会话",
-                    Style::default().fg(state.theme.text_muted),
-                )),
-            ]
+            vec![Line::from(Span::styled(
+                "  无匹配会话",
+                Style::default().fg(th.text_muted),
+            ))]
         };
-        frame.render_widget(Paragraph::new(empty_msg), chunks[2]);
+        frame.render_widget(Paragraph::new(empty_lines), list_area);
     } else {
-        let max_rows = (chunks[2].height / 2).max(1) as usize;
         let selected = state.sidebar_selected_idx.min(nodes.len().saturating_sub(1));
-        let start = selected.saturating_sub(max_rows.saturating_sub(1));
+        let visible_rows = list_area.height as usize;
+        let start = selected.saturating_sub(visible_rows.saturating_sub(1));
 
-        let mut cur_y = chunks[2].y;
+        let mut cur_y = list_area.y;
         for (idx, (tab_id, depth)) in nodes.iter().enumerate().skip(start) {
-            if cur_y >= chunks[2].bottom() {
+            if cur_y >= list_area.bottom() {
                 break;
             }
             let Some(node) = state.sessions.get(tab_id) else {
@@ -182,207 +191,198 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &TuiState, hits: &mu
             let is_cursor = focused && idx == selected;
 
             let row_bg = if is_primary {
-                state.theme.bg_active
+                th.bg_active
             } else if is_cursor {
-                state.theme.bg_surface
+                th.bg_surface
             } else {
-                state.theme.bg_panel
+                th.bg_panel
             };
+            let row_r = Rect::new(list_area.x, cur_y, list_area.width, 1);
+            frame.render_widget(
+                Block::default().style(Style::default().bg(row_bg)),
+                row_r,
+            );
+            hits.push_hit(row_r, HitTarget::SidebarSelectSession(tab_id.clone()));
 
+            // Right side: action buttons on the primary/cursor row, folder name otherwise
+            let show_buttons = is_primary || is_cursor;
+            let can_stop = matches!(
+                node.status,
+                TabStatus::Running | TabStatus::WaitingPermission | TabStatus::WaitingElicitation
+            );
+            let mut buttons: Vec<(&str, Color, HitTarget)> = Vec::new();
+            if show_buttons {
+                buttons.push(("×", th.status_error, HitTarget::SidebarCloseSession(tab_id.clone())));
+                if can_stop {
+                    buttons.push(("■", th.status_warn, HitTarget::SidebarStopSession(tab_id.clone())));
+                }
+                buttons.push(("⇄", th.accent_secondary, HitTarget::SidebarSplitSession(tab_id.clone())));
+            }
+            let right_w;
+            if show_buttons {
+                right_w = buttons
+                    .iter()
+                    .map(|(lbl, _, _)| UnicodeWidthStr::width(*lbl) as u16)
+                    .sum::<u16>()
+                    + buttons.len() as u16; // gaps
+            } else {
+                let folder = node
+                    .cwd
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_else(|| node.cwd.to_str().unwrap_or(""));
+                let max_folder = (list_area.width / 3).max(6) as usize;
+                let folder_vis = truncate_to_width(folder, max_folder);
+                right_w = UnicodeWidthStr::width(folder_vis.as_str()) as u16 + 1;
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        folder_vis,
+                        Style::default().fg(th.text_muted).bg(row_bg),
+                    ))),
+                    Rect::new(row_r.right().saturating_sub(right_w), cur_y, right_w, 1),
+                );
+            }
+
+            // Left side: bar · indent · status · name · badges
             let (dot, dot_color) = status_symbol_and_color(node.status, state.tick, state);
             let indent = "  ".repeat(*depth);
             let branch = if *depth > 0 { "└ " } else { "" };
+            let bar = if is_cursor { "▌" } else { " " };
 
             let perm_cnt = state.pending_permissions.get(tab_id).map(Vec::len).unwrap_or(0);
             let elicit_cnt = state.pending_elicitations.get(tab_id).map(Vec::len).unwrap_or(0);
             let pending_cnt = perm_cnt + elicit_cnt;
 
-            let mut spans = vec![
-                Span::styled(indent.clone(), Style::default().bg(row_bg)),
-                Span::styled(branch, Style::default().fg(state.theme.text_muted).bg(row_bg)),
-                Span::styled(format!("{dot} "), Style::default().fg(dot_color).bg(row_bg)),
-                Span::styled(
-                    truncate_to_width(&node.agent_name, chunks[2].width.saturating_sub(10) as usize),
-                    Style::default()
-                        .fg(state.theme.text_primary)
-                        .bg(row_bg)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ];
+            let mut badge_spans: Vec<Span<'static>> = Vec::new();
             if is_primary {
-                spans.push(Span::styled(
+                badge_spans.push(Span::styled(
                     " 主",
-                    Style::default().fg(state.theme.accent).bg(row_bg),
+                    Style::default().fg(th.accent).bg(row_bg),
                 ));
             } else if is_secondary {
-                spans.push(Span::styled(
+                badge_spans.push(Span::styled(
                     " 副",
-                    Style::default().fg(state.theme.accent_secondary).bg(row_bg),
+                    Style::default().fg(th.accent_secondary).bg(row_bg),
                 ));
             }
             if node.depth > 0 {
-                spans.push(Span::styled(
+                badge_spans.push(Span::styled(
                     if node.sub_agent_mode.as_deref() == Some("read-only") {
                         " 只读"
                     } else {
                         " 子"
                     },
-                    Style::default().fg(state.theme.status_warn).bg(row_bg),
+                    Style::default().fg(th.status_warn).bg(row_bg),
                 ));
             } else if node.collaboration_enabled {
-                spans.push(Span::styled(
+                badge_spans.push(Span::styled(
                     " 协作",
-                    Style::default().fg(state.theme.accent).bg(row_bg),
+                    Style::default().fg(th.accent).bg(row_bg),
                 ));
             }
             if pending_cnt > 0 {
-                spans.push(Span::styled(
-                    format!(" [{pending_cnt}待]"),
+                badge_spans.push(Span::styled(
+                    format!(" ▲{pending_cnt}"),
                     Style::default()
-                        .fg(state.theme.status_warn)
+                        .fg(th.status_warn)
                         .bg(row_bg)
                         .add_modifier(Modifier::BOLD),
                 ));
             }
 
-            let row1 = Rect::new(chunks[2].x, cur_y, chunks[2].width, 1);
+            let prefix_w = 1
+                + UnicodeWidthStr::width(indent.as_str()) as u16
+                + UnicodeWidthStr::width(branch) as u16
+                + 2; // status glyph + space
+            let badge_w: u16 = badge_spans
+                .iter()
+                .map(|s| UnicodeWidthStr::width(s.content.as_ref()) as u16)
+                .sum();
+            let name_budget = row_r
+                .width
+                .saturating_sub(prefix_w + badge_w + right_w + 1)
+                .max(4) as usize;
+
+            let mut left_spans: Vec<Span<'static>> = vec![
+                Span::styled(bar, Style::default().fg(th.accent).bg(row_bg)),
+                Span::styled(indent, Style::default().bg(row_bg)),
+                Span::styled(branch, Style::default().fg(th.text_muted).bg(row_bg)),
+                Span::styled(format!("{dot} "), Style::default().fg(dot_color).bg(row_bg)),
+                Span::styled(
+                    truncate_to_width(&node.agent_name, name_budget),
+                    Style::default()
+                        .fg(th.text_primary)
+                        .bg(row_bg)
+                        .add_modifier(if is_primary || is_cursor {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+            ];
+            left_spans.extend(badge_spans);
+
+            let left_w = row_r.width.saturating_sub(right_w);
             frame.render_widget(
-                Paragraph::new(Line::from(spans)).style(Style::default().bg(row_bg)),
-                row1,
+                Paragraph::new(Line::from(left_spans)),
+                Rect::new(row_r.x, cur_y, left_w, 1),
             );
 
-            // Quick right-side action buttons on primary or cursor row
-            if is_primary || is_cursor {
-                let can_stop = matches!(
-                    node.status,
-                    TabStatus::Running | TabStatus::WaitingPermission | TabStatus::WaitingElicitation
-                );
-                let mut rx = row1.right();
-                let close_r = Rect::new(rx.saturating_sub(3), cur_y, 3.min(row1.width), 1);
-                frame.render_widget(
-                    Paragraph::new(Line::from(Span::styled(
-                        "[×]",
-                        Style::default().fg(state.theme.status_error).bg(row_bg),
-                    ))),
-                    close_r,
-                );
-                hits.push_hit(close_r, HitTarget::SidebarCloseSession(tab_id.clone()));
-                rx = close_r.x;
-
-                if can_stop && rx >= row1.x + 6 {
-                    let stop_r = Rect::new(rx - 3, cur_y, 3, 1);
+            // Buttons are pushed after the row hit so they win the reverse-order hit test
+            if show_buttons {
+                let mut bx = row_r.right();
+                for (lbl, color, target) in buttons {
+                    let w = UnicodeWidthStr::width(lbl) as u16;
+                    bx = bx.saturating_sub(w);
+                    let r = Rect::new(bx, cur_y, w, 1);
                     frame.render_widget(
                         Paragraph::new(Line::from(Span::styled(
-                            "[■]",
-                            Style::default().fg(state.theme.status_warn).bg(row_bg),
+                            lbl,
+                            Style::default().fg(color).bg(row_bg),
                         ))),
-                        stop_r,
+                        r,
                     );
-                    hits.push_hit(stop_r, HitTarget::SidebarStopSession(tab_id.clone()));
-                    rx = stop_r.x;
-                }
-                if rx >= row1.x + 6 {
-                    let split_r = Rect::new(rx - 3, cur_y, 3, 1);
-                    frame.render_widget(
-                        Paragraph::new(Line::from(Span::styled(
-                            "[分]",
-                            Style::default().fg(state.theme.accent_secondary).bg(row_bg),
-                        ))),
-                        split_r,
-                    );
-                    hits.push_hit(split_r, HitTarget::SidebarSplitSession(tab_id.clone()));
+                    hits.push_hit(r, target);
+                    bx = bx.saturating_sub(1);
                 }
             }
 
-            let folder = node
-                .cwd
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_else(|| node.cwd.to_str().unwrap_or(""));
-            let sub_text = if let Some(title) = node.title.as_deref() {
-                format!("{indent}  {title} · {folder}")
-            } else {
-                format!("{indent}  📁 {folder}")
-            };
-
-            let row_height = if cur_y + 1 < chunks[2].bottom() {
-                let row2 = Rect::new(chunks[2].x, cur_y + 1, chunks[2].width, 1);
-                frame.render_widget(
-                    Paragraph::new(Line::from(Span::styled(
-                        truncate_to_width(&sub_text, chunks[2].width as usize),
-                        Style::default().fg(state.theme.text_muted).bg(row_bg),
-                    )))
-                    .style(Style::default().bg(row_bg)),
-                    row2,
-                );
-                2
-            } else {
-                1
-            };
-
-            let full_row = Rect::new(chunks[2].x, cur_y, chunks[2].width, row_height);
-            // Push base row hit BEFORE action buttons? Wait: we already pushed action buttons, so
-            // push full_row only if we register row first! Let's fix order: check hits reverse order!
-            // Actually hits are tested in reverse order, so anything pushed AFTER full_row wins.
-            // Let's push row selection hit on non-button area or push buttons after row.
-            // Wait: we already pushed buttons above, so let's push row hit ONLY on line 2 + left portion of line 1!
-            let left_w = chunks[2].width.saturating_sub(if is_primary || is_cursor { 9 } else { 0 });
-            if left_w > 0 {
-                hits.push_hit(
-                    Rect::new(chunks[2].x, cur_y, left_w, 1),
-                    HitTarget::SidebarSelectSession(tab_id.clone()),
-                );
-            }
-            if row_height == 2 {
-                hits.push_hit(
-                    Rect::new(chunks[2].x, cur_y + 1, chunks[2].width, 1),
-                    HitTarget::SidebarSelectSession(tab_id.clone()),
-                );
-            }
-            let _ = full_row;
-            cur_y += row_height;
+            cur_y += 1;
         }
     }
 
-    // 4. Bottom Quick Agents Bar
-    let qblock = Block::default()
-        .borders(Borders::TOP)
-        .border_style(Style::default().fg(state.theme.border_subtle))
-        .style(Style::default().bg(state.theme.bg_panel));
-    let qinner = qblock.inner(chunks[3]);
-    frame.render_widget(qblock, chunks[3]);
-    if qinner.height >= 2 {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                format!("已注册 Agent ({})", state.agents.len()),
-                Style::default().fg(state.theme.text_muted),
-            ))),
-            Rect::new(qinner.x, qinner.y, qinner.width, 1),
-        );
-        let mut ax = qinner.x;
-        let ay = qinner.y + 1;
+    // ---- 5. Quick agents ----
+    let bottom = chunks[4];
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(bottom.width as usize),
+            Style::default().fg(th.divider),
+        ))),
+        Rect::new(bottom.x, bottom.y, bottom.width, 1),
+    );
+    let chips_y = bottom.y + 1;
+    if chips_y < bottom.bottom() {
+        let mut ax = bottom.x + 1;
         for agent in &state.agents {
-            let chip = format!(" {} ", agent.name);
+            let chip = format!("+{}", agent.id);
             let w = UnicodeWidthStr::width(chip.as_str()) as u16;
-            if ax + w > qinner.right() {
+            if ax + w > bottom.right() {
                 break;
             }
-            let r = Rect::new(ax, ay, w, 1);
+            let r = Rect::new(ax, chips_y, w, 1);
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     chip,
-                    Style::default()
-                        .fg(if agent.installed {
-                            state.theme.text_primary
-                        } else {
-                            state.theme.text_muted
-                        })
-                        .bg(state.theme.bg_surface),
+                    Style::default().fg(if agent.installed {
+                        th.text_secondary
+                    } else {
+                        th.text_muted
+                    }),
                 ))),
                 r,
             );
             hits.push_hit(r, HitTarget::SidebarQuickAgent(agent.id.clone()));
-            ax += w + 1;
+            ax += w + 2;
         }
     }
 }

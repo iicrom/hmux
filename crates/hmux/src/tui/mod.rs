@@ -2728,35 +2728,36 @@ fn handle_mouse_event(
             let area = outcome.terminal_area;
             match *drag_action {
                 DragAction::ResizeSidebar => {
-                    let max_w = area.width.saturating_sub(36).max(20);
-                    state.prefs.sidebar_width = mouse.column.clamp(20, max_w);
+                    let max_w = if area.width < 100 {
+                        26
+                    } else {
+                        area.width.saturating_sub(36)
+                    }
+                    .max(20);
+                    let base_x = outcome.sidebar_area.map(|r| r.x).unwrap_or(0);
+                    let w = mouse.column.saturating_sub(base_x).saturating_add(1);
+                    state.prefs.sidebar_width = w.clamp(20, max_w);
                     return;
                 }
                 DragAction::ResizeSplit => {
-                    if area.width < 110 {
-                        let base_y = 2u16;
-                        let total_h = area.height.saturating_sub(3).max(10);
-                        let rel = mouse.row.saturating_sub(base_y) as f32 / total_h as f32;
+                    let panes = outcome.panes_area;
+                    if outcome.split_vertical {
+                        let total_h = panes.height.max(1);
+                        let rel = mouse.row.saturating_sub(panes.y) as f32 / total_h as f32;
                         state.prefs.split_ratio = rel.clamp(0.25, 0.75);
                     } else {
-                        let sidebar_off = if state.sidebar_collapsed || area.width < 76 {
-                            0
-                        } else if area.width < 100 {
-                            state.prefs.sidebar_width.min(26).max(20)
-                        } else {
-                            state.prefs.sidebar_width
-                        };
-                        let stage_w = area.width.saturating_sub(sidebar_off).max(20);
-                        let rel =
-                            mouse.column.saturating_sub(sidebar_off) as f32 / stage_w as f32;
+                        let stage_w = panes.width.max(1);
+                        let rel = mouse.column.saturating_sub(panes.x) as f32 / stage_w as f32;
                         state.prefs.split_ratio = rel.clamp(0.25, 0.75);
                     }
                     return;
                 }
                 DragAction::ResizeDrawer => {
-                    let bottom = area.height.saturating_sub(1);
-                    let h = bottom.saturating_sub(mouse.row).clamp(5, 28);
-                    state.prefs.drawer_height = h;
+                    let Some(drawer) = outcome.drawer_area else {
+                        return;
+                    };
+                    let h = drawer.bottom().saturating_sub(mouse.row);
+                    state.prefs.drawer_height = h.clamp(5, 28);
                     return;
                 }
                 DragAction::SelectText => {
@@ -4425,10 +4426,10 @@ mod tests {
             })
             .unwrap();
         let buf_str = buffer_to_text(term_wide.backend().buffer());
-        assert!(buf_str.contains("HMUX"));
+        assert!(buf_str.contains("hmux"));
         assert!(buf_str.contains("Claude Code"));
         assert!(buf_str.contains("Codex CLI"));
-        assert!(buf_str.contains("需要人工审批"));
+        assert!(buf_str.contains("需要审批"));
 
         // Narrow tmux split pane (80x24) with drawer and modal
         state.drawer_open = true;
