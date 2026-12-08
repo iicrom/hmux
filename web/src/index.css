@@ -591,6 +591,41 @@ html.dark {
   margin: 0.85rem 0;
 }
 
+/* KaTeX Math Rendering inside Markdown */
+.markdown-body .katex,
+.prose .katex {
+  font-size: 1.06em;
+  color: inherit;
+}
+
+.markdown-body .katex-display,
+.prose .katex-display {
+  margin: 0.7rem 0;
+  padding: 0.25rem 0.15rem;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+}
+
+.markdown-body .katex-display > .katex,
+.prose .katex-display > .katex {
+  white-space: nowrap;
+}
+
+.markdown-body .katex-error,
+.prose .katex-error {
+  font-family:
+    "JetBrains Mono",
+    "SFMono-Regular",
+    ui-monospace,
+    Menlo,
+    Monaco,
+    Consolas,
+    monospace;
+  font-size: 0.85em;
+  word-break: break-word;
+}
+
 /* Thinking / Reasoning Card Styling */
 @keyframes hmux-thought-shimmer {
   0% {
@@ -736,6 +771,11 @@ html.dark {
   padding-left: 0.7rem;
   border-left: 2px solid var(--thought-rail);
   color: var(--text-muted);
+}
+
+.hmux-thought-markdown .katex-display {
+  margin: 0.45rem 0;
+  padding: 0.15rem 0.1rem;
 }
 
 /* Off-screen layout skipping for long, scrollable lists */

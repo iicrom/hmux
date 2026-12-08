@@ -42,8 +42,11 @@ export default defineConfig({
           if (/[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id)) {
             return "react-vendor";
           }
+          if (/[\\/]node_modules[\\/]katex[\\/]/.test(id)) {
+            return "katex";
+          }
           if (
-            /[\\/]node_modules[\\/](react-markdown|remark-[^\\/]+|unified|mdast-[^\\/]+|micromark[^\\/]*|hast-[^\\/]+|unist-[^\\/]+|vfile[^\\/]*)[\\/]/.test(
+            /[\\/]node_modules[\\/](react-markdown|remark-[^\\/]+|rehype-[^\\/]+|unified|mdast-[^\\/]+|micromark[^\\/]*|hast-[^\\/]+|unist-[^\\/]+|vfile[^\\/]*)[\\/]/.test(
               id
             )
           ) {

@@ -32,6 +32,7 @@ import {
 } from "./Icons";
 import { StatusPill } from "./StatusBadge";
 import { ToolCard } from "./ToolCard";
+import { splitMarkdownForStreaming } from "../utils/markdownMath";
 
 const LazyMarkdownRenderer = lazy(() => import("./MarkdownRenderer"));
 
@@ -45,9 +46,10 @@ const MarkdownFallback = memo(function MarkdownFallback({
 MarkdownFallback.displayName = "MarkdownFallback";
 
 /**
- * Memoized, lazily-loaded markdown renderer. Keeps `react-markdown` and
- * `remark-gfm` out of the initial bundle until the first markdown message
- * renders, while short-circuiting re-parses when `content` is unchanged.
+ * Memoized, lazily-loaded markdown renderer. Keeps `react-markdown`,
+ * `remark-gfm`, `remark-math`, `rehype-katex`, and `katex` out of the initial
+ * bundle until the first markdown message renders, while short-circuiting
+ * re-parses when `content` is unchanged.
  */
 const MemoMarkdown = memo(function MemoMarkdown({
   content,
@@ -66,50 +68,6 @@ MemoMarkdown.displayName = "MemoMarkdown";
 
 const TIMELINE_INITIAL_VISIBLE = 120;
 const TIMELINE_LOAD_MORE_STEP = 100;
-
-/**
- * Split streaming markdown into an already-complete `stable` region and the
- * in-progress `tail`. The split happens at the LAST blank-line (`\n\n`) that is
- * NOT inside an unclosed fenced code block (``` / ~~~), so re-parsing the
- * (short) tail every chunk avoids O(N^2) full-document re-parsing.
- */
-function splitMarkdownForStreaming(text: string): { stable: string; tail: string } {
-  const lines = text.split("\n");
-  let inFence = false;
-  let fenceChar = "";
-  let fenceLen = 0;
-  let boundary = -1;
-
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const raw = lines[idx];
-    const trimmed = raw.trimStart();
-    if (!inFence) {
-      const open = /^(`{3,}|~{3,})/.exec(trimmed);
-      if (open) {
-        inFence = true;
-        fenceChar = open[1][0];
-        fenceLen = open[1].length;
-        continue;
-      }
-      if (idx > 0 && raw.trim() === "") {
-        boundary = idx;
-      }
-    } else {
-      const close = /^(`{3,}|~{3,})\s*$/.exec(trimmed);
-      if (close && close[1][0] === fenceChar && close[1].length >= fenceLen) {
-        inFence = false;
-      }
-    }
-  }
-
-  if (boundary > 0 && boundary < lines.length) {
-    return {
-      stable: lines.slice(0, boundary).join("\n"),
-      tail: lines.slice(boundary + 1).join("\n"),
-    };
-  }
-  return { stable: "", tail: text };
-}
 
 const CopyMessageAction: React.FC<{ text: string; lightOnDark?: boolean }> = ({
   text,

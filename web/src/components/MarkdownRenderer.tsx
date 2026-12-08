@@ -1,15 +1,36 @@
+import "katex/dist/katex.min.css";
 import React, { createContext, memo, useContext, useMemo, useState } from "react";
 import ReactMarkdown, {
   defaultUrlTransform,
   type Components,
+  type Options as ReactMarkdownOptions,
   type UrlTransform,
 } from "react-markdown";
+import rehypeKatex, { type Options as RehypeKatexOptions } from "rehype-katex";
 import remarkGfm from "remark-gfm";
+import remarkMath, { type Options as RemarkMathOptions } from "remark-math";
 import { useHubActions } from "../store/hubStore";
 import { buildFsRawUrl, parseFileLinkHref, resolveLocalImageSrc } from "../utils/fileLinks";
+import { preprocessMarkdownMath } from "../utils/markdownMath";
 import { IconCheck, IconCopy, IconFile } from "./Icons";
 
-const REMARK_PLUGINS = [remarkGfm];
+const REMARK_MATH_OPTIONS: RemarkMathOptions = {
+  singleDollarTextMath: false,
+};
+
+const REHYPE_KATEX_OPTIONS: RehypeKatexOptions = {
+  strict: "ignore",
+  errorColor: "var(--danger-fg)",
+};
+
+const REMARK_PLUGINS: NonNullable<ReactMarkdownOptions["remarkPlugins"]> = [
+  remarkGfm,
+  [remarkMath, REMARK_MATH_OPTIONS],
+];
+
+const REHYPE_PLUGINS: NonNullable<ReactMarkdownOptions["rehypePlugins"]> = [
+  [rehypeKatex, REHYPE_KATEX_OPTIONS],
+];
 const PreBlockContext = createContext(false);
 
 /**
@@ -202,14 +223,16 @@ const MarkdownRenderer = memo(function MarkdownRenderer({
   baseDir?: string | null;
 }) {
   const fileCtx = useMemo(() => ({ baseDir }), [baseDir]);
+  const processedContent = useMemo(() => preprocessMarkdownMath(content), [content]);
   return (
     <MarkdownFileContext.Provider value={fileCtx}>
       <ReactMarkdown
         remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS}
         components={MARKDOWN_COMPONENTS}
         urlTransform={markdownUrlTransform}
       >
-        {content}
+        {processedContent}
       </ReactMarkdown>
     </MarkdownFileContext.Provider>
   );
