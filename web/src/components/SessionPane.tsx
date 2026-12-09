@@ -55,6 +55,18 @@ import {
   parseSlashQuery,
 } from "./SlashCommandMenu";
 import { StatusDot, StatusPill } from "./StatusBadge";
+import {
+  BUSY_ACP_COMMAND_BLOCKED_MESSAGE,
+  BUSY_PROMPT_BLOCKED_MESSAGE,
+  canMutateSessionConfig,
+  canSendPrompt,
+  canUseComposer,
+  getConfigMutationDisabledReason,
+  isExecutableLocalSlashInput,
+  isSessionBusy,
+  isSlashEntryEnabledForStatus,
+  prioritizeSlashEntriesForStatus,
+} from "../utils/inSessionOps";
 
 const EMPTY_TIMELINE: TimelineItem[] = [];
 const EMPTY_SESSIONS: SessionSnapshot[] = [];
@@ -114,8 +126,14 @@ const SessionComposer = memo(
       ]
     );
     const slashEntries = useMemo(
-      () => (parsedSlash ? filterSlashCatalog(slashCatalog, parsedSlash) : []),
-      [slashCatalog, parsedSlash]
+      () =>
+        parsedSlash
+          ? prioritizeSlashEntriesForStatus(
+              filterSlashCatalog(slashCatalog, parsedSlash),
+              session.status
+            )
+          : [],
+      [slashCatalog, parsedSlash, session.status]
     );
     const slashMenuOpen =
       Boolean(parsedSlash) && !slashDismissed && slashEntries.length > 0;
@@ -124,6 +142,16 @@ const SessionComposer = memo(
       setSlashSelectedIndex(0);
       setSlashDismissed(false);
     }, [input, session.tab_id]);
+
+    useEffect(() => {
+      if (
+        canSendPrompt(session.status) &&
+        (sendError === BUSY_PROMPT_BLOCKED_MESSAGE ||
+          sendError === BUSY_ACP_COMMAND_BLOCKED_MESSAGE)
+      ) {
+        setSendError(null);
+      }
+    }, [session.status, sendError]);
 
     // Batch the auto-resize layout read/write into a single animation frame so
     // each keystroke does not force a synchronous reflow.
@@ -165,7 +193,25 @@ const SessionComposer = memo(
       }
 
       lines.push("");
-      lines.push("**Hmux 工作台快捷斜杠命令:**");
+      lines.push("**Hmux 工作台快捷斜杠命令 (支持会话执行中即时调用):**");
+      const nativeModes = target.session_modes?.available_modes ?? [];
+      const modeOpt =
+        nativeModes.length === 0
+          ? target.config_options?.find(
+              (o): o is Extract<typeof o, { type: "select" }> =>
+                o.type === "select" && (o.category === "mode" || o.id === "mode")
+            )
+          : undefined;
+      if (nativeModes.length > 0 || modeOpt) {
+        const choices = (
+          nativeModes.length > 0
+            ? nativeModes.map((m) => m.id)
+            : flattenSelectOptions(modeOpt!.options).map((c) => c.value)
+        )
+          .map((v) => `\`${v}\``)
+          .join(", ");
+        lines.push(`- \`/mode <id>\` — 切换当前会话 ACP Mode (可选: ${choices})`);
+      }
       const modelOpt = findModelOption(target.config_options);
       if (modelOpt) {
         const choices = flattenSelectOptions(modelOpt.options)
@@ -359,6 +405,12 @@ const SessionComposer = memo(
               );
               return true;
             }
+            if (!canMutateSessionConfig(session.status)) {
+              setSendError(
+                getConfigMutationDisabledReason(session.status) ?? "当前状态暂不可切换会话模式"
+              );
+              return true;
+            }
             setInput("");
             setSendError(null);
             try {
@@ -396,6 +448,12 @@ const SessionComposer = memo(
             );
             return true;
           }
+          if (!canMutateSessionConfig(session.status)) {
+            setSendError(
+              getConfigMutationDisabledReason(session.status) ?? "当前状态暂不可切换会话模式"
+            );
+            return true;
+          }
           setInput("");
           setSendError(null);
           try {
@@ -423,6 +481,12 @@ const SessionComposer = memo(
           if (!matched) {
             setSendError(
               `未找到模型 "${argText}"，可选: ${choices.map((c) => c.value).join(", ")}`
+            );
+            return true;
+          }
+          if (!canMutateSessionConfig(session.status)) {
+            setSendError(
+              getConfigMutationDisabledReason(session.status) ?? "当前状态暂不可切换模型"
             );
             return true;
           }
@@ -458,6 +522,12 @@ const SessionComposer = memo(
             );
             return true;
           }
+          if (!canMutateSessionConfig(session.status)) {
+            setSendError(
+              getConfigMutationDisabledReason(session.status) ?? "当前状态暂不可切换推理强度"
+            );
+            return true;
+          }
           setInput("");
           setSendError(null);
           try {
@@ -473,6 +543,17 @@ const SessionComposer = memo(
     };
 
     const handleSelectSlashEntry = async (entry: SlashMenuEntry) => {
+      if (!isSlashEntryEnabledForStatus(entry, session.status)) {
+        if (entry.source === "acp" && isSessionBusy(session.status)) {
+          setSendError(BUSY_ACP_COMMAND_BLOCKED_MESSAGE);
+          setSlashDismissed(true);
+        } else if (entry.source === "config") {
+          setSendError(
+            getConfigMutationDisabledReason(session.status) ?? "当前会话状态暂不可切换配置"
+          );
+        }
+        return;
+      }
       if (entry.mode === "fill_input") {
         const nextVal = `${entry.commandText} `;
         setInput(nextVal);
@@ -498,7 +579,18 @@ const SessionComposer = memo(
       if (await tryExecuteLocalSlashCommand(textToSend)) {
         return;
       }
-      if (session.status !== "idle" && session.status !== "starting") {
+      if (!canSendPrompt(session.status)) {
+        if (isSessionBusy(session.status)) {
+          const isAcpSlash =
+            textToSend.startsWith("/") &&
+            (session.available_commands ?? []).some((c) => {
+              const firstTok = textToSend.slice(1).split(/\s/)[0]?.toLowerCase() ?? "";
+              return normalizeCommandName(c.name).toLowerCase() === firstTok;
+            });
+          setSendError(
+            isAcpSlash ? BUSY_ACP_COMMAND_BLOCKED_MESSAGE : BUSY_PROMPT_BLOCKED_MESSAGE
+          );
+        }
         return;
       }
       setSendError(null);
@@ -529,13 +621,14 @@ const SessionComposer = memo(
       []
     );
 
-    const canSend =
-      (session.status === "idle" || session.status === "starting") &&
-      input.trim().length > 0;
-    const isBusy =
-      session.status === "running" ||
-      session.status === "waiting_permission" ||
-      session.status === "waiting_elicitation";
+    const promptAllowed = canSendPrompt(session.status);
+    const isBusy = isSessionBusy(session.status);
+    const composerEditable = canUseComposer(session.status);
+    const canRunLocalSlash = useMemo(
+      () => isExecutableLocalSlashInput(input, session),
+      [input, session]
+    );
+    const canSend = (promptAllowed || canRunLocalSlash) && input.trim().length > 0;
 
     return (
       <div className="hmux-panel relative z-20 shrink-0 border-t px-4 py-3">
@@ -559,11 +652,7 @@ const SessionComposer = memo(
             slashMenuOpen
               ? "border-indigo-500/70 ring-3 ring-indigo-500/15"
               : "border-[var(--border-default)] focus-within:border-[var(--border-accent)] focus-within:ring-3 focus-within:ring-[var(--accent-soft-bg)]"
-          } ${
-            session.status !== "idle" && session.status !== "starting"
-              ? "opacity-75"
-              : ""
-          }`}
+          } ${!composerEditable ? "opacity-75" : ""}`}
         >
           {slashMenuOpen && (
             <SlashCommandMenu
@@ -578,7 +667,7 @@ const SessionComposer = memo(
 
           <button
             type="button"
-            disabled={session.status !== "idle" && session.status !== "starting"}
+            disabled={!composerEditable}
             onClick={() => {
               if (input.trim().startsWith("/")) {
                 setSlashDismissed((v) => !v);
@@ -589,9 +678,11 @@ const SessionComposer = memo(
               textareaRef.current?.focus();
             }}
             title={
-              (session.available_commands?.length ?? 0) > 0
-                ? `斜杠命令菜单 (${session.available_commands?.length} 项 Agent 原生命令)`
-                : "打开 / 斜杠命令菜单"
+              isBusy
+                ? "打开 / 会话中命令菜单（支持 /mode、/model、/effort、/stop 等）"
+                : (session.available_commands?.length ?? 0) > 0
+                  ? `斜杠命令菜单 (${session.available_commands?.length} 项 Agent 原生命令)`
+                  : "打开 / 斜杠命令菜单"
             }
             className={`group relative inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-xs font-semibold transition-[color,background-color,border-color,opacity,transform] duration-150 select-none disabled:cursor-not-allowed disabled:opacity-40 ${
               slashMenuOpen || input.trim().startsWith("/")
@@ -689,28 +780,48 @@ const SessionComposer = memo(
                 : session.status === "starting"
                   ? `Agent 正在初始化中，可先输入指令或 /命令 给 ${session.agent_name} (Enter 入队自动发送)...`
                   : session.status === "waiting_permission"
-                    ? "当前会话正在等待权限审批，请先在上方审批条或全局审批中心处理..."
+                    ? "等待权限审批中，可输入 /mode、/model、/effort、/stop 等会话中命令，或提前起草下一条指令..."
                     : session.status === "waiting_elicitation"
-                      ? "当前会话正在等待补充信息 (Elicitation)，请先在上方交互卡片中填写或处理..."
-                      : `Agent 正在执行中 (${session.status})...`
+                      ? "等待补充信息 (Elicitation) 中，可输入 /mode、/model、/effort、/stop 等会话中命令，或提前起草下一条指令..."
+                      : session.status === "running"
+                        ? "Agent 执行中，可输入 /mode、/model、/effort、/stop 等会话中命令，或提前起草下一条指令..."
+                        : session.status === "closed"
+                          ? "当前会话已关闭"
+                          : `当前会话已停止 (${session.status})`
             }
-            disabled={session.status !== "idle" && session.status !== "starting"}
+            disabled={!composerEditable}
             className="block max-h-36 min-h-9 w-full flex-1 resize-none bg-transparent px-1.5 py-2 text-sm leading-5 text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none disabled:cursor-not-allowed"
           />
 
           {isBusy ? (
-            <button
-              type="button"
-              onClick={() => void cancelSession(session.tab_id)}
-              title="停止当前生成轮次 (session/cancel)"
-              className="group inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-amber-500/50 bg-gradient-to-b from-amber-500/20 to-amber-600/15 px-3.5 text-xs font-semibold text-amber-600 shadow-[0_2px_8px_-2px_rgba(245,158,11,0.25),inset_0_1px_0_rgba(255,255,255,0.1)] transition-[color,background-color,border-color,transform] duration-150 select-none hover:border-amber-500/70 hover:from-amber-500/30 hover:to-amber-600/25 active:scale-95 dark:text-amber-300"
-            >
-              <IconStop
-                size={12}
-                className="transition-transform duration-150 group-hover:scale-105"
-              />
-              <span>停止生成</span>
-            </button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {canRunLocalSlash && (
+                <button
+                  type="button"
+                  onClick={() => void handleSend()}
+                  title="执行会话中命令 (Enter)"
+                  className="group inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-indigo-500/80 bg-gradient-to-b from-indigo-500 to-indigo-600 px-3 text-xs font-semibold text-white shadow-[0_2px_10px_-2px_rgba(79,70,229,0.55),inset_0_1px_0_rgba(255,255,255,0.22)] transition-[color,background-color,border-color,opacity,transform] duration-150 select-none hover:from-indigo-400 hover:to-indigo-500 active:scale-95"
+                >
+                  <IconSend
+                    size={13}
+                    className="transition-transform duration-150 group-hover:translate-x-0.5"
+                  />
+                  <span>执行</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void cancelSession(session.tab_id)}
+                title="停止当前生成轮次 (session/cancel)"
+                className="group inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-amber-500/50 bg-gradient-to-b from-amber-500/20 to-amber-600/15 px-3.5 text-xs font-semibold text-amber-600 shadow-[0_2px_8px_-2px_rgba(245,158,11,0.25),inset_0_1px_0_rgba(255,255,255,0.1)] transition-[color,background-color,border-color,transform] duration-150 select-none hover:border-amber-500/70 hover:from-amber-500/30 hover:to-amber-600/25 active:scale-95 dark:text-amber-300"
+              >
+                <IconStop
+                  size={12}
+                  className="transition-transform duration-150 group-hover:scale-105"
+                />
+                <span>停止生成</span>
+              </button>
+            </div>
           ) : (
             <button
               type="button"

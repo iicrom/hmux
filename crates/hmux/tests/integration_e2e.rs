@@ -6153,3 +6153,196 @@ async fn e2e_approvals_sync_across_frontends_and_reconnect() {
     manager.shutdown_all().await;
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn e2e_in_session_mode_and_config_switch_during_running_turn() {
+    let temp = TempDir::new().unwrap();
+    let log_dir = temp.path().join("logs");
+    let project_dir = temp.path().join("mid_turn_proj");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let script = write_mock_agent_script(temp.path());
+    let agents = vec![AgentDefinition {
+        id: "mid_turn_agent".to_string(),
+        name: "Mid-Turn Agent".to_string(),
+        description: "Supports ACP mode & config changes during an active turn".to_string(),
+        command: script.display().to_string(),
+        args: vec![],
+        env: HashMap::from([
+            ("MOCK_LOG_DIR".to_string(), log_dir.display().to_string()),
+            ("MOCK_AGENT_TAG".to_string(), "mid_turn_agent".to_string()),
+            ("MOCK_MODES".to_string(), "default,plan,acceptEdits".to_string()),
+            ("MOCK_REPORT_MODEL".to_string(), "1".to_string()),
+        ]),
+        context_window: None,
+        ..Default::default()
+    }];
+
+    let (base_url, manager, server_handle) = start_test_server(agents).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let created: Value = client
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({ "agent_id": "mid_turn_agent", "cwd": project_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tab_id = created["tab_id"].as_str().unwrap().to_string();
+
+    // Wait for initialization to finish and reach idle with initial modes & config options
+    let init_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let sessions: Vec<Value> = client
+            .get(format!("{base_url}/api/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(s) = sessions.iter().find(|s| s["tab_id"] == tab_id)
+            && s["status"] == "idle"
+            && s["session_modes"]["current_mode_id"] == "default"
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < init_deadline,
+            "session did not reach idle with session_modes"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Start a long-running prompt turn so status transitions to `running`
+    let prompt_resp = client
+        .post(format!("{base_url}/api/sessions/{tab_id}/prompt"))
+        .json(&json!({ "text": "MOCK_SLEEP:1.2 hello mid-turn" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prompt_resp.status(), reqwest::StatusCode::ACCEPTED);
+
+    let run_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let sessions: Vec<Value> = client
+            .get(format!("{base_url}/api/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(s) = sessions.iter().find(|s| s["tab_id"] == tab_id)
+            && s["status"] == "running"
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < run_deadline,
+            "session did not enter running state"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 1. Switch ACP Mode while the prompt turn is STILL running
+    let mode_resp = client
+        .post(format!("{base_url}/api/sessions/{tab_id}/mode"))
+        .json(&json!({ "mode_id": "plan" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mode_resp.status(), reqwest::StatusCode::OK);
+    let mode_snap: Value = mode_resp.json().await.unwrap();
+    assert_eq!(mode_snap["status"], "running");
+    assert_eq!(mode_snap["session_modes"]["current_mode_id"], "plan");
+
+    // 2. Switch ACP Config Options (model & effort) while the prompt turn is STILL running
+    let model_resp = client
+        .post(format!("{base_url}/api/sessions/{tab_id}/config"))
+        .json(&json!({ "config_id": "model", "value": "model-beta" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(model_resp.status(), reqwest::StatusCode::OK);
+    let model_body: Value = model_resp.json().await.unwrap();
+    let cfg_opts = model_body["config_options"].as_array().unwrap();
+    assert!(
+        cfg_opts
+            .iter()
+            .any(|o| o["id"] == "model" && o["currentValue"] == "model-beta")
+    );
+
+    let effort_resp = client
+        .post(format!("{base_url}/api/sessions/{tab_id}/config"))
+        .json(&json!({ "config_id": "effort", "value": "high" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(effort_resp.status(), reqwest::StatusCode::OK);
+    let effort_body: Value = effort_resp.json().await.unwrap();
+    let effort_opts = effort_body["config_options"].as_array().unwrap();
+    assert!(
+        effort_opts
+            .iter()
+            .any(|o| o["id"] == "effort" && o["currentValue"] == "high")
+    );
+
+    // Wait for the running prompt turn to finish naturally
+    let idle_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let sessions: Vec<Value> = client
+            .get(format!("{base_url}/api/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(s) = sessions.iter().find(|s| s["tab_id"] == tab_id)
+            && s["status"] == "idle"
+        {
+            assert_eq!(s["session_modes"]["current_mode_id"], "plan");
+            let opts = s["config_options"].as_array().unwrap();
+            assert!(
+                opts.iter()
+                    .any(|o| o["id"] == "model" && o["currentValue"] == "model-beta")
+            );
+            assert!(
+                opts.iter()
+                    .any(|o| o["id"] == "effort" && o["currentValue"] == "high")
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < idle_deadline,
+            "session did not return to idle after running turn"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Verify the echoed turn output observed the mid-turn mode & model updates
+    let events: Vec<Value> = client
+        .get(format!("{base_url}/api/sessions/{tab_id}/events"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let echoed = events.iter().any(|e| {
+        e["payload"]["update"]["content"]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("mode=plan") && t.contains("model=model-beta"))
+    });
+    assert!(
+        echoed,
+        "expected agent turn reply to observe mid-turn mode=plan and model=model-beta"
+    );
+
+    manager.shutdown_all().await;
+    server_handle.abort();
+}

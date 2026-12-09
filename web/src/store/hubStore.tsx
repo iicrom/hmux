@@ -265,7 +265,8 @@ type Action =
   | { type: "APPEND_ASSISTANT_MESSAGE"; tabId: string; text: string }
   | { type: "CLEAR_TIMELINE"; tabId: string }
   | { type: "SET_SESSION_CONFIG_OPTIONS"; tabId: string; configOptions: SessionConfigOption[] }
-  | { type: "SET_SESSION_SNAPSHOT"; snapshot: SessionSnapshot }
+  | { type: "MERGE_SESSION_MODE_SNAPSHOT"; snapshot: SessionSnapshot }
+  | { type: "MERGE_SESSION_COLLAB_SNAPSHOT"; snapshot: SessionSnapshot }
   | {
       type: "TRACK_URL_ELICITATION";
       tabId: string;
@@ -1791,6 +1792,7 @@ function reducer(state: HubState, action: Action): HubState {
     case "SET_SESSION_CONFIG_OPTIONS": {
       const existing = state.sessions[action.tabId];
       if (!existing) return state;
+      const nextModel = extractModelFromConfigOptions(action.configOptions);
       return {
         ...state,
         sessions: {
@@ -1798,19 +1800,61 @@ function reducer(state: HubState, action: Action): HubState {
           [action.tabId]: {
             ...existing,
             config_options: action.configOptions,
+            applied_model: nextModel ?? existing.applied_model,
           },
         },
       };
     }
 
-    case "SET_SESSION_SNAPSHOT":
+    case "MERGE_SESSION_MODE_SNAPSHOT": {
+      const snap = action.snapshot;
+      const existing = state.sessions[snap.tab_id];
       return {
         ...state,
         sessions: {
           ...state.sessions,
-          [action.snapshot.tab_id]: action.snapshot,
+          [snap.tab_id]: existing
+            ? {
+                ...existing,
+                session_modes:
+                  snap.session_modes !== undefined ? snap.session_modes : existing.session_modes,
+                applied_session_mode:
+                  snap.applied_session_mode !== undefined
+                    ? snap.applied_session_mode
+                    : existing.applied_session_mode,
+                config_options:
+                  snap.config_options && snap.config_options.length > 0
+                    ? snap.config_options
+                    : existing.config_options,
+                applied_model:
+                  snap.applied_model !== undefined ? snap.applied_model : existing.applied_model,
+              }
+            : snap,
         },
       };
+    }
+
+    case "MERGE_SESSION_COLLAB_SNAPSHOT": {
+      const snap = action.snapshot;
+      const existing = state.sessions[snap.tab_id];
+      return {
+        ...state,
+        sessions: {
+          ...state.sessions,
+          [snap.tab_id]: existing
+            ? {
+                ...existing,
+                collaboration:
+                  snap.collaboration !== undefined ? snap.collaboration : existing.collaboration,
+                collaboration_enabled: snap.collaboration_enabled,
+                mcp_injected: snap.mcp_injected,
+                max_depth: snap.max_depth,
+                sub_agent_mode: snap.sub_agent_mode,
+              }
+            : snap,
+        },
+      };
+    }
 
     case "TRACK_URL_ELICITATION": {
       const existing = state.activeUrlElicitations[action.tabId] ?? [];
@@ -2845,7 +2889,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       if (!res.ok) {
         throw new Error(body.error ?? `Failed to update session collaboration (${res.status})`);
       }
-      dispatch({ type: "SET_SESSION_SNAPSHOT", snapshot: body });
+      dispatch({ type: "MERGE_SESSION_COLLAB_SNAPSHOT", snapshot: body });
       return body;
     },
     []
@@ -2921,7 +2965,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     if (!res.ok) {
       throw new Error(body.error ?? `Failed to set session mode (${res.status})`);
     }
-    dispatch({ type: "SET_SESSION_SNAPSHOT", snapshot: body });
+    dispatch({ type: "MERGE_SESSION_MODE_SNAPSHOT", snapshot: body });
     return body;
   }, []);
 

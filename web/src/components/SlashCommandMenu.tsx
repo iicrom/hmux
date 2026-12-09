@@ -24,6 +24,10 @@ import {
   findModelOption,
   flattenSelectOptions,
 } from "./SessionConfigBar";
+import {
+  isSessionBusy,
+  isSlashEntryEnabledForStatus,
+} from "../utils/inSessionOps";
 
 export interface SlashMenuEntry {
   id: string;
@@ -414,6 +418,9 @@ function renderEntryIcon(entry: SlashMenuEntry) {
   if (entry.name === "effort") {
     return <IconBrain size={13} className="text-indigo-500" />;
   }
+  if (entry.name === "mode") {
+    return <IconSliders size={13} className="text-amber-500" />;
+  }
   switch (entry.name) {
     case "clear":
       return <IconTrash size={13} className="text-amber-500" />;
@@ -453,6 +460,7 @@ export const SlashCommandMenu: React.FC<{
 }) => {
   const listRef = useRef<HTMLDivElement | null>(null);
   const acpCount = (session.available_commands ?? []).length;
+  const busy = isSessionBusy(session.status);
 
   useEffect(() => {
     const container = listRef.current;
@@ -486,10 +494,16 @@ export const SlashCommandMenu: React.FC<{
             <IconSlashCommand size={12} />
           </span>
           <span>斜杠命令菜单</span>
-          {acpCount > 0 && (
-            <span className="rounded bg-indigo-500/15 px-1.5 py-0.2 text-[10px] font-medium text-indigo-600 dark:text-indigo-300">
-              {acpCount} 项 Agent 原生命令
+          {busy ? (
+            <span className="rounded bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+              会话执行中 · 可即时切换模式/配置
             </span>
+          ) : (
+            acpCount > 0 && (
+              <span className="rounded bg-indigo-500/15 px-1.5 py-0.2 text-[10px] font-medium text-indigo-600 dark:text-indigo-300">
+                {acpCount} 项 Agent 原生命令
+              </span>
+            )
           )}
         </div>
         <div className="flex items-center gap-2 text-[10px] text-[var(--text-muted)]">
@@ -512,17 +526,30 @@ export const SlashCommandMenu: React.FC<{
       >
         {entries.map((entry, idx) => {
           const active = idx === selectedIndex;
+          const enabled = isSlashEntryEnabledForStatus(entry, session.status);
           return (
             <button
               key={entry.id}
               type="button"
               data-slash-idx={idx}
+              aria-disabled={!enabled}
+              title={
+                !enabled
+                  ? entry.source === "acp"
+                    ? "Agent 原生 /命令需等待当前轮次完成后发送"
+                    : "当前会话状态暂不可执行此命令"
+                  : undefined
+              }
               onMouseEnter={() => onHighlight(idx)}
               onClick={() => onSelect(entry)}
               className={`flex min-h-9 w-full items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
-                active
-                  ? "bg-indigo-600 text-white"
-                  : "text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
+                !enabled
+                  ? active
+                    ? "bg-[var(--bg-surface-hover)] text-[var(--text-muted)] opacity-70"
+                    : "text-[var(--text-muted)] opacity-55 hover:bg-[var(--bg-surface-hover)]"
+                  : active
+                    ? "bg-indigo-600 text-white"
+                    : "text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)]"
               }`}
             >
               <div className="flex min-w-0 flex-1 items-center gap-2.5">
@@ -536,7 +563,7 @@ export const SlashCommandMenu: React.FC<{
                       <span
                         title={entry.hint}
                         className={`max-w-[16rem] truncate font-mono text-[11px] sm:max-w-[24rem] ${
-                          active
+                          active && enabled
                             ? "text-indigo-200"
                             : "text-[var(--text-muted)]"
                         }`}
@@ -547,7 +574,7 @@ export const SlashCommandMenu: React.FC<{
                   </div>
                   <div
                     className={`truncate text-[11px] ${
-                      active ? "text-indigo-100" : "text-[var(--text-muted)]"
+                      active && enabled ? "text-indigo-100" : "text-[var(--text-muted)]"
                     }`}
                   >
                     {entry.description}
@@ -557,16 +584,18 @@ export const SlashCommandMenu: React.FC<{
 
               <span
                 className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                  active
-                    ? "bg-indigo-500 text-white"
-                    : entry.source === "acp"
-                      ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
-                      : entry.source === "config"
-                        ? "bg-sky-500/15 text-sky-600 dark:text-sky-300"
-                        : "bg-[var(--bg-surface)] text-[var(--text-muted)]"
+                  !enabled
+                    ? "bg-[var(--bg-surface)] text-[var(--text-muted)]"
+                    : active
+                      ? "bg-indigo-500 text-white"
+                      : entry.source === "acp"
+                        ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
+                        : entry.source === "config"
+                          ? "bg-sky-500/15 text-sky-600 dark:text-sky-300"
+                          : "bg-[var(--bg-surface)] text-[var(--text-muted)]"
                 }`}
               >
-                {entry.badge}
+                {!enabled && entry.source === "acp" ? "空闲后发送" : entry.badge}
               </span>
             </button>
           );

@@ -14,6 +14,10 @@ import {
   IconSearch,
   IconSliders,
 } from "./Icons";
+import {
+  canMutateSessionConfig,
+  getConfigMutationDisabledReason,
+} from "../utils/inSessionOps";
 
 type SelectConfigOption = Extract<SessionConfigOption, { type: "select" }>;
 
@@ -107,6 +111,12 @@ const SelectPopover: React.FC<SelectPopoverProps> = ({
   );
 
   const showSearch = searchable || flat.length > 6;
+
+  useEffect(() => {
+    if (disabled && open) {
+      setOpen(false);
+    }
+  }, [disabled, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -381,10 +391,8 @@ export const SessionConfigBar = memo(function SessionConfigBar({
     return null;
   }
 
-  const isIdle = session.status === "idle";
-  const disabledReason = !isIdle
-    ? `仅可在会话空闲时切换配置 (当前状态: ${session.status})`
-    : undefined;
+  const canMutateConfig = canMutateSessionConfig(session.status);
+  const disabledReason = getConfigMutationDisabledReason(session.status);
 
   const handleUpdate = async (configId: string, value: string | boolean) => {
     onError(null);
@@ -430,7 +438,7 @@ export const SessionConfigBar = memo(function SessionConfigBar({
               <button
                 key={choice.value}
                 type="button"
-                disabled={!isIdle || updatingKey !== null}
+                disabled={!canMutateConfig || updatingKey !== null}
                 onClick={() => {
                   if (!active) {
                     void handleUpdate(opt.id, choice.value);
@@ -458,7 +466,7 @@ export const SessionConfigBar = memo(function SessionConfigBar({
       <SelectPopover
         option={opt}
         icon={<IconBrain size={12} className="text-indigo-500" />}
-        disabled={!isIdle || updatingKey !== null}
+        disabled={!canMutateConfig || updatingKey !== null}
         disabledReason={disabledReason}
         updating={updatingKey?.startsWith(`${opt.id}:`) ?? false}
         onSelect={(val) => void handleUpdate(opt.id, val)}
@@ -472,7 +480,7 @@ export const SessionConfigBar = memo(function SessionConfigBar({
         <SelectPopover
           option={modelOption}
           icon={<IconCpu size={12} className="text-indigo-500" />}
-          disabled={!isIdle || updatingKey !== null}
+          disabled={!canMutateConfig || updatingKey !== null}
           disabledReason={disabledReason}
           updating={updatingKey?.startsWith(`${modelOption.id}:`) ?? false}
           searchable
@@ -488,7 +496,7 @@ export const SessionConfigBar = memo(function SessionConfigBar({
             <SelectPopover
               option={nativeModeOption}
               icon={<IconSliders size={11} className="text-amber-500" />}
-              disabled={!isIdle || updatingKey !== null}
+              disabled={!canMutateConfig || updatingKey !== null}
               disabledReason={disabledReason}
               updating={updatingKey?.startsWith("__session_mode__:") ?? false}
               align="right"
@@ -502,7 +510,7 @@ export const SessionConfigBar = memo(function SessionConfigBar({
                   key={opt.id}
                   option={opt}
                   icon={<IconSliders size={11} className="text-[var(--text-muted)]" />}
-                  disabled={!isIdle || updatingKey !== null}
+                  disabled={!canMutateConfig || updatingKey !== null}
                   disabledReason={disabledReason}
                   updating={updatingKey?.startsWith(`${opt.id}:`) ?? false}
                   align="right"
@@ -512,11 +520,12 @@ export const SessionConfigBar = memo(function SessionConfigBar({
             }
 
             const nextBool = !opt.currentValue;
+            const pendingThis = updatingKey === `${opt.id}:${String(nextBool)}`;
             return (
               <button
                 key={opt.id}
                 type="button"
-                disabled={!isIdle || updatingKey !== null}
+                disabled={!canMutateConfig || updatingKey !== null}
                 onClick={() => void handleUpdate(opt.id, nextBool)}
                 title={disabledReason ?? opt.description ?? opt.name}
                 className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-55 ${
@@ -525,6 +534,9 @@ export const SessionConfigBar = memo(function SessionConfigBar({
                     : "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
                 }`}
               >
+                {pendingThis && (
+                  <span className="h-2.5 w-2.5 animate-spin rounded-full border-2 border-current border-t-transparent" />
+                )}
                 <span>{opt.name}</span>
                 <span className="font-mono text-[10px]">
                   {opt.currentValue ? "ON" : "OFF"}

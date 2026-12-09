@@ -19,8 +19,13 @@ import {
   IconTerminal,
   IconTrash,
 } from "./Icons";
+import { flattenSelectOptions } from "./SessionConfigBar";
 import { normalizeCommandName } from "./SlashCommandMenu";
 import { StatusDot } from "./StatusBadge";
+import {
+  canMutateSessionConfig,
+  canSendPrompt,
+} from "../utils/inSessionOps";
 
 interface CommandItem {
   id: string;
@@ -54,6 +59,8 @@ export const CommandPalette: React.FC = () => {
     cycleThemeMode,
     setSidebarCollapsed,
     sendPrompt,
+    setSessionMode,
+    setConfigOption,
     cancelSession,
     clearTimeline,
   } = useHub();
@@ -241,18 +248,69 @@ export const CommandPalette: React.FC = () => {
     if (state.activeTabId && state.sessions[state.activeTabId]) {
       const active = state.sessions[state.activeTabId];
 
+      // Expose ACP Mode switches (supported both when idle and mid-turn)
+      if (canMutateSessionConfig(active.status)) {
+        const nativeModes = active.session_modes?.available_modes ?? [];
+        if (nativeModes.length > 0) {
+          const currentModeId = active.session_modes?.current_mode_id;
+          for (const m of nativeModes) {
+            const isCurrent = m.id === currentModeId;
+            list.push({
+              id: `acp-mode-${active.tab_id}-${m.id}`,
+              category: "ACP 会话模式",
+              title: `/mode ${m.id} · ${m.name}${isCurrent ? " (当前)" : ""}`,
+              subtitle:
+                m.description ||
+                `通过 ACP session/set_mode 将 ${active.agent_name} 切换至 ${m.name} 模式`,
+              icon: <IconSliders size={15} className="text-amber-500" />,
+              action: () => {
+                if (!isCurrent) {
+                  void setSessionMode(active.tab_id, m.id);
+                }
+              },
+            });
+          }
+        } else {
+          const modeOpt = active.config_options?.find(
+            (o): o is Extract<typeof o, { type: "select" }> =>
+              o.type === "select" && (o.category === "mode" || o.id === "mode")
+          );
+          if (modeOpt) {
+            for (const c of flattenSelectOptions(modeOpt.options)) {
+              const isCurrent = c.value === modeOpt.currentValue;
+              list.push({
+                id: `acp-mode-${active.tab_id}-${c.value}`,
+                category: "ACP 会话模式",
+                title: `/mode ${c.value} · ${c.name}${isCurrent ? " (当前)" : ""}`,
+                subtitle:
+                  c.description ||
+                  `通过 ACP session/set_config_option 将 ${active.agent_name} 切换至 ${c.name} 模式`,
+                icon: <IconSliders size={15} className="text-amber-500" />,
+                action: () => {
+                  if (!isCurrent) {
+                    void setConfigOption(active.tab_id, modeOpt.id, c.value);
+                  }
+                },
+              });
+            }
+          }
+        }
+      }
+
       // Expose ACP slash commands of the active session in Command Palette
+      const promptAllowed = canSendPrompt(active.status);
       for (const cmd of active.available_commands ?? []) {
         const clean = normalizeCommandName(cmd.name);
         if (!clean) continue;
+        const baseDesc = cmd.description || `向 ${active.agent_name} 发送 /${clean}`;
         list.push({
           id: `acp-cmd-${active.tab_id}-${clean}`,
           category: `${active.agent_name} /命令`,
           title: `/${clean}${cmd.input?.hint ? ` ${cmd.input.hint}` : ""}`,
-          subtitle: cmd.description || `向 ${active.agent_name} 发送 /${clean}`,
+          subtitle: promptAllowed ? baseDesc : `${baseDesc}（等待当前轮次完成后可发送）`,
           icon: <IconSparkles size={15} className="text-indigo-500" />,
           action: () => {
-            if (active.status === "idle" || active.status === "starting") {
+            if (promptAllowed) {
               void sendPrompt(active.tab_id, `/${clean}`);
             }
           },
@@ -320,6 +378,8 @@ export const CommandPalette: React.FC = () => {
     setDrawerOpen,
     setSidebarCollapsed,
     sendPrompt,
+    setSessionMode,
+    setConfigOption,
     cancelSession,
     clearTimeline,
   ]);
