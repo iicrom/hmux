@@ -26,6 +26,7 @@ import {
   IconFolder,
   IconGauge,
   IconHistory,
+  IconHmuxLogo,
   IconNetwork,
   IconPlus,
   IconSend,
@@ -864,9 +865,18 @@ export const SessionPane = memo(function SessionPane({
         className="flex h-full min-h-0 min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto p-6 text-center"
       >
         <div className="hmux-elevated max-w-md rounded-2xl border p-6">
-          <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-500">
-            {pane === "secondary" ? <IconColumns size={20} /> : <IconNetwork size={20} />}
-          </div>
+          {pane === "secondary" ? (
+            <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-500">
+              <IconColumns size={20} />
+            </div>
+          ) : (
+            <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center">
+              <IconHmuxLogo
+                size={52}
+                className="text-indigo-600 dark:text-indigo-400"
+              />
+            </div>
+          )}
 
           <h3 className="text-base font-semibold text-[var(--text-primary)]">
             {pane === "secondary"

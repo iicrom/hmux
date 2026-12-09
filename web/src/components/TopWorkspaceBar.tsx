@@ -14,6 +14,7 @@ import {
   IconFileCode,
   IconGauge,
   IconHistory,
+  IconHmuxLogo,
   IconKeyboard,
   IconMenu,
   IconMonitor,
@@ -291,9 +292,10 @@ const TopWorkspaceBarInner: React.FC = () => {
         </button>
 
         <div className="flex min-w-0 items-center gap-2">
-          <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-indigo-600 text-xs font-bold text-white shadow-xs">
-            H
-          </div>
+          <IconHmuxLogo
+            size={28}
+            className="shrink-0 text-indigo-600 dark:text-indigo-400"
+          />
           <span className="text-sm font-bold tracking-tight whitespace-nowrap text-[var(--text-primary)]">
             HMUX
           </span>

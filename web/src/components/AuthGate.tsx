@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { useHubActions } from "../store/hubStore";
-import { IconShieldAlert } from "./Icons";
+import { IconHmuxLogo } from "./Icons";
 
 export const AuthGate: React.FC = () => {
   const { loginWithToken } = useHubActions();
@@ -32,8 +32,11 @@ export const AuthGate: React.FC = () => {
     <div className="hmux-app-bg flex h-full w-full items-center justify-center p-6">
       <div className="hmux-panel w-full max-w-md rounded-2xl border border-[var(--border-subtle)] p-6 shadow-2xl">
         <div className="mb-5 flex items-center gap-3">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-400">
-            <IconShieldAlert size={20} />
+          <div className="flex h-11 w-11 shrink-0 items-center justify-center">
+            <IconHmuxLogo
+              size={42}
+              className="text-indigo-600 dark:text-indigo-400"
+            />
           </div>
           <div>
             <h1 className="text-base font-semibold text-[var(--text-primary)]">
