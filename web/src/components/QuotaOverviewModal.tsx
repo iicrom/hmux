@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useMemo, useState } from "react";
 import { useHub } from "../store/hubStore";
 import type { AgentQuotaSnapshot, QuotaBucket, QuotaStatus } from "../types/protocol";
 import { IconGauge, IconRefresh, IconSliders } from "./Icons";
@@ -167,6 +167,13 @@ export const QuotaBucketRow: React.FC<{ bucket: QuotaBucket }> = ({ bucket }) =>
   );
 };
 
+interface AgentQuotaCardItem {
+  agentId: string;
+  agentName: string;
+  configured: boolean;
+  snapshot: AgentQuotaSnapshot | null;
+}
+
 export const QuotaOverviewModal: React.FC = () => {
   const {
     state,
@@ -178,58 +185,33 @@ export const QuotaOverviewModal: React.FC = () => {
 
   const [loadingAll, setLoadingAll] = useState(false);
   const [refreshingIds, setRefreshingIds] = useState<Record<string, boolean>>({});
+  const [agentErrors, setAgentErrors] = useState<Record<string, string | null>>({});
   const [error, setError] = useState<string | null>(null);
   const [showUnconfigured, setShowUnconfigured] = useState(false);
 
-  useEffect(() => {
-    if (!state.quotaModalOpen) return;
-    let cancelled = false;
-    setLoadingAll(true);
-    setError(null);
-    void fetchAllAgentQuotas({ refresh: false, includeUnconfigured: true })
-      .catch((err) => {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingAll(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [state.quotaModalOpen, fetchAllAgentQuotas]);
-
-  const orderedSnapshots = useMemo<AgentQuotaSnapshot[]>(() => {
+  const items = useMemo<AgentQuotaCardItem[]>(() => {
     return state.agents.map((agent) => {
-      const snap = state.quotasByAgent[agent.id];
-      if (snap) return snap;
+      const configured = Boolean(agent.quota_configured ?? agent.quota);
+      const rawSnap = state.quotasByAgent[agent.id];
+      const snapshot = configured && rawSnap?.configured ? rawSnap : null;
       return {
-        agent_id: agent.id,
-        agent_name: agent.name,
-        configured: Boolean(agent.quota_configured ?? agent.quota),
-        status: agent.quota_configured || agent.quota ? "ok" : "unconfigured",
-        buckets: [],
-        cached: false,
-        stale: false,
+        agentId: agent.id,
+        agentName: agent.name,
+        configured,
+        snapshot,
       };
     });
   }, [state.agents, state.quotasByAgent]);
 
-  const configuredItems = useMemo(
-    () => orderedSnapshots.filter((s) => s.configured),
-    [orderedSnapshots]
-  );
-  const unconfiguredItems = useMemo(
-    () => orderedSnapshots.filter((s) => !s.configured),
-    [orderedSnapshots]
-  );
+  const configuredItems = useMemo(() => items.filter((item) => item.configured), [items]);
+  const unconfiguredItems = useMemo(() => items.filter((item) => !item.configured), [items]);
 
   if (!state.quotaModalOpen) return null;
 
   const handleRefreshAll = async () => {
     setLoadingAll(true);
     setError(null);
+    setAgentErrors({});
     try {
       await fetchAllAgentQuotas({ refresh: true, includeUnconfigured: true });
     } catch (err) {
@@ -241,11 +223,13 @@ export const QuotaOverviewModal: React.FC = () => {
 
   const handleRefreshOne = async (agentId: string) => {
     setRefreshingIds((prev) => ({ ...prev, [agentId]: true }));
+    setAgentErrors((prev) => ({ ...prev, [agentId]: null }));
     setError(null);
     try {
       await fetchAgentQuota(agentId, true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setAgentErrors((prev) => ({ ...prev, [agentId]: msg }));
     } finally {
       setRefreshingIds((prev) => ({ ...prev, [agentId]: false }));
     }
@@ -260,21 +244,23 @@ export const QuotaOverviewModal: React.FC = () => {
     <Modal
       onClose={() => setQuotaModalOpen(false)}
       title="Agent 额度总览"
-      description="通过 ~/.hmux/agents.json 中各 Agent 的外部命令按需查询（默认 TTL 缓存防限流）"
+      description="打开窗口不会自动刷新，请按需手动查询或刷新单个 Agent 额度"
       icon={<IconGauge size={17} />}
       size="xl"
       bodyClassName="space-y-4"
       headerActions={
-        <button
-          type="button"
-          disabled={loadingAll}
-          onClick={() => void handleRefreshAll()}
-          className="hmux-btn hmux-btn-sm hmux-btn-secondary"
-          title="绕过服务端缓存强制刷新全部 Agent 额度"
-        >
-          <IconRefresh size={13} className={loadingAll ? "animate-spin" : ""} />
-          <span>{loadingAll ? "刷新中..." : "全部刷新"}</span>
-        </button>
+        configuredItems.length > 0 ? (
+          <button
+            type="button"
+            disabled={loadingAll}
+            onClick={() => void handleRefreshAll()}
+            className="hmux-btn hmux-btn-sm hmux-btn-secondary"
+            title="绕过服务端缓存强制刷新全部 Agent 额度"
+          >
+            <IconRefresh size={13} className={loadingAll ? "animate-spin" : ""} />
+            <span>{loadingAll ? "刷新中..." : "全部刷新"}</span>
+          </button>
+        ) : undefined
       }
     >
       {error && (
@@ -306,21 +292,40 @@ export const QuotaOverviewModal: React.FC = () => {
       ) : (
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           {configuredItems.map((item) => {
-            const meta = statusMeta(item.status);
-            const age = formatRelativeAge(item.fetched_at);
-            const isBusy = Boolean(refreshingIds[item.agent_id]) || loadingAll;
+            const snap = item.snapshot;
+            const requestError = agentErrors[item.agentId] ?? null;
+            const isBusy = Boolean(refreshingIds[item.agentId]) || loadingAll;
+            const meta = snap
+              ? statusMeta(snap.status)
+              : isBusy
+                ? {
+                    label: "查询中...",
+                    badgeClass:
+                      "border-indigo-500/35 bg-indigo-500/10 text-indigo-600 dark:text-indigo-300",
+                    dotClass: "bg-indigo-500 animate-pulse",
+                  }
+                : requestError
+                  ? statusMeta("error")
+                  : {
+                      label: "未查询",
+                      badgeClass:
+                        "border-[var(--border-default)] bg-[var(--bg-panel)] text-[var(--text-muted)]",
+                      dotClass: "bg-[var(--text-muted)]",
+                    };
+            const age = formatRelativeAge(snap?.fetched_at);
+            const displayError = requestError ?? snap?.error ?? null;
             return (
               <div
-                key={item.agent_id}
+                key={item.agentId}
                 className="min-w-0 rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-4"
               >
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <span className="max-w-full truncate text-sm font-semibold text-[var(--text-primary)]">
-                      {item.agent_name}
+                      {item.agentName}
                     </span>
                     <span className="max-w-full truncate font-mono text-[11px] text-[var(--text-muted)]">
-                      {item.agent_id}
+                      {item.agentId}
                     </span>
                     <span
                       className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${meta.badgeClass}`}
@@ -328,17 +333,17 @@ export const QuotaOverviewModal: React.FC = () => {
                       <span className={`h-1.5 w-1.5 rounded-full ${meta.dotClass}`} />
                       <span>{meta.label}</span>
                     </span>
-                    {item.plan && (
+                    {snap?.plan && (
                       <span className="max-w-full truncate rounded-md border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
-                        {item.plan}
+                        {snap.plan}
                       </span>
                     )}
-                    {item.account && (
+                    {snap?.account && (
                       <span className="max-w-full truncate text-[11px] text-[var(--text-muted)]">
-                        {item.account}
+                        {snap.account}
                       </span>
                     )}
-                    {item.stale && (
+                    {snap?.stale && (
                       <span className="shrink-0 rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-500">
                         旧缓存 (Stale)
                       </span>
@@ -349,21 +354,22 @@ export const QuotaOverviewModal: React.FC = () => {
                     {age && (
                       <span className="text-[11px] text-[var(--text-muted)]">
                         {age}
-                        {item.cached && !item.stale ? " · 缓存" : ""}
+                        {snap?.cached && !snap.stale ? " · 缓存" : ""}
                       </span>
                     )}
                     <button
                       type="button"
                       disabled={isBusy}
-                      onClick={() => void handleRefreshOne(item.agent_id)}
-                      className="hmux-btn hmux-btn-icon hmux-btn-secondary"
-                      title="强制刷新此 Agent 额度"
+                      onClick={() => void handleRefreshOne(item.agentId)}
+                      className="hmux-btn hmux-btn-sm hmux-btn-secondary"
+                      title={snap ? "强制刷新此 Agent 额度" : "手动查询此 Agent 额度"}
                     >
                       <IconRefresh size={12} className={isBusy ? "animate-spin" : ""} />
+                      <span>{isBusy ? "刷新中..." : snap ? "刷新" : "查询"}</span>
                     </button>
                     <button
                       type="button"
-                      onClick={() => openAgentConfig(item.agent_id)}
+                      onClick={() => openAgentConfig(item.agentId)}
                       className="hmux-btn hmux-btn-icon hmux-btn-secondary"
                       title="编辑此 Agent 额度配置"
                     >
@@ -372,28 +378,42 @@ export const QuotaOverviewModal: React.FC = () => {
                   </div>
                 </div>
 
-                {item.buckets.length > 0 ? (
-                  <div className="mt-3 space-y-2.5">
-                    {item.buckets.map((bucket) => (
-                      <QuotaBucketRow key={bucket.id} bucket={bucket} />
-                    ))}
+                {snap ? (
+                  <>
+                    {snap.buckets.length > 0 ? (
+                      <div className="mt-3 space-y-2.5">
+                        {snap.buckets.map((bucket) => (
+                          <QuotaBucketRow key={bucket.id} bucket={bucket} />
+                        ))}
+                      </div>
+                    ) : (
+                      snap.summary && (
+                        <div className="mt-2 text-xs text-[var(--text-secondary)]">
+                          {snap.summary}
+                        </div>
+                      )
+                    )}
+
+                    {displayError && (
+                      <div className="mt-3 break-words rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 font-mono text-[11px] text-rose-500">
+                        {displayError}
+                      </div>
+                    )}
+                    {!displayError && snap.message && (
+                      <div className="mt-2.5 break-words text-xs text-[var(--text-muted)]">
+                        {snap.message}
+                      </div>
+                    )}
+                  </>
+                ) : displayError ? (
+                  <div className="mt-3 break-words rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 font-mono text-[11px] text-rose-500">
+                    {displayError}
                   </div>
                 ) : (
-                  item.summary && (
-                    <div className="mt-2 text-xs text-[var(--text-secondary)]">
-                      {item.summary}
-                    </div>
-                  )
-                )}
-
-                {item.error && (
-                  <div className="mt-3 break-words rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 font-mono text-[11px] text-rose-500">
-                    {item.error}
-                  </div>
-                )}
-                {!item.error && item.message && (
-                  <div className="mt-2.5 break-words text-xs text-[var(--text-muted)]">
-                    {item.message}
+                  <div className="mt-3 rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-panel)]/40 px-3 py-2.5 text-xs text-[var(--text-muted)]">
+                    {isBusy
+                      ? "正在查询此 Agent 额度..."
+                      : "尚未查询，点击右上角「查询」手动获取此 Agent 当前额度。"}
                   </div>
                 )}
               </div>
@@ -417,20 +437,20 @@ export const QuotaOverviewModal: React.FC = () => {
             <div className="divide-y divide-[var(--border-subtle)] border-t border-[var(--border-subtle)]">
               {unconfiguredItems.map((item) => (
                 <div
-                  key={item.agent_id}
+                  key={item.agentId}
                   className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs"
                 >
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <span className="max-w-full truncate font-medium text-[var(--text-secondary)]">
-                      {item.agent_name}
+                      {item.agentName}
                     </span>
                     <span className="max-w-full truncate font-mono text-[11px] text-[var(--text-muted)]">
-                      {item.agent_id}
+                      {item.agentId}
                     </span>
                   </div>
                   <button
                     type="button"
-                    onClick={() => openAgentConfig(item.agent_id)}
+                    onClick={() => openAgentConfig(item.agentId)}
                     className="hmux-btn hmux-btn-sm hmux-btn-secondary shrink-0"
                   >
                     去配置
