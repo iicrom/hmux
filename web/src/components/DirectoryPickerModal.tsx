@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHub } from "../store/hubStore";
 import type { FsBrowseResponse } from "../types/protocol";
 import {
@@ -8,6 +8,7 @@ import {
   IconFolder,
   IconFolderPlus,
   IconNetwork,
+  IconRefresh,
   IconSearch,
   IconX,
 } from "./Icons";
@@ -43,8 +44,15 @@ export const DirectoryPickerModal: React.FC<DirectoryPickerModalProps> = ({
   const [newFolderName, setNewFolderName] = useState("");
   const [mkdirLoading, setMkdirLoading] = useState(false);
 
+  const requestSeqRef = useRef(0);
+
   const loadDirectory = useCallback(
-    async (targetPath?: string, hidden = showHidden) => {
+    async (
+      targetPath?: string,
+      hidden = showHidden,
+      options?: { preserveFilter?: boolean }
+    ) => {
+      const seq = ++requestSeqRef.current;
       setLoading(true);
       setError(null);
       try {
@@ -55,18 +63,26 @@ export const DirectoryPickerModal: React.FC<DirectoryPickerModalProps> = ({
         if (hidden) {
           params.set("show_hidden", "true");
         }
-        const res = await fetch(`/api/fs/browse?${params.toString()}`);
+        const res = await fetch(`/api/fs/browse?${params.toString()}`, {
+          cache: "no-store",
+        });
         const body = (await res.json()) as FsBrowseResponse & { error?: string };
         if (!res.ok) {
           throw new Error(body.error ?? `无法访问目录 (${res.status})`);
         }
+        if (seq !== requestSeqRef.current) return;
         setBrowseData(body);
         setPathDraft(body.current_path);
-        setFilterQuery("");
+        if (!options?.preserveFilter) {
+          setFilterQuery("");
+        }
       } catch (err) {
+        if (seq !== requestSeqRef.current) return;
         setError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
+        if (seq === requestSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [showHidden]
@@ -79,6 +95,9 @@ export const DirectoryPickerModal: React.FC<DirectoryPickerModalProps> = ({
     setNewFolderName("");
     const startPath = initialPath?.trim() || state.recentCwds[0] || "";
     void loadDirectory(startPath, showHidden);
+    return () => {
+      requestSeqRef.current += 1;
+    };
     // Intentionally only trigger when modal opens
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
@@ -91,6 +110,12 @@ export const DirectoryPickerModal: React.FC<DirectoryPickerModalProps> = ({
   }, [browseData, filterQuery]);
 
   if (!open) return null;
+
+  const handleRefresh = () => {
+    const targetPath =
+      browseData?.current_path || initialPath?.trim() || state.recentCwds[0] || "";
+    void loadDirectory(targetPath, showHidden, { preserveFilter: true });
+  };
 
   const handleToggleHidden = () => {
     const next = !showHidden;
@@ -211,8 +236,20 @@ export const DirectoryPickerModal: React.FC<DirectoryPickerModalProps> = ({
               }
               className="hmux-btn hmux-btn-icon hmux-btn-secondary shrink-0"
               title="返回上一级目录"
+              aria-label="返回上一级目录"
             >
               <IconArrowUp size={14} />
+            </button>
+
+            <button
+              type="button"
+              disabled={loading}
+              onClick={handleRefresh}
+              className="hmux-btn hmux-btn-icon hmux-btn-secondary shrink-0"
+              title="刷新当前目录"
+              aria-label="刷新当前目录"
+            >
+              <IconRefresh size={14} className={loading ? "animate-spin" : ""} />
             </button>
 
             {editingPath ? (
