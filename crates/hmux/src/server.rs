@@ -8,12 +8,14 @@ use crate::net::constant_time_eq;
 use crate::protocol::{
     AgentUpsertRequest, AuthLoginRequest, AuthStatusResponse, CreateSessionRequest,
     ElicitationDecisionRequest, FsBreadcrumb, FsBrowseEntry, FsBrowseResponse, FsMkdirRequest,
-    FsPreviewDirEntry, FsPreviewKind, FsPreviewResponse, FsRootShortcut,
+    FsPreviewDirEntry, FsPreviewKind, FsPreviewResponse, FsRootShortcut, GitCommitDetailResponse,
+    GitDiffDetailResponse, GitDiffScope, GitLogResponse, GitStatusResponse,
     InternalCancelDelegateRequest, InternalDelegateRequest, InternalDelegateStreamItem,
     InternalWaitSubAgentsRequest, LoadHistoricalSessionRequest, PermissionDecisionRequest,
     ProbeAgentModesRequest, ProjectCheckResponse, SaveProjectCollaborationRequest,
-    SendPromptRequest, ServerInfoResponse, SetConfigOptionRequest, SetSessionModePayload,
-    TestAgentQuotaRequest, UpdateSessionCollaborationRequest, WsEnvelope, WsEventType, now_millis,
+    SendPromptRequest, ServerInfoResponse, SessionTurnChangesSummary, SetConfigOptionRequest,
+    SetSessionModePayload, TestAgentQuotaRequest, TurnFileDiffResponse,
+    UpdateSessionCollaborationRequest, WsEnvelope, WsEventType, now_millis,
 };
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket};
@@ -105,6 +107,32 @@ pub fn build_router_with_control(
         .route("/api/sessions/load", post(load_historical_session))
         .route("/api/sessions/{tab_id}", delete(close_session))
         .route("/api/sessions/{tab_id}/events", get(get_session_events))
+        .route("/api/sessions/{tab_id}/changes", get(get_session_changes))
+        .route(
+            "/api/sessions/{tab_id}/changes/refresh",
+            post(refresh_session_changes),
+        )
+        .route(
+            "/api/sessions/{tab_id}/changes/diff",
+            get(get_session_change_diff),
+        )
+        .route(
+            "/api/sessions/{tab_id}/git/status",
+            get(get_session_git_status),
+        )
+        .route(
+            "/api/sessions/{tab_id}/git/diff",
+            get(get_session_git_diff),
+        )
+        .route("/api/sessions/{tab_id}/git/log", get(get_session_git_log))
+        .route(
+            "/api/sessions/{tab_id}/git/commits/{oid}",
+            get(get_session_git_commit_detail),
+        )
+        .route(
+            "/api/sessions/{tab_id}/git/commits/{oid}/diff",
+            get(get_session_git_commit_diff),
+        )
         .route("/api/sessions/{tab_id}/prompt", post(send_prompt))
         .route("/api/sessions/{tab_id}/config", post(set_session_config))
         .route("/api/sessions/{tab_id}/mode", post(set_session_mode))
@@ -1781,6 +1809,155 @@ async fn create_session(
             Err(json_error(status, msg))
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct TurnChangeDiffQuery {
+    turn_id: String,
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitDiffQuery {
+    path: String,
+    #[serde(default = "default_git_diff_scope")]
+    scope: GitDiffScope,
+}
+
+fn default_git_diff_scope() -> GitDiffScope {
+    GitDiffScope::Unstaged
+}
+
+#[derive(Debug, Deserialize)]
+struct GitLogQuery {
+    #[serde(default = "default_git_log_limit")]
+    limit: usize,
+}
+
+fn default_git_log_limit() -> usize {
+    30
+}
+
+#[derive(Debug, Deserialize)]
+struct GitCommitDiffQuery {
+    path: String,
+}
+
+fn map_session_err(err: anyhow::Error) -> (StatusCode, Json<Value>) {
+    let msg = err.to_string();
+    let status = if msg.contains("not found") || msg.contains("No change state") {
+        StatusCode::NOT_FOUND
+    } else if msg.contains("Invalid")
+        || msg.contains("cannot be empty")
+        || msg.contains("Path traversal")
+        || msg.contains("must be relative")
+        || msg.contains("not a Git repository")
+    {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    json_error(status, msg)
+}
+
+async fn get_session_changes(
+    State(state): State<AppState>,
+    Path(tab_id): Path<String>,
+) -> Result<Json<SessionTurnChangesSummary>, (StatusCode, Json<Value>)> {
+    state
+        .manager
+        .get_session_turn_changes(&tab_id)
+        .await
+        .map(Json)
+        .map_err(map_session_err)
+}
+
+async fn refresh_session_changes(
+    State(state): State<AppState>,
+    Path(tab_id): Path<String>,
+) -> Result<Json<SessionTurnChangesSummary>, (StatusCode, Json<Value>)> {
+    state
+        .manager
+        .refresh_session_turn_changes(&tab_id)
+        .await
+        .map(Json)
+        .map_err(map_session_err)
+}
+
+async fn get_session_change_diff(
+    State(state): State<AppState>,
+    Path(tab_id): Path<String>,
+    Query(q): Query<TurnChangeDiffQuery>,
+) -> Result<Json<TurnFileDiffResponse>, (StatusCode, Json<Value>)> {
+    state
+        .manager
+        .get_session_turn_file_diff(&tab_id, &q.turn_id, &q.path)
+        .await
+        .map(Json)
+        .map_err(map_session_err)
+}
+
+async fn get_session_git_status(
+    State(state): State<AppState>,
+    Path(tab_id): Path<String>,
+) -> Result<Json<GitStatusResponse>, (StatusCode, Json<Value>)> {
+    state
+        .manager
+        .get_session_git_status(&tab_id)
+        .await
+        .map(Json)
+        .map_err(map_session_err)
+}
+
+async fn get_session_git_diff(
+    State(state): State<AppState>,
+    Path(tab_id): Path<String>,
+    Query(q): Query<GitDiffQuery>,
+) -> Result<Json<GitDiffDetailResponse>, (StatusCode, Json<Value>)> {
+    state
+        .manager
+        .get_session_git_file_diff(&tab_id, &q.path, q.scope)
+        .await
+        .map(Json)
+        .map_err(map_session_err)
+}
+
+async fn get_session_git_log(
+    State(state): State<AppState>,
+    Path(tab_id): Path<String>,
+    Query(q): Query<GitLogQuery>,
+) -> Result<Json<GitLogResponse>, (StatusCode, Json<Value>)> {
+    state
+        .manager
+        .get_session_git_log(&tab_id, q.limit)
+        .await
+        .map(Json)
+        .map_err(map_session_err)
+}
+
+async fn get_session_git_commit_detail(
+    State(state): State<AppState>,
+    Path((tab_id, oid)): Path<(String, String)>,
+) -> Result<Json<GitCommitDetailResponse>, (StatusCode, Json<Value>)> {
+    state
+        .manager
+        .get_session_git_commit_detail(&tab_id, &oid)
+        .await
+        .map(Json)
+        .map_err(map_session_err)
+}
+
+async fn get_session_git_commit_diff(
+    State(state): State<AppState>,
+    Path((tab_id, oid)): Path<(String, String)>,
+    Query(q): Query<GitCommitDiffQuery>,
+) -> Result<Json<GitDiffDetailResponse>, (StatusCode, Json<Value>)> {
+    state
+        .manager
+        .get_session_git_commit_file_diff(&tab_id, &oid, &q.path)
+        .await
+        .map(Json)
+        .map_err(map_session_err)
 }
 
 async fn send_prompt(

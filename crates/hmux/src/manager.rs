@@ -5,22 +5,26 @@ use crate::acp::client::{
 };
 use crate::acp::process::{AgentProcessSpec, terminate_process_tree};
 use crate::config::{
-    AgentDefinition, CollaborationConfig, HubConfig, SubAgentModelConfig, is_antigravity_agent,
-    is_mode_within_ceiling, load_project_collaboration, normalize_sub_agent_mode,
-    save_global_config,
+    AgentDefinition, CollaborationConfig, HubConfig, SubAgentModelConfig, default_hmux_dir,
+    is_antigravity_agent, is_mode_within_ceiling, load_project_collaboration,
+    normalize_sub_agent_mode, runtime_dir_for_config, save_global_config,
 };
 use crate::discovery::discover_system_proxy_env;
+use crate::git_ops;
 use crate::protocol::{
     AgentQuotaSnapshot, AgentQuotasListResponse, AgentSessionCapabilities,
-    ElicitationDecisionRequest, HistoricalSessionItem, InternalAgentQuotaBrief,
+    ElicitationDecisionRequest, GitCommitDetailResponse, GitDiffDetailResponse, GitDiffScope,
+    GitLogResponse, GitStatusResponse, HistoricalSessionItem, InternalAgentQuotaBrief,
     InternalAgentSummary, InternalDelegateRequest, InternalDelegateStreamItem,
     InternalWaitSubAgentsRequest, ListHistoricalSessionsResponse, LoadHistoricalSessionRequest,
     PendingApprovalsSnapshot, PermissionDecisionRequest, ProbeAgentModesResponse, SessionCost,
-    SessionModesSnapshot, SessionOrigin, SessionSnapshot, SubAgentCompactSummary,
-    SubAgentPendingPermission, SubAgentSummary, TabStatus, TestAgentQuotaRequest,
-    TokenUsageBreakdown, WsEnvelope, WsEventType, now_millis,
+    SessionModesSnapshot, SessionOrigin, SessionSnapshot, SessionTurnChangesSummary,
+    SubAgentCompactSummary, SubAgentPendingPermission, SubAgentSummary, TabStatus,
+    TestAgentQuotaRequest, TokenUsageBreakdown, TurnChangeStatus, TurnFileDiffResponse,
+    WsEnvelope, WsEventType, now_millis,
 };
 use crate::quota::{QuotaManager, QuotaQueryContext};
+use crate::turn_changes::TurnChangesManager;
 use agent_client_protocol::v1::schema::{
     AvailableCommand, CompleteElicitationNotification, CreateElicitationRequest,
     CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction, PermissionOptionId,
@@ -507,6 +511,7 @@ pub struct SessionManager {
     ws_tx: broadcast::Sender<WsEnvelope>,
     callback_tx: mpsc::UnboundedSender<ManagerCallbackMsg>,
     quota_manager: QuotaManager,
+    turn_changes: Arc<TurnChangesManager>,
 }
 
 enum ManagerCallbackMsg {
@@ -579,6 +584,9 @@ impl SessionManager {
             ws_tx,
             callback_tx,
             quota_manager: QuotaManager::new(),
+            turn_changes: Arc::new(TurnChangesManager::new(
+                default_hmux_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            )),
         });
 
         let mgr_weak = Arc::downgrade(&manager);
@@ -748,20 +756,33 @@ impl SessionManager {
                 origin,
                 capabilities,
             } => {
-                let mut sessions = self.sessions.write().await;
-                if let Some(node) = sessions.get_mut(&tab_id) {
-                    node.acp_session_id = Some(acp_session_id);
-                    node.config_options = config_options;
-                    if let Some(m) = current_model_from_options(&node.config_options) {
-                        node.applied_model = Some(m);
+                let (agent_id, parent_tab_id) = {
+                    let mut sessions = self.sessions.write().await;
+                    if let Some(node) = sessions.get_mut(&tab_id) {
+                        node.acp_session_id = Some(acp_session_id.clone());
+                        node.config_options = config_options;
+                        if let Some(m) = current_model_from_options(&node.config_options) {
+                            node.applied_model = Some(m);
+                        }
+                        node.session_modes = session_modes;
+                        node.origin = origin;
+                        node.session_capabilities = capabilities;
+                        node.last_active_ms = now_millis();
+                        if node.status == TabStatus::Starting {
+                            node.status = TabStatus::Idle;
+                        }
+                        (Some(node.agent_id.clone()), node.parent_tab_id.clone())
+                    } else {
+                        (None, None)
                     }
-                    node.session_modes = session_modes;
-                    node.origin = origin;
-                    node.session_capabilities = capabilities;
-                    node.last_active_ms = now_millis();
-                    if node.status == TabStatus::Starting {
-                        node.status = TabStatus::Idle;
-                    }
+                };
+                if let Some(aid) = agent_id
+                    && let Some(summary) = self
+                        .turn_changes
+                        .on_session_initialized(&tab_id, &aid, &acp_session_id)
+                        .await
+                {
+                    self.emit_turn_changes_updated(&tab_id, parent_tab_id, &summary);
                 }
             }
             ManagerCallbackMsg::Status {
@@ -847,7 +868,7 @@ impl SessionManager {
                 self.emit_event(WsEnvelope::new(
                     WsEventType::SessionStatus,
                     tab_id.clone(),
-                    parent_tab_id,
+                    parent_tab_id.clone(),
                     json!({
                         "status": status,
                         "acp_session_id": acp_session_id,
@@ -872,6 +893,28 @@ impl SessionManager {
                     }),
                 ))
                 .await;
+
+                if matches!(status, TabStatus::Idle | TabStatus::Error | TabStatus::Closed)
+                    || stop_reason.is_some()
+                {
+                    let final_turn_status = if stop_reason
+                        .as_deref()
+                        .is_some_and(|r| r.to_ascii_lowercase().contains("cancel"))
+                    {
+                        TurnChangeStatus::Cancelled
+                    } else if status == TabStatus::Error {
+                        TurnChangeStatus::Error
+                    } else {
+                        TurnChangeStatus::Completed
+                    };
+                    if let Some(summary) = self
+                        .turn_changes
+                        .finish_turn(&tab_id, final_turn_status)
+                        .await
+                    {
+                        self.emit_turn_changes_updated(&tab_id, parent_tab_id, &summary);
+                    }
+                }
 
                 // Keep sub-agent records in sync for non-completion status transitions (e.g. Running/Error).
                 let should_emit = {
@@ -1011,13 +1054,36 @@ impl SessionManager {
                         (None, false)
                     }
                 };
+                let tc_outcome = self
+                    .turn_changes
+                    .on_acp_session_update(&tab_id, &raw_json)
+                    .await;
                 self.emit_event(WsEnvelope::new(
                     WsEventType::SessionUpdate,
                     tab_id.clone(),
-                    parent_tab_id,
+                    parent_tab_id.clone(),
                     raw_json,
                 ))
                 .await;
+                if let Some(summary) = tc_outcome.updated_summary {
+                    self.emit_turn_changes_updated(&tab_id, parent_tab_id.clone(), &summary);
+                }
+                if tc_outcome.should_live_refresh {
+                    let tc = Arc::clone(&self.turn_changes);
+                    let ws_tx = self.ws_tx.clone();
+                    let tab_bg = tab_id.clone();
+                    let parent_bg = parent_tab_id;
+                    tokio::spawn(async move {
+                        if let Some(summary) = tc.refresh_running_turn(&tab_bg).await {
+                            let _ = ws_tx.send(WsEnvelope::new(
+                                WsEventType::TurnChangesUpdated,
+                                tab_bg,
+                                parent_bg,
+                                serde_json::to_value(&summary).unwrap_or(Value::Null),
+                            ));
+                        }
+                    });
+                }
                 if model_changed_sub {
                     self.emit_sub_agent_updated(&tab_id).await;
                 }
@@ -1323,7 +1389,131 @@ impl SessionManager {
     }
 
     pub async fn set_config_path(&self, path: Option<PathBuf>) {
+        let runtime_dir = path
+            .as_deref()
+            .map(runtime_dir_for_config)
+            .unwrap_or_else(|| default_hmux_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        self.turn_changes.set_runtime_dir(runtime_dir).await;
         *self.config_path.write().await = path;
+    }
+
+    fn emit_turn_changes_updated(
+        &self,
+        tab_id: &str,
+        parent_tab_id: Option<String>,
+        summary: &SessionTurnChangesSummary,
+    ) {
+        self.broadcast_global_event(WsEnvelope::new(
+            WsEventType::TurnChangesUpdated,
+            tab_id.to_string(),
+            parent_tab_id,
+            serde_json::to_value(summary).unwrap_or(Value::Null),
+        ));
+    }
+
+    async fn session_cwd(&self, tab_id: &str) -> Result<PathBuf> {
+        self.sessions
+            .read()
+            .await
+            .get(tab_id)
+            .map(|n| n.cwd.clone())
+            .with_context(|| format!("Session '{tab_id}' not found"))
+    }
+
+    pub async fn get_session_turn_changes(
+        &self,
+        tab_id: &str,
+    ) -> Result<SessionTurnChangesSummary> {
+        if let Some(summary) = self.turn_changes.get_summary(tab_id).await {
+            return Ok(summary);
+        }
+        let (agent_id, cwd, depth, acp_session_id) = {
+            let sessions = self.sessions.read().await;
+            let node = sessions
+                .get(tab_id)
+                .with_context(|| format!("Session '{tab_id}' not found"))?;
+            (
+                node.agent_id.clone(),
+                node.cwd.clone(),
+                node.depth,
+                node.acp_session_id.clone(),
+            )
+        };
+        Ok(self
+            .turn_changes
+            .register_session(tab_id, &agent_id, cwd, depth, acp_session_id)
+            .await)
+    }
+
+    pub async fn refresh_session_turn_changes(
+        &self,
+        tab_id: &str,
+    ) -> Result<SessionTurnChangesSummary> {
+        let parent_tab_id = self
+            .sessions
+            .read()
+            .await
+            .get(tab_id)
+            .with_context(|| format!("Session '{tab_id}' not found"))?
+            .parent_tab_id
+            .clone();
+        if let Some(summary) = self.turn_changes.refresh_running_turn(tab_id).await {
+            self.emit_turn_changes_updated(tab_id, parent_tab_id, &summary);
+            return Ok(summary);
+        }
+        self.get_session_turn_changes(tab_id).await
+    }
+
+    pub async fn get_session_turn_file_diff(
+        &self,
+        tab_id: &str,
+        turn_id: &str,
+        path: &str,
+    ) -> Result<TurnFileDiffResponse> {
+        self.turn_changes.get_file_diff(tab_id, turn_id, path).await
+    }
+
+    pub async fn get_session_git_status(&self, tab_id: &str) -> Result<GitStatusResponse> {
+        let cwd = self.session_cwd(tab_id).await?;
+        git_ops::get_git_status(&cwd).await
+    }
+
+    pub async fn get_session_git_file_diff(
+        &self,
+        tab_id: &str,
+        path: &str,
+        scope: GitDiffScope,
+    ) -> Result<GitDiffDetailResponse> {
+        let cwd = self.session_cwd(tab_id).await?;
+        git_ops::get_git_file_diff(&cwd, path, scope).await
+    }
+
+    pub async fn get_session_git_log(
+        &self,
+        tab_id: &str,
+        limit: usize,
+    ) -> Result<GitLogResponse> {
+        let cwd = self.session_cwd(tab_id).await?;
+        git_ops::get_git_log(&cwd, limit).await
+    }
+
+    pub async fn get_session_git_commit_detail(
+        &self,
+        tab_id: &str,
+        oid: &str,
+    ) -> Result<GitCommitDetailResponse> {
+        let cwd = self.session_cwd(tab_id).await?;
+        git_ops::get_git_commit_detail(&cwd, oid).await
+    }
+
+    pub async fn get_session_git_commit_file_diff(
+        &self,
+        tab_id: &str,
+        oid: &str,
+        path: &str,
+    ) -> Result<GitDiffDetailResponse> {
+        let cwd = self.session_cwd(tab_id).await?;
+        git_ops::get_git_commit_file_diff(&cwd, oid, path).await
     }
 
     pub async fn list_agents(&self) -> Vec<AgentDefinition> {
@@ -1762,12 +1952,24 @@ impl SessionManager {
                 .is_ok()
                 && let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(8), reply_rx).await
             {
-                return res.map_err(|err_msg| anyhow::anyhow!("{err_msg}"));
+                let res = res.map_err(|err_msg| anyhow::anyhow!("{err_msg}"));
+                if res.is_ok() {
+                    self.turn_changes
+                        .delete_persisted_session(agent_id, trimmed_sid)
+                        .await;
+                }
+                return res;
             }
         }
 
         let spec = self.build_standalone_agent_process_spec(&agent, None);
-        delete_acp_agent_session(spec, trimmed_sid.to_string()).await
+        let res = delete_acp_agent_session(spec, trimmed_sid.to_string()).await;
+        if res.is_ok() {
+            self.turn_changes
+                .delete_persisted_session(agent_id, trimmed_sid)
+                .await;
+        }
+        res
     }
 
     /// Load or resume an existing historical ACP root session (`depth = 0`).
@@ -1981,8 +2183,8 @@ impl SessionManager {
             child_tab_ids: Vec::new(),
             agent_id: agent.id.clone(),
             agent_name: agent.name.clone(),
-            cwd,
-            acp_session_id: initial_acp_session_id,
+            cwd: cwd.clone(),
+            acp_session_id: initial_acp_session_id.clone(),
             title: initial_title,
             updated_at: initial_updated_at,
             origin: initial_origin,
@@ -2030,6 +2232,11 @@ impl SessionManager {
             .await
             .insert(session_token.clone(), tab_id.clone());
 
+        let initial_changes = self
+            .turn_changes
+            .register_session(&tab_id, &agent.id, cwd, depth, initial_acp_session_id)
+            .await;
+
         self.emit_event(WsEnvelope::new(
             WsEventType::SessionCreated,
             tab_id.clone(),
@@ -2037,6 +2244,9 @@ impl SessionManager {
             serde_json::to_value(&initial_snapshot).unwrap_or(Value::Null),
         ))
         .await;
+        if !initial_changes.turns.is_empty() {
+            self.emit_turn_changes_updated(&tab_id, parent_tab_id.clone(), &initial_changes);
+        }
 
         // Release the ACP handshake/replay gate now that `SessionNode` and `SessionCreated` are committed.
         let _ = ready_tx.send(());
@@ -2060,12 +2270,12 @@ impl SessionManager {
                 origin,
                 capabilities,
             }))) => {
-                let snapshot = {
+                let (snapshot, aid) = {
                     let mut sessions = self.sessions.write().await;
                     let node = sessions
                         .get_mut(&tab_id)
                         .context("Session disappeared during startup")?;
-                    node.acp_session_id = Some(acp_session_id);
+                    node.acp_session_id = Some(acp_session_id.clone());
                     node.config_options = config_options;
                     if let Some(m) = current_model_from_options(&node.config_options) {
                         node.applied_model = Some(m);
@@ -2077,8 +2287,15 @@ impl SessionManager {
                     if node.status == TabStatus::Starting {
                         node.status = TabStatus::Idle;
                     }
-                    node.snapshot()
+                    (node.snapshot(), node.agent_id.clone())
                 };
+                if let Some(summary) = self
+                    .turn_changes
+                    .on_session_initialized(&tab_id, &aid, &acp_session_id)
+                    .await
+                {
+                    self.emit_turn_changes_updated(&tab_id, parent_tab_id.clone(), &summary);
+                }
                 Ok(snapshot)
             }
             Ok(Ok(Err(err_msg))) => {
@@ -2106,20 +2323,34 @@ impl SessionManager {
                             origin,
                             capabilities,
                         })) => {
-                            let mut sessions = mgr.sessions.write().await;
-                            if let Some(node) = sessions.get_mut(&tab_bg) {
-                                node.acp_session_id = Some(acp_session_id);
-                                node.config_options = config_options;
-                                if let Some(m) = current_model_from_options(&node.config_options) {
-                                    node.applied_model = Some(m);
+                            let aid = {
+                                let mut sessions = mgr.sessions.write().await;
+                                if let Some(node) = sessions.get_mut(&tab_bg) {
+                                    node.acp_session_id = Some(acp_session_id.clone());
+                                    node.config_options = config_options;
+                                    if let Some(m) = current_model_from_options(&node.config_options)
+                                    {
+                                        node.applied_model = Some(m);
+                                    }
+                                    node.session_modes = session_modes;
+                                    node.origin = origin;
+                                    node.session_capabilities = capabilities;
+                                    node.last_active_ms = now_millis();
+                                    if node.status == TabStatus::Starting {
+                                        node.status = TabStatus::Idle;
+                                    }
+                                    Some(node.agent_id.clone())
+                                } else {
+                                    None
                                 }
-                                node.session_modes = session_modes;
-                                node.origin = origin;
-                                node.session_capabilities = capabilities;
-                                node.last_active_ms = now_millis();
-                                if node.status == TabStatus::Starting {
-                                    node.status = TabStatus::Idle;
-                                }
+                            };
+                            if let Some(aid) = aid
+                                && let Some(summary) = mgr
+                                    .turn_changes
+                                    .on_session_initialized(&tab_bg, &aid, &acp_session_id)
+                                    .await
+                            {
+                                mgr.emit_turn_changes_updated(&tab_bg, parent_bg.clone(), &summary);
                             }
                         }
                         Ok(Err(err_msg)) => {
@@ -2204,6 +2435,14 @@ impl SessionManager {
         };
 
         let prompt_msg_id = format!("hmux-user-{}", uuid::Uuid::new_v4());
+        if let Some(summary) = self
+            .turn_changes
+            .begin_turn(tab_id, &text, Some(prompt_msg_id.clone()))
+            .await
+        {
+            self.emit_turn_changes_updated(tab_id, parent_tab_id.clone(), &summary);
+        }
+
         self.emit_event(WsEnvelope::new(
             WsEventType::SessionUpdate,
             tab_id.to_string(),
@@ -3109,6 +3348,14 @@ impl SessionManager {
             self.bump_sub_agent_watch();
         }
 
+        for id in &subtree {
+            let _ = self
+                .turn_changes
+                .finish_turn(id, TurnChangeStatus::Cancelled)
+                .await;
+            self.turn_changes.remove_tab(id).await;
+        }
+
         Ok(())
     }
 
@@ -3854,6 +4101,18 @@ impl SessionManager {
                 .lock()
                 .await
                 .insert(key.clone(), child_tab_id.clone());
+        }
+
+        if let Some(summary) = self
+            .turn_changes
+            .begin_turn(&child_tab_id, &req.prompt, None)
+            .await
+        {
+            self.emit_turn_changes_updated(
+                &child_tab_id,
+                Some(parent_tab_id.clone()),
+                &summary,
+            );
         }
 
         let (turn_tx, mut turn_rx) = mpsc::unbounded_channel::<TurnEvent>();

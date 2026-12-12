@@ -3,7 +3,9 @@ import { useHub } from "../store/hubStore";
 import {
   IconColumns,
   IconFileCode,
+  IconFileDiff,
   IconGauge,
+  IconGitBranch,
   IconHistory,
   IconKeyboard,
   IconMoon,
@@ -56,6 +58,10 @@ export const CommandPalette: React.FC = () => {
     setFilePreviewMode,
     setFilePreviewOpen,
     closeAllFilePreviews,
+    openTurnChangesPanel,
+    setTurnChangesPanelOpen,
+    openGitPanel,
+    setGitPanelOpen,
     cycleThemeMode,
     setSidebarCollapsed,
     sendPrompt,
@@ -160,6 +166,36 @@ export const CommandPalette: React.FC = () => {
       subtitle: "列出全局、工作台与输入框的全部快捷键 (?)",
       icon: <IconKeyboard size={15} className="text-indigo-500" />,
       action: () => setShortcutsHelpOpen(true),
+    });
+
+    list.push({
+      id: "toggle-turn-changes",
+      category: "工作台命令",
+      title: state.turnChangesPanelOpen ? "关闭每轮文件变更面板" : "打开每轮文件变更面板",
+      subtitle: "按对话轮次或会话累计查看修改的文件内容与 Diff (Alt+D)",
+      icon: <IconFileDiff size={15} className="text-indigo-500" />,
+      action: () => {
+        if (state.turnChangesPanelOpen) {
+          setTurnChangesPanelOpen(false);
+        } else if (state.activeTabId) {
+          openTurnChangesPanel(state.activeTabId);
+        }
+      },
+    });
+
+    list.push({
+      id: "toggle-git-panel",
+      category: "工作台命令",
+      title: state.gitPanelOpen ? "关闭 Git 状态面板" : "打开 Git 状态与提交历史面板",
+      subtitle: "查看当前会话仓库的分支、工作区状态、Diff 与近期提交 (Alt+I)",
+      icon: <IconGitBranch size={15} className="text-emerald-500" />,
+      action: () => {
+        if (state.gitPanelOpen) {
+          setGitPanelOpen(false);
+        } else if (state.activeTabId) {
+          openGitPanel(state.activeTabId);
+        }
+      },
     });
 
     list.push({

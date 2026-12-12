@@ -391,6 +391,33 @@ export const IconZoomOut: React.FC<IconProps> = ({ className = "", size = 14 }) 
   </svg>
 );
 
+export const IconGitBranch: React.FC<IconProps> = ({ className = "", size = 14 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <line x1="6" x2="6" y1="3" y2="15" />
+    <circle cx="18" cy="6" r="3" />
+    <circle cx="6" cy="18" r="3" />
+    <path d="M18 9a9 9 0 0 1-9 9" />
+  </svg>
+);
+
+export const IconGitCommit: React.FC<IconProps> = ({ className = "", size = 14 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <circle cx="12" cy="12" r="3" />
+    <line x1="3" x2="9" y1="12" y2="12" />
+    <line x1="15" x2="21" y1="12" y2="12" />
+  </svg>
+);
+
+export const IconFileDiff: React.FC<IconProps> = ({ className = "", size = 14 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
+    <path d="M14 2v4a2 2 0 0 0 2 2h4" />
+    <path d="M9 13h6" />
+    <path d="M12 10v6" />
+    <path d="M9 19h6" />
+  </svg>
+);
+
 export const IconHmuxLogo: React.FC<IconProps> = ({ className = "", size = 24 }) => (
   <svg
     width={size}

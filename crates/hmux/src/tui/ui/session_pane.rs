@@ -645,6 +645,27 @@ fn render_pane_header(
     }
 
     let mut badges: Vec<(String, Color)> = Vec::new();
+    if let Some(tc) = state.turn_changes_by_tab.get(&session.tab_id)
+        && !tc.cumulative_files.is_empty()
+    {
+        badges.push((format!("变更({})", tc.cumulative_files.len()), th.accent));
+    }
+    if let Some(gs) = state.git_status_by_tab.get(&session.tab_id)
+        && gs.is_git_repo
+    {
+        let br = gs.branch.as_deref().unwrap_or("HEAD");
+        let lbl = if gs.total_dirty > 0 {
+            format!("⎇ {br}·{}", gs.total_dirty)
+        } else {
+            format!("⎇ {br}")
+        };
+        let col = if gs.total_dirty > 0 {
+            th.status_warn
+        } else {
+            th.status_idle
+        };
+        badges.push((lbl, col));
+    }
     if session.depth > 0 {
         badges.push((
             if session.sub_agent_mode.as_deref() == Some("read-only") {

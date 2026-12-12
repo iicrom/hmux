@@ -15,6 +15,7 @@ import type {
   SessionSnapshot,
   SubAgentSummary,
   TimelineItem,
+  TurnChangeRecord,
 } from "../types/protocol";
 import {
   IconArrowUp,
@@ -24,6 +25,7 @@ import {
   IconChevronRight,
   IconColumns,
   IconCopy,
+  IconFileDiff,
   IconNetwork,
   IconShieldAlert,
   IconSparkles,
@@ -802,6 +804,11 @@ export const ChatStream = memo(function ChatStream({
   session,
   onQuickPrompt,
 }: ChatStreamProps) {
+  const { openTurnChangesPanel } = useHubActions();
+  const turnChanges = useHubSelector((s) => s.turnChangesByTab[session.tab_id] ?? null);
+  const scrollToReq = useHubSelector((s) =>
+    s.scrollToMessageRequest?.tabId === session.tab_id ? s.scrollToMessageRequest : null
+  );
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
   const lastScrollTopRef = useRef(0);
@@ -817,6 +824,67 @@ export const ChatStream = memo(function ChatStream({
     setVisibleCount(TIMELINE_INITIAL_VISIBLE);
     prependAnchorRef.current = null;
   }, [session.tab_id]);
+
+  // Handle jump-to-turn scroll requests from TurnChangesPanel
+  useEffect(() => {
+    if (!scrollToReq) return;
+    setVisibleCount((prev) => Math.max(prev, items.length));
+    const raf = requestAnimationFrame(() => {
+      const container = containerRef.current;
+      if (!container) return;
+      let target: HTMLElement | null = null;
+      if (scrollToReq.messageId) {
+        target = container.querySelector<HTMLElement>(
+          `[data-message-id="${CSS.escape(scrollToReq.messageId)}"]`
+        );
+      }
+      if (!target && scrollToReq.turnIndex) {
+        target = container.querySelector<HTMLElement>(
+          `[data-turn-index="${scrollToReq.turnIndex}"]`
+        );
+      }
+      if (target) {
+        stickToBottomRef.current = false;
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [scrollToReq, items.length]);
+
+  // Map user-message indices to 1-based turn indices and map each turn's ending
+  // timeline item index to its corresponding TurnChangeRecord (when files > 0).
+  const { userTurnNumberByItemId, turnEndRecordByItemId } = useMemo(() => {
+    const userTurns = new Map<string, number>();
+    const endRecords = new Map<string, TurnChangeRecord>();
+    const turns = turnChanges?.turns ?? [];
+    const byMsgId = new Map<string, TurnChangeRecord>();
+    const byIndex = new Map<number, TurnChangeRecord>();
+    for (const t of turns) {
+      if (t.user_message_id) byMsgId.set(t.user_message_id, t);
+      byIndex.set(t.turn_index, t);
+    }
+
+    let currentTurnIndex = 0;
+    let currentTurnRecord: TurnChangeRecord | null = null;
+    for (let i = 0; i < items.length; i += 1) {
+      const it = items[i];
+      if (it.kind === "user") {
+        if (currentTurnRecord && currentTurnRecord.files.length > 0 && i > 0) {
+          endRecords.set(items[i - 1].id, currentTurnRecord);
+        }
+        currentTurnIndex += 1;
+        userTurns.set(it.id, currentTurnIndex);
+        currentTurnRecord =
+          (it.messageId ? byMsgId.get(it.messageId) : undefined) ??
+          byIndex.get(currentTurnIndex) ??
+          null;
+      }
+    }
+    if (currentTurnRecord && currentTurnRecord.files.length > 0 && items.length > 0) {
+      endRecords.set(items[items.length - 1].id, currentTurnRecord);
+    }
+    return { userTurnNumberByItemId: userTurns, turnEndRecordByItemId: endRecords };
+  }, [items, turnChanges]);
 
   const hiddenCount = Math.max(0, items.length - visibleCount);
   const visibleItems = useMemo(
@@ -1118,9 +1186,48 @@ export const ChatStream = memo(function ChatStream({
             default:
               node = null;
           }
+          const userTurnIdx =
+            item.kind === "user" ? userTurnNumberByItemId.get(item.id) : undefined;
+          const endTurnRec = turnEndRecordByItemId.get(item.id);
+
           return (
-            <div key={item.id} className={isLast ? undefined : "hmux-timeline-item"}>
+            <div
+              key={item.id}
+              data-turn-index={userTurnIdx}
+              data-message-id={item.kind === "user" ? (item.messageId ?? "") : undefined}
+              className={isLast ? undefined : "hmux-timeline-item"}
+            >
               {node}
+              {endTurnRec && (
+                <div className="mt-2 flex justify-start">
+                  <button
+                    type="button"
+                    onClick={() => openTurnChangesPanel(session.tab_id, endTurnRec.turn_id)}
+                    className="inline-flex max-w-full items-center gap-2 rounded-lg border border-indigo-500/30 bg-indigo-500/8 px-2.5 py-1 text-[11px] text-[var(--text-secondary)] transition-colors hover:border-indigo-500/55 hover:bg-indigo-500/15 hover:text-[var(--text-primary)]"
+                    title="点击在变更面板查看本轮修改的文件内容"
+                  >
+                    <IconFileDiff size={13} className="shrink-0 text-indigo-500" />
+                    <span className="truncate font-medium">
+                      轮次 #{endTurnRec.turn_index} 修改了{" "}
+                      <strong className="font-mono text-[var(--text-primary)]">
+                        {endTurnRec.files.length}
+                      </strong>{" "}
+                      个文件
+                    </span>
+                    <span className="shrink-0 font-mono text-[10.5px]">
+                      <span className="text-emerald-600 dark:text-emerald-400">
+                        +{endTurnRec.total_additions}
+                      </span>
+                      <span className="ml-1 text-rose-600 dark:text-rose-400">
+                        -{endTurnRec.total_deletions}
+                      </span>
+                    </span>
+                    <span className="shrink-0 text-[10.5px] font-medium text-indigo-500">
+                      查看变更 →
+                    </span>
+                  </button>
+                </div>
+              )}
             </div>
           );
         })}

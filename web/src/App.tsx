@@ -42,6 +42,8 @@ const ShortcutsHelpModal = React.lazy(() =>
   import("./components/ShortcutsHelpModal").then((m) => ({ default: m.ShortcutsHelpModal }))
 );
 const FilePreviewPanel = React.lazy(() => import("./components/FilePreviewPanel"));
+const TurnChangesPanel = React.lazy(() => import("./components/TurnChangesPanel"));
+const GitStatusPanel = React.lazy(() => import("./components/GitStatusPanel"));
 
 interface AppLayoutSlice {
   authStatus: HubState["authStatus"];
@@ -59,6 +61,10 @@ interface AppLayoutSlice {
   shortcutsHelpOpen: boolean;
   filePreviewOpen: boolean;
   filePreviewMode: HubState["filePreviewMode"];
+  turnChangesPanelOpen: boolean;
+  turnChangesPanelMode: HubState["turnChangesPanelMode"];
+  gitPanelOpen: boolean;
+  gitPanelMode: HubState["gitPanelMode"];
 }
 
 const selectAppLayout = (s: HubState): AppLayoutSlice => ({
@@ -77,6 +83,10 @@ const selectAppLayout = (s: HubState): AppLayoutSlice => ({
   shortcutsHelpOpen: s.shortcutsHelpOpen,
   filePreviewOpen: s.filePreviewOpen,
   filePreviewMode: s.filePreviewMode,
+  turnChangesPanelOpen: s.turnChangesPanelOpen,
+  turnChangesPanelMode: s.turnChangesPanelMode,
+  gitPanelOpen: s.gitPanelOpen,
+  gitPanelMode: s.gitPanelMode,
 });
 
 const SPLIT_MIN = 0.25;
@@ -138,7 +148,9 @@ export default function App() {
           s.sessionCollabModalTabId !== null ||
           s.approvalCenterOpen ||
           s.mobileSidebarOpen ||
-          (s.filePreviewOpen && (s.filePreviewMode === "modal" || !viewportRef.current.isSplitCapable));
+          (s.filePreviewOpen && (s.filePreviewMode === "modal" || !viewportRef.current.isSplitCapable)) ||
+          (s.turnChangesPanelOpen && (s.turnChangesPanelMode === "modal" || !viewportRef.current.isSplitCapable)) ||
+          (s.gitPanelOpen && (s.gitPanelMode === "modal" || !viewportRef.current.isSplitCapable));
         if (!otherOverlayOpen) {
           e.preventDefault();
           actions.setShortcutsHelpOpen(!s.shortcutsHelpOpen);
@@ -198,6 +210,24 @@ export default function App() {
         if (code === "KeyT" || keyLower === "t") {
           e.preventDefault();
           actions.cycleThemeMode();
+          return;
+        }
+        if (code === "KeyD" || keyLower === "d") {
+          e.preventDefault();
+          if (s.turnChangesPanelOpen) {
+            actions.setTurnChangesPanelOpen(false);
+          } else if (s.activeTabId) {
+            actions.openTurnChangesPanel(s.activeTabId);
+          }
+          return;
+        }
+        if (code === "KeyI" || keyLower === "i") {
+          e.preventDefault();
+          if (s.gitPanelOpen) {
+            actions.setGitPanelOpen(false);
+          } else if (s.activeTabId) {
+            actions.openGitPanel(s.activeTabId);
+          }
           return;
         }
       }
@@ -279,13 +309,34 @@ export default function App() {
 
   // Narrow layouts show one pane at a time and let the switcher flip between
   // them, instead of squeezing two transcripts into ~180px each.
+  const dockTurnChangesInSplit =
+    layout.turnChangesPanelOpen &&
+    layout.turnChangesPanelMode === "split" &&
+    viewport.isSplitCapable &&
+    !layout.approvalCenterOpen;
+  const showTurnChangesModal = layout.turnChangesPanelOpen && !dockTurnChangesInSplit;
+
+  const dockGitInSplit =
+    layout.gitPanelOpen &&
+    layout.gitPanelMode === "split" &&
+    viewport.isSplitCapable &&
+    !layout.approvalCenterOpen &&
+    !dockTurnChangesInSplit;
+  const showGitModal = layout.gitPanelOpen && !dockGitInSplit;
+
   const dockPreviewInSplit =
     layout.filePreviewOpen &&
     layout.filePreviewMode === "split" &&
     viewport.isSplitCapable &&
-    !layout.approvalCenterOpen;
+    !layout.approvalCenterOpen &&
+    !dockTurnChangesInSplit &&
+    !dockGitInSplit;
   const showPreviewModal = layout.filePreviewOpen && !dockPreviewInSplit;
-  const showBothPanes = dockPreviewInSplit || (layout.splitMode && viewport.isSplitCapable);
+  const showBothPanes =
+    dockTurnChangesInSplit ||
+    dockGitInSplit ||
+    dockPreviewInSplit ||
+    (layout.splitMode && viewport.isSplitCapable);
   const visiblePane = layout.splitMode ? layout.focusedPane : "primary";
 
   return (
@@ -345,7 +396,27 @@ export default function App() {
                   style={{ width: `${(1 - splitRatio) * 100}%` }}
                   className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden"
                 >
-                  {dockPreviewInSplit ? (
+                  {dockTurnChangesInSplit ? (
+                    <Suspense
+                      fallback={
+                        <div className="flex flex-1 items-center justify-center bg-[var(--bg-panel)] text-xs text-[var(--text-muted)]">
+                          正在加载轮次变更面板…
+                        </div>
+                      }
+                    >
+                      <TurnChangesPanel variant="split" canDock={viewport.isSplitCapable} />
+                    </Suspense>
+                  ) : dockGitInSplit ? (
+                    <Suspense
+                      fallback={
+                        <div className="flex flex-1 items-center justify-center bg-[var(--bg-panel)] text-xs text-[var(--text-muted)]">
+                          正在加载 Git 状态面板…
+                        </div>
+                      }
+                    >
+                      <GitStatusPanel variant="split" canDock={viewport.isSplitCapable} />
+                    </Suspense>
+                  ) : dockPreviewInSplit ? (
                     <Suspense
                       fallback={
                         <div className="flex flex-1 items-center justify-center bg-[var(--bg-panel)] text-xs text-[var(--text-muted)]">
@@ -401,6 +472,16 @@ export default function App() {
       <Suspense fallback={null}>
         {showPreviewModal && (
           <FilePreviewPanel variant="modal" canDock={viewport.isSplitCapable} />
+        )}
+      </Suspense>
+      <Suspense fallback={null}>
+        {showTurnChangesModal && (
+          <TurnChangesPanel variant="modal" canDock={viewport.isSplitCapable} />
+        )}
+      </Suspense>
+      <Suspense fallback={null}>
+        {showGitModal && (
+          <GitStatusPanel variant="modal" canDock={viewport.isSplitCapable} />
         )}
       </Suspense>
     </div>

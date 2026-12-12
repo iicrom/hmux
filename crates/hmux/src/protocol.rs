@@ -292,6 +292,7 @@ pub enum WsEventType {
     ApprovalsSynced,
     AgentStderr,
     AgentQuotaUpdated,
+    TurnChangesUpdated,
     SessionClosed,
 }
 
@@ -962,4 +963,223 @@ pub struct ServerRuntimeInfo {
     pub config_path: PathBuf,
     pub started_at: u64,
     pub version: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeSource {
+    GitSnapshot,
+    AcpToolCall,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileChangeStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Untracked,
+    Conflicted,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnChangeStatus {
+    Running,
+    Completed,
+    Cancelled,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnFileChangeSummary {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub status: FileChangeStatus,
+    pub additions: usize,
+    pub deletions: usize,
+    #[serde(default)]
+    pub is_binary: bool,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub has_snapshot: bool,
+    pub source: ChangeSource,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnChangeRecord {
+    pub turn_id: String,
+    pub turn_index: u32,
+    pub prompt_preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_message_id: Option<String>,
+    pub status: TurnChangeStatus,
+    pub source: ChangeSource,
+    pub started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    #[serde(default)]
+    pub files: Vec<TurnFileChangeSummary>,
+    pub total_additions: usize,
+    pub total_deletions: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionTurnChangesSummary {
+    pub tab_id: String,
+    pub is_git_repo: bool,
+    pub tracking_mode: ChangeSource,
+    #[serde(default)]
+    pub turns: Vec<TurnChangeRecord>,
+    #[serde(default)]
+    pub cumulative_files: Vec<TurnFileChangeSummary>,
+    pub cumulative_additions: usize,
+    pub cumulative_deletions: usize,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnFileDiffResponse {
+    pub turn_id: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub status: FileChangeStatus,
+    pub additions: usize,
+    pub deletions: usize,
+    #[serde(default)]
+    pub is_binary: bool,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    pub unified_diff: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_text: Option<String>,
+    #[serde(default)]
+    pub snapshot_truncated: bool,
+    pub source: ChangeSource,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GitDiffScope {
+    Staged,
+    Unstaged,
+    Untracked,
+    Conflicted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitStatusFile {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub status: FileChangeStatus,
+    pub scope: GitDiffScope,
+    #[serde(default)]
+    pub index_status: String,
+    #[serde(default)]
+    pub worktree_status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitStatusResponse {
+    pub is_git_repo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub detached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_short_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    #[serde(default)]
+    pub ahead: u32,
+    #[serde(default)]
+    pub behind: u32,
+    #[serde(default)]
+    pub staged: Vec<GitStatusFile>,
+    #[serde(default)]
+    pub unstaged: Vec<GitStatusFile>,
+    #[serde(default)]
+    pub untracked: Vec<GitStatusFile>,
+    #[serde(default)]
+    pub conflicted: Vec<GitStatusFile>,
+    pub total_dirty: usize,
+    pub checked_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitDiffDetailResponse {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub status: FileChangeStatus,
+    pub additions: usize,
+    pub deletions: usize,
+    #[serde(default)]
+    pub is_binary: bool,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    pub unified_diff: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_text: Option<String>,
+    #[serde(default)]
+    pub full_text_truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitCommitSummary {
+    pub oid: String,
+    pub short_oid: String,
+    pub subject: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub timestamp: i64,
+    pub relative_time: String,
+    pub files_changed: usize,
+    pub insertions: usize,
+    pub deletions: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitLogResponse {
+    pub is_git_repo: bool,
+    #[serde(default)]
+    pub commits: Vec<GitCommitSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitCommitFileSummary {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub status: FileChangeStatus,
+    pub additions: usize,
+    pub deletions: usize,
+    #[serde(default)]
+    pub is_binary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitCommitDetailResponse {
+    pub commit: GitCommitSummary,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub files: Vec<GitCommitFileSummary>,
+    pub total_additions: usize,
+    pub total_deletions: usize,
 }

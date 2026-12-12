@@ -36,6 +36,8 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { keys: ["⌥G"], label: "Agents 配置" },
       { keys: ["⌥Q"], label: "额度总览" },
       { keys: ["⌥S"], label: "切换分屏" },
+      { keys: ["⌥D"], label: "每轮文件变更面板" },
+      { keys: ["⌥I"], label: "Git 状态与提交历史面板" },
       { keys: ["⌥A"], label: "审批中心" },
       { keys: ["⌥L"], label: "日志抽屉" },
       { keys: ["⌥B"], label: "会话侧栏" },

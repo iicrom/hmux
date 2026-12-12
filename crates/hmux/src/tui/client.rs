@@ -3,10 +3,12 @@ use crate::config::{
 };
 use crate::protocol::{
     AgentQuotaSnapshot, AgentQuotasListResponse, AgentUpsertRequest, CreateSessionRequest,
-    ElicitationDecisionRequest, FsBrowseResponse, FsMkdirRequest, ListHistoricalSessionsResponse,
-    LoadHistoricalSessionRequest, PermissionDecisionRequest, ProjectCheckResponse,
-    SaveProjectCollaborationRequest, SendPromptRequest, SessionSnapshot, SetConfigOptionRequest,
-    SetSessionModePayload, TestAgentQuotaRequest, UpdateSessionCollaborationRequest, WsEnvelope,
+    ElicitationDecisionRequest, FsBrowseResponse, FsMkdirRequest, GitCommitDetailResponse,
+    GitDiffDetailResponse, GitDiffScope, GitLogResponse, GitStatusResponse,
+    ListHistoricalSessionsResponse, LoadHistoricalSessionRequest, PermissionDecisionRequest,
+    ProjectCheckResponse, SaveProjectCollaborationRequest, SendPromptRequest, SessionSnapshot,
+    SessionTurnChangesSummary, SetConfigOptionRequest, SetSessionModePayload,
+    TestAgentQuotaRequest, TurnFileDiffResponse, UpdateSessionCollaborationRequest, WsEnvelope,
 };
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
@@ -535,5 +537,119 @@ impl HubApiClient {
             .await?;
         let _: Value = Self::parse_json_or_error(resp).await?;
         Ok(())
+    }
+
+    pub async fn fetch_turn_changes(&self, tab_id: &str) -> Result<SessionTurnChangesSummary> {
+        let resp = self
+            .http
+            .get(format!("{}/api/sessions/{tab_id}/changes", self.base_url))
+            .send()
+            .await?;
+        Self::parse_json_or_error(resp).await
+    }
+
+    pub async fn refresh_turn_changes(&self, tab_id: &str) -> Result<SessionTurnChangesSummary> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/sessions/{tab_id}/changes/refresh",
+                self.base_url
+            ))
+            .send()
+            .await?;
+        Self::parse_json_or_error(resp).await
+    }
+
+    pub async fn fetch_turn_file_diff(
+        &self,
+        tab_id: &str,
+        turn_id: &str,
+        path: &str,
+    ) -> Result<TurnFileDiffResponse> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/api/sessions/{tab_id}/changes/diff",
+                self.base_url
+            ))
+            .query(&[("turn_id", turn_id), ("path", path)])
+            .send()
+            .await?;
+        Self::parse_json_or_error(resp).await
+    }
+
+    pub async fn fetch_git_status(&self, tab_id: &str) -> Result<GitStatusResponse> {
+        let resp = self
+            .http
+            .get(format!("{}/api/sessions/{tab_id}/git/status", self.base_url))
+            .send()
+            .await?;
+        Self::parse_json_or_error(resp).await
+    }
+
+    pub async fn fetch_git_file_diff(
+        &self,
+        tab_id: &str,
+        path: &str,
+        scope: GitDiffScope,
+    ) -> Result<GitDiffDetailResponse> {
+        let scope_str = match scope {
+            GitDiffScope::Staged => "staged",
+            GitDiffScope::Unstaged => "unstaged",
+            GitDiffScope::Untracked => "untracked",
+            GitDiffScope::Conflicted => "conflicted",
+        };
+        let resp = self
+            .http
+            .get(format!("{}/api/sessions/{tab_id}/git/diff", self.base_url))
+            .query(&[("path", path), ("scope", scope_str)])
+            .send()
+            .await?;
+        Self::parse_json_or_error(resp).await
+    }
+
+    pub async fn fetch_git_log(&self, tab_id: &str, limit: usize) -> Result<GitLogResponse> {
+        let limit_s = limit.to_string();
+        let resp = self
+            .http
+            .get(format!("{}/api/sessions/{tab_id}/git/log", self.base_url))
+            .query(&[("limit", limit_s.as_str())])
+            .send()
+            .await?;
+        Self::parse_json_or_error(resp).await
+    }
+
+    pub async fn fetch_git_commit_detail(
+        &self,
+        tab_id: &str,
+        oid: &str,
+    ) -> Result<GitCommitDetailResponse> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/api/sessions/{tab_id}/git/commits/{oid}",
+                self.base_url
+            ))
+            .send()
+            .await?;
+        Self::parse_json_or_error(resp).await
+    }
+
+    pub async fn fetch_git_commit_file_diff(
+        &self,
+        tab_id: &str,
+        oid: &str,
+        path: &str,
+    ) -> Result<GitDiffDetailResponse> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/api/sessions/{tab_id}/git/commits/{oid}/diff",
+                self.base_url
+            ))
+            .query(&[("path", path)])
+            .send()
+            .await?;
+        Self::parse_json_or_error(resp).await
     }
 }

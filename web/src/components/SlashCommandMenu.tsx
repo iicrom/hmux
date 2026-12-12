@@ -135,6 +135,18 @@ const BUILTIN_SLASH_SPECS: ReadonlyArray<
     mode: "local_action",
   },
   {
+    name: "changes",
+    commandText: "/changes",
+    description: "打开或关闭每轮对话修改的文件变更面板 (Alt+D)",
+    mode: "local_action",
+  },
+  {
+    name: "git",
+    commandText: "/git",
+    description: "打开或关闭当前仓库 Git 状态与近期提交面板 (Alt+I)",
+    mode: "local_action",
+  },
+  {
     name: "logs",
     commandText: "/logs",
     description: "展开或收起底部 ACP JSON 事件流与 Stderr 调试抽屉",

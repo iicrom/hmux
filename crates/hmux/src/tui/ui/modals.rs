@@ -87,6 +87,18 @@ pub fn build_command_palette_items(state: &TuiState) -> Vec<PaletteItem> {
         subtitle: "添加、编辑或删除 ~/.hmux/agents.json".to_string(),
     });
     list.push(PaletteItem {
+        id: "toggle-turn-changes".to_string(),
+        category: "工作台".to_string(),
+        title: "打开 / 关闭每轮文件变更面板 (Alt+D)".to_string(),
+        subtitle: "按对话轮次或会话累计查看修改文件 Diff 与完整快照".to_string(),
+    });
+    list.push(PaletteItem {
+        id: "toggle-git-status".to_string(),
+        category: "工作台".to_string(),
+        title: "打开 / 关闭 Git 状态与提交历史 (Alt+I)".to_string(),
+        subtitle: "查看当前会话仓库分支、工作区 Diff 与近期提交".to_string(),
+    });
+    list.push(PaletteItem {
         id: "toggle-split".to_string(),
         category: "工作台".to_string(),
         title: if state.split_mode {

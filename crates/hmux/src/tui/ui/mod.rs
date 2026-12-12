@@ -1,13 +1,16 @@
 pub mod log_drawer;
 pub mod modals;
 pub mod session_pane;
+pub mod side_panel;
 pub mod sidebar;
 pub mod top_bar;
 
 use crate::protocol::{QuotaStatus, now_millis};
 use crate::tui::markdown::truncate_to_width;
 use crate::tui::selection::{HitMap, HitTarget, PaneSelection, apply_selection_and_extract};
-use crate::tui::state::{ActiveModal, FocusZone, InteractionMode, PaneTarget, TuiState};
+use crate::tui::state::{
+    ActiveModal, FocusZone, InteractionMode, PaneTarget, SidePanelKind, TuiState,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -118,11 +121,41 @@ pub fn render_app(
     // Primary / Secondary split panes (side-by-side when >= 110 cols, stacked vertically on narrow tmux panes)
     // Each pane needs a header, chat rows, inline approval boxes and a composer, so stacking two
     // usable panes needs noticeably more height than placing them side by side.
+    let side_panel_open = state.side_panel != SidePanelKind::None;
+    let dock_side_panel =
+        side_panel_open && area.width >= 110 && panes_area.width >= 60 && panes_area.height >= 12;
+
     let vertical_stack = area.width < 110;
-    let can_split = state.split_mode
+    let can_split = !dock_side_panel
+        && state.split_mode
         && panes_area.width >= 44
         && panes_area.height >= if vertical_stack { 20 } else { 12 };
-    if can_split {
+    if dock_side_panel {
+        let ratio = state.prefs.split_ratio.clamp(0.3, 0.7);
+        let w1 = ((panes_area.width as f32 * ratio) as u16)
+            .clamp(24, panes_area.width.saturating_sub(32).max(24));
+        let sp = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(w1), Constraint::Length(1), Constraint::Min(30)])
+            .split(panes_area);
+        outcome.primary_info = session_pane::render_session_pane(
+            frame,
+            sp[0],
+            state,
+            state.active_tab_id.as_deref(),
+            PaneTarget::Primary,
+            hits,
+        );
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled("│", Style::default().fg(state.theme.divider)));
+                sp[1].height as usize
+            ]),
+            sp[1],
+        );
+        hits.push_hit(sp[1], HitTarget::SplitResizeHandle);
+        side_panel::render_side_panel(frame, sp[2], state, false);
+    } else if can_split {
         outcome.split_vertical = vertical_stack;
         let ratio = state.prefs.split_ratio.clamp(0.25, 0.75);
         if vertical_stack {
@@ -217,6 +250,19 @@ pub fn render_app(
 
     // Bottom status / key-hint bar
     render_footer(frame, root[2], state);
+
+    // Narrow-terminal modal fallback for SidePanel (Turn Changes / Git Status)
+    if side_panel_open && !dock_side_panel && matches!(state.modal, ActiveModal::None) {
+        let mw = ((area.width as f32 * 0.94) as u16)
+            .clamp(24, area.width.saturating_sub(2).max(24));
+        let mh = ((area.height as f32 * 0.88) as u16)
+            .clamp(10, area.height.saturating_sub(2).max(10));
+        let mx = area.x + area.width.saturating_sub(mw) / 2;
+        let my = area.y + area.height.saturating_sub(mh) / 2;
+        let ov_r = Rect::new(mx, my, mw, mh);
+        modals::clear_overlay_rect(frame, ov_r);
+        side_panel::render_side_panel(frame, ov_r, state, true);
+    }
 
     // Modal overlays (drawn above the dimmed backdrop)
     let modal_cursor = modals::render_active_modal(frame, area, state, hits);
@@ -328,20 +374,36 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
         );
     }
 
-    let hints: &[(&str, &str)] = match state.mode {
-        InteractionMode::Input => &[
-            ("Enter", "发送"),
-            ("Shift+Enter", "换行"),
-            ("/", "命令"),
-            ("Esc", "导航"),
-        ],
-        InteractionMode::Normal => &[
-            ("i", "输入"),
-            ("j/k", "滚动"),
-            ("Tab", "焦点"),
-            ("n", "新建"),
-            ("^P", "命令"),
-        ],
+    let hints: &[(&str, &str)] = if state.side_panel != SidePanelKind::None
+        && state.focus == FocusZone::SidePanel
+    {
+        &[
+            ("[/]", "切轮次/提交"),
+            ("↑↓", "选文件"),
+            ("j/k", "滚Diff"),
+            ("v", "Diff/快照"),
+            ("r", "刷新"),
+            ("Esc", "关闭"),
+        ]
+    } else {
+        match state.mode {
+            InteractionMode::Input => &[
+                ("Enter", "发送"),
+                ("Shift+Enter", "换行"),
+                ("/", "命令"),
+                ("⌥D", "变更"),
+                ("⌥I", "Git"),
+                ("Esc", "导航"),
+            ],
+            InteractionMode::Normal => &[
+                ("i", "输入"),
+                ("j/k", "滚动"),
+                ("Tab", "焦点"),
+                ("⌥D", "变更"),
+                ("⌥I", "Git"),
+                ("^P", "命令"),
+            ],
+        }
     };
 
     let hints_x = area.x + pill_w + 1;

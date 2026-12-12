@@ -22,6 +22,11 @@ import type {
   FilePreviewMode,
   FilePreviewTab,
   FilePreviewTarget,
+  GitCommitDetailResponse,
+  GitDiffDetailResponse,
+  GitDiffScope,
+  GitLogResponse,
+  GitStatusResponse,
   ListHistoricalSessionsResponse,
   LoadHistoricalSessionPayload,
   NewModalTab,
@@ -39,6 +44,7 @@ import type {
   SessionNotificationPayload,
   SessionOrigin,
   SessionSnapshot,
+  SessionTurnChangesSummary,
   SubAgentSummary,
   TabStatus,
   TestAgentQuotaPayload,
@@ -46,6 +52,7 @@ import type {
   TimelineItem,
   TokenUsageBreakdown,
   ToolCallData,
+  TurnFileDiffResponse,
   WsEnvelope,
 } from "../types/protocol";
 
@@ -57,17 +64,23 @@ const STORAGE_KEYS = {
   SIDEBAR_WIDTH: "hmux.sidebar_width",
   DRAWER_HEIGHT: "hmux.drawer_height",
   FILE_PREVIEW_MODE: "hmux.file_preview_mode",
+  TURN_CHANGES_MODE: "hmux.turn_changes_mode",
+  GIT_PANEL_MODE: "hmux.git_panel_mode",
 };
 
-function loadInitialFilePreviewMode(): FilePreviewMode {
+function loadSavedPanelMode(key: string): FilePreviewMode {
   if (typeof window === "undefined") return "split";
   try {
-    const saved = window.localStorage.getItem(STORAGE_KEYS.FILE_PREVIEW_MODE);
+    const saved = window.localStorage.getItem(key);
     if (saved === "split" || saved === "modal") return saved;
   } catch {
     // ignore storage errors
   }
   return "split";
+}
+
+function loadInitialFilePreviewMode(): FilePreviewMode {
+  return loadSavedPanelMode(STORAGE_KEYS.FILE_PREVIEW_MODE);
 }
 
 function loadInitialThemeMode(): ThemeMode {
@@ -151,6 +164,21 @@ export interface HubState {
   filePreviewOpen: boolean;
   filePreviewTabs: FilePreviewTab[];
   activeFilePreviewTabId: string | null;
+  turnChangesByTab: Record<string, SessionTurnChangesSummary>;
+  gitStatusByTab: Record<string, GitStatusResponse>;
+  turnChangesPanelOpen: boolean;
+  turnChangesPanelMode: FilePreviewMode;
+  turnChangesTabId: string | null;
+  turnChangesSelectedTurnId: string | null;
+  gitPanelOpen: boolean;
+  gitPanelMode: FilePreviewMode;
+  gitPanelTabId: string | null;
+  scrollToMessageRequest: {
+    tabId: string;
+    messageId?: string | null;
+    turnIndex?: number;
+    seq: number;
+  } | null;
   themeMode: ThemeMode;
   resolvedTheme: ResolvedTheme;
   recentCwds: string[];
@@ -196,6 +224,16 @@ const initialState: HubState = {
   filePreviewOpen: false,
   filePreviewTabs: [],
   activeFilePreviewTabId: null,
+  turnChangesByTab: {},
+  gitStatusByTab: {},
+  turnChangesPanelOpen: false,
+  turnChangesPanelMode: loadSavedPanelMode(STORAGE_KEYS.TURN_CHANGES_MODE),
+  turnChangesTabId: null,
+  turnChangesSelectedTurnId: null,
+  gitPanelOpen: false,
+  gitPanelMode: loadSavedPanelMode(STORAGE_KEYS.GIT_PANEL_MODE),
+  gitPanelTabId: null,
+  scrollToMessageRequest: null,
   themeMode: initialThemeMode,
   resolvedTheme: resolveTheme(initialThemeMode),
   recentCwds: loadRecentCwds(),
@@ -253,6 +291,33 @@ type Action =
   | { type: "CLOSE_ALL_FILE_PREVIEWS" }
   | { type: "SET_FILE_PREVIEW_OPEN"; open: boolean }
   | { type: "SET_FILE_PREVIEW_MODE"; mode: FilePreviewMode }
+  | {
+      type: "SET_TURN_CHANGES_SUMMARY";
+      tabId: string;
+      summary: SessionTurnChangesSummary;
+    }
+  | {
+      type: "SET_GIT_STATUS";
+      tabId: string;
+      status: GitStatusResponse;
+    }
+  | {
+      type: "OPEN_TURN_CHANGES_PANEL";
+      tabId: string;
+      turnId?: string | null;
+    }
+  | { type: "SET_TURN_CHANGES_PANEL_OPEN"; open: boolean }
+  | { type: "SET_TURN_CHANGES_PANEL_MODE"; mode: FilePreviewMode }
+  | { type: "SET_TURN_CHANGES_SELECTED_TURN_ID"; turnId: string | null }
+  | { type: "OPEN_GIT_PANEL"; tabId: string }
+  | { type: "SET_GIT_PANEL_OPEN"; open: boolean }
+  | { type: "SET_GIT_PANEL_MODE"; mode: FilePreviewMode }
+  | {
+      type: "REQUEST_SCROLL_TO_MESSAGE";
+      tabId: string;
+      messageId?: string | null;
+      turnIndex?: number;
+    }
   | {
       type: "UPDATE_FILE_PREVIEW_TAB_META";
       tabId: string;
@@ -1281,6 +1346,18 @@ function applyWsEnvelope(
       };
     }
 
+    case "turn_changes_updated": {
+      const summary = payload as SessionTurnChangesSummary | null;
+      if (!summary || typeof summary.tab_id !== "string") return state;
+      return {
+        ...state,
+        turnChangesByTab: {
+          ...state.turnChangesByTab,
+          [summary.tab_id]: summary,
+        },
+      };
+    }
+
     case "session_closed": {
       const sessions = { ...state.sessions };
       delete sessions[tab_id];
@@ -1633,6 +1710,8 @@ function reducer(state: HubState, action: Action): HubState {
         return {
           ...state,
           filePreviewOpen: true,
+          turnChangesPanelOpen: false,
+          gitPanelOpen: false,
           filePreviewTabs: nextTabs,
           activeFilePreviewTabId: existing.id,
         };
@@ -1649,6 +1728,8 @@ function reducer(state: HubState, action: Action): HubState {
       return {
         ...state,
         filePreviewOpen: true,
+        turnChangesPanelOpen: false,
+        gitPanelOpen: false,
         filePreviewTabs: [...state.filePreviewTabs, nextTab],
         activeFilePreviewTabId: nextTab.id,
       };
@@ -1694,16 +1775,94 @@ function reducer(state: HubState, action: Action): HubState {
         activeFilePreviewTabId: null,
       };
 
-    case "SET_FILE_PREVIEW_OPEN":
+    case "SET_FILE_PREVIEW_OPEN": {
+      const nextOpen = action.open && state.filePreviewTabs.length > 0;
       return {
         ...state,
-        filePreviewOpen: action.open && state.filePreviewTabs.length > 0,
+        filePreviewOpen: nextOpen,
+        turnChangesPanelOpen: nextOpen ? false : state.turnChangesPanelOpen,
+        gitPanelOpen: nextOpen ? false : state.gitPanelOpen,
       };
+    }
 
     case "SET_FILE_PREVIEW_MODE":
       return {
         ...state,
         filePreviewMode: action.mode,
+      };
+
+    case "SET_TURN_CHANGES_SUMMARY":
+      return {
+        ...state,
+        turnChangesByTab: {
+          ...state.turnChangesByTab,
+          [action.tabId]: action.summary,
+        },
+      };
+
+    case "SET_GIT_STATUS":
+      return {
+        ...state,
+        gitStatusByTab: {
+          ...state.gitStatusByTab,
+          [action.tabId]: action.status,
+        },
+      };
+
+    case "OPEN_TURN_CHANGES_PANEL":
+      return {
+        ...state,
+        turnChangesPanelOpen: true,
+        gitPanelOpen: false,
+        filePreviewOpen: false,
+        turnChangesTabId: action.tabId,
+        turnChangesSelectedTurnId:
+          action.turnId !== undefined ? action.turnId : state.turnChangesSelectedTurnId,
+      };
+
+    case "SET_TURN_CHANGES_PANEL_OPEN":
+      return {
+        ...state,
+        turnChangesPanelOpen: action.open,
+        gitPanelOpen: action.open ? false : state.gitPanelOpen,
+        filePreviewOpen: action.open ? false : state.filePreviewOpen,
+      };
+
+    case "SET_TURN_CHANGES_PANEL_MODE":
+      return { ...state, turnChangesPanelMode: action.mode };
+
+    case "SET_TURN_CHANGES_SELECTED_TURN_ID":
+      return { ...state, turnChangesSelectedTurnId: action.turnId };
+
+    case "OPEN_GIT_PANEL":
+      return {
+        ...state,
+        gitPanelOpen: true,
+        turnChangesPanelOpen: false,
+        filePreviewOpen: false,
+        gitPanelTabId: action.tabId,
+      };
+
+    case "SET_GIT_PANEL_OPEN":
+      return {
+        ...state,
+        gitPanelOpen: action.open,
+        turnChangesPanelOpen: action.open ? false : state.turnChangesPanelOpen,
+        filePreviewOpen: action.open ? false : state.filePreviewOpen,
+      };
+
+    case "SET_GIT_PANEL_MODE":
+      return { ...state, gitPanelMode: action.mode };
+
+    case "REQUEST_SCROLL_TO_MESSAGE":
+      return {
+        ...state,
+        scrollToMessageRequest: {
+          tabId: action.tabId,
+          messageId: action.messageId ?? null,
+          turnIndex: action.turnIndex,
+          seq: (state.scrollToMessageRequest?.seq ?? 0) + 1,
+        },
       };
 
     case "UPDATE_FILE_PREVIEW_TAB_META": {
@@ -2005,6 +2164,37 @@ export interface HubActions {
   setFilePreviewOpen: (open: boolean) => void;
   setFilePreviewMode: (mode: FilePreviewMode) => void;
   updateFilePreviewTabMeta: (tabId: string, resolvedPath: string, label: string) => void;
+  fetchTurnChanges: (tabId: string) => Promise<SessionTurnChangesSummary | null>;
+  refreshTurnChanges: (tabId: string) => Promise<SessionTurnChangesSummary | null>;
+  fetchTurnFileDiff: (
+    tabId: string,
+    turnId: string,
+    path: string
+  ) => Promise<TurnFileDiffResponse>;
+  fetchGitStatus: (tabId: string) => Promise<GitStatusResponse | null>;
+  fetchGitFileDiff: (
+    tabId: string,
+    path: string,
+    scope: GitDiffScope
+  ) => Promise<GitDiffDetailResponse>;
+  fetchGitLog: (tabId: string, limit?: number) => Promise<GitLogResponse>;
+  fetchGitCommitDetail: (tabId: string, oid: string) => Promise<GitCommitDetailResponse>;
+  fetchGitCommitFileDiff: (
+    tabId: string,
+    oid: string,
+    path: string
+  ) => Promise<GitDiffDetailResponse>;
+  openTurnChangesPanel: (tabId: string, turnId?: string | null) => void;
+  setTurnChangesPanelOpen: (open: boolean) => void;
+  setTurnChangesPanelMode: (mode: FilePreviewMode) => void;
+  setTurnChangesSelectedTurnId: (turnId: string | null) => void;
+  openGitPanel: (tabId: string) => void;
+  setGitPanelOpen: (open: boolean) => void;
+  setGitPanelMode: (mode: FilePreviewMode) => void;
+  requestScrollToMessage: (
+    tabId: string,
+    opts: { messageId?: string | null; turnIndex?: number }
+  ) => void;
   loginWithToken: (token: string) => Promise<void>;
   logout: () => Promise<void>;
 }
@@ -3147,6 +3337,177 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
+  const fetchTurnChanges = useCallback(
+    async (tabId: string): Promise<SessionTurnChangesSummary | null> => {
+      try {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(tabId)}/changes`);
+        if (!res.ok) return null;
+        const summary = (await res.json()) as SessionTurnChangesSummary;
+        dispatch({ type: "SET_TURN_CHANGES_SUMMARY", tabId, summary });
+        return summary;
+      } catch {
+        return null;
+      }
+    },
+    []
+  );
+
+  const refreshTurnChanges = useCallback(
+    async (tabId: string): Promise<SessionTurnChangesSummary | null> => {
+      try {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(tabId)}/changes/refresh`, {
+          method: "POST",
+        });
+        if (!res.ok) return null;
+        const summary = (await res.json()) as SessionTurnChangesSummary;
+        dispatch({ type: "SET_TURN_CHANGES_SUMMARY", tabId, summary });
+        return summary;
+      } catch {
+        return null;
+      }
+    },
+    []
+  );
+
+  const fetchTurnFileDiff = useCallback(
+    async (tabId: string, turnId: string, path: string): Promise<TurnFileDiffResponse> => {
+      const params = new URLSearchParams({ turn_id: turnId, path });
+      const res = await fetch(
+        `/api/sessions/${encodeURIComponent(tabId)}/changes/diff?${params.toString()}`
+      );
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error ?? `加载文件 Diff 失败 (${res.status})`);
+      }
+      return (await res.json()) as TurnFileDiffResponse;
+    },
+    []
+  );
+
+  const fetchGitStatus = useCallback(
+    async (tabId: string): Promise<GitStatusResponse | null> => {
+      try {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(tabId)}/git/status`);
+        if (!res.ok) return null;
+        const status = (await res.json()) as GitStatusResponse;
+        dispatch({ type: "SET_GIT_STATUS", tabId, status });
+        return status;
+      } catch {
+        return null;
+      }
+    },
+    []
+  );
+
+  const fetchGitFileDiff = useCallback(
+    async (tabId: string, path: string, scope: GitDiffScope): Promise<GitDiffDetailResponse> => {
+      const params = new URLSearchParams({ path, scope });
+      const res = await fetch(
+        `/api/sessions/${encodeURIComponent(tabId)}/git/diff?${params.toString()}`
+      );
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error ?? `加载 Git Diff 失败 (${res.status})`);
+      }
+      return (await res.json()) as GitDiffDetailResponse;
+    },
+    []
+  );
+
+  const fetchGitLog = useCallback(
+    async (tabId: string, limit = 30): Promise<GitLogResponse> => {
+      const params = new URLSearchParams({ limit: String(limit) });
+      const res = await fetch(
+        `/api/sessions/${encodeURIComponent(tabId)}/git/log?${params.toString()}`
+      );
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error ?? `加载 Git 提交历史失败 (${res.status})`);
+      }
+      return (await res.json()) as GitLogResponse;
+    },
+    []
+  );
+
+  const fetchGitCommitDetail = useCallback(
+    async (tabId: string, oid: string): Promise<GitCommitDetailResponse> => {
+      const res = await fetch(
+        `/api/sessions/${encodeURIComponent(tabId)}/git/commits/${encodeURIComponent(oid)}`
+      );
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error ?? `加载 Commit 详情失败 (${res.status})`);
+      }
+      return (await res.json()) as GitCommitDetailResponse;
+    },
+    []
+  );
+
+  const fetchGitCommitFileDiff = useCallback(
+    async (tabId: string, oid: string, path: string): Promise<GitDiffDetailResponse> => {
+      const params = new URLSearchParams({ path });
+      const res = await fetch(
+        `/api/sessions/${encodeURIComponent(tabId)}/git/commits/${encodeURIComponent(oid)}/diff?${params.toString()}`
+      );
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error ?? `加载 Commit 文件 Diff 失败 (${res.status})`);
+      }
+      return (await res.json()) as GitDiffDetailResponse;
+    },
+    []
+  );
+
+  const openTurnChangesPanel = useCallback((tabId: string, turnId?: string | null) => {
+    dispatch({ type: "OPEN_TURN_CHANGES_PANEL", tabId, turnId });
+  }, []);
+
+  const setTurnChangesPanelOpen = useCallback((open: boolean) => {
+    dispatch({ type: "SET_TURN_CHANGES_PANEL_OPEN", open });
+  }, []);
+
+  const setTurnChangesPanelMode = useCallback((mode: FilePreviewMode) => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.TURN_CHANGES_MODE, mode);
+    } catch {
+      // ignore storage errors
+    }
+    dispatch({ type: "SET_TURN_CHANGES_PANEL_MODE", mode });
+  }, []);
+
+  const setTurnChangesSelectedTurnId = useCallback((turnId: string | null) => {
+    dispatch({ type: "SET_TURN_CHANGES_SELECTED_TURN_ID", turnId });
+  }, []);
+
+  const openGitPanel = useCallback((tabId: string) => {
+    dispatch({ type: "OPEN_GIT_PANEL", tabId });
+  }, []);
+
+  const setGitPanelOpen = useCallback((open: boolean) => {
+    dispatch({ type: "SET_GIT_PANEL_OPEN", open });
+  }, []);
+
+  const setGitPanelMode = useCallback((mode: FilePreviewMode) => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.GIT_PANEL_MODE, mode);
+    } catch {
+      // ignore storage errors
+    }
+    dispatch({ type: "SET_GIT_PANEL_MODE", mode });
+  }, []);
+
+  const requestScrollToMessage = useCallback(
+    (tabId: string, opts: { messageId?: string | null; turnIndex?: number }) => {
+      dispatch({
+        type: "REQUEST_SCROLL_TO_MESSAGE",
+        tabId,
+        messageId: opts.messageId,
+        turnIndex: opts.turnIndex,
+      });
+    },
+    []
+  );
+
   const loginWithToken = useCallback(
     async (token: string) => {
       const res = await fetch("/api/auth/login", {
@@ -3234,6 +3595,22 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       setFilePreviewOpen,
       setFilePreviewMode,
       updateFilePreviewTabMeta,
+      fetchTurnChanges,
+      refreshTurnChanges,
+      fetchTurnFileDiff,
+      fetchGitStatus,
+      fetchGitFileDiff,
+      fetchGitLog,
+      fetchGitCommitDetail,
+      fetchGitCommitFileDiff,
+      openTurnChangesPanel,
+      setTurnChangesPanelOpen,
+      setTurnChangesPanelMode,
+      setTurnChangesSelectedTurnId,
+      openGitPanel,
+      setGitPanelOpen,
+      setGitPanelMode,
+      requestScrollToMessage,
       loginWithToken,
       logout,
     }),
@@ -3291,6 +3668,22 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       setFilePreviewOpen,
       setFilePreviewMode,
       updateFilePreviewTabMeta,
+      fetchTurnChanges,
+      refreshTurnChanges,
+      fetchTurnFileDiff,
+      fetchGitStatus,
+      fetchGitFileDiff,
+      fetchGitLog,
+      fetchGitCommitDetail,
+      fetchGitCommitFileDiff,
+      openTurnChangesPanel,
+      setTurnChangesPanelOpen,
+      setTurnChangesPanelMode,
+      setTurnChangesSelectedTurnId,
+      openGitPanel,
+      setGitPanelOpen,
+      setGitPanelMode,
+      requestScrollToMessage,
       loginWithToken,
       logout,
     ]

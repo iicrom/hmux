@@ -23,8 +23,10 @@ import {
   IconCheck,
   IconColumns,
   IconCopy,
+  IconFileDiff,
   IconFolder,
   IconGauge,
+  IconGitBranch,
   IconHistory,
   IconHmuxLogo,
   IconNetwork,
@@ -99,6 +101,10 @@ const SessionComposer = memo(
       setDrawerOpen,
       setAgentsModalOpen,
       setSessionCollabModalTabId,
+      openTurnChangesPanel,
+      setTurnChangesPanelOpen,
+      openGitPanel,
+      setGitPanelOpen,
     } = useHubActions();
     const store = useHubStore();
 
@@ -233,6 +239,8 @@ const SessionComposer = memo(
         "- `/history` — 打开当前 Agent 的 ACP 历史会话浏览器 (`session/list` / `session/load`)"
       );
       lines.push("- `/split` — 切换左右双屏并列对比视图");
+      lines.push("- `/changes` — 打开或关闭每轮修改文件变更面板");
+      lines.push("- `/git` — 打开或关闭当前目录 Git 状态与提交历史面板");
       lines.push("- `/logs` — 展开或收起底部 ACP 调试日志抽屉");
       lines.push("- `/agents` — 打开全局 Agents 配置管理");
       lines.push("- `/close` — 关闭当前会话并销毁进程树");
@@ -299,6 +307,28 @@ const SessionComposer = memo(
           setInput("");
           setSendError(null);
           setSplitMode(!store.getState().splitMode);
+          return true;
+        }
+        case "changes": {
+          setInput("");
+          setSendError(null);
+          const s = store.getState();
+          if (s.turnChangesPanelOpen && (s.turnChangesTabId ?? s.activeTabId) === session.tab_id) {
+            setTurnChangesPanelOpen(false);
+          } else {
+            openTurnChangesPanel(session.tab_id);
+          }
+          return true;
+        }
+        case "git": {
+          setInput("");
+          setSendError(null);
+          const s = store.getState();
+          if (s.gitPanelOpen && (s.gitPanelTabId ?? s.activeTabId) === session.tab_id) {
+            setGitPanelOpen(false);
+          } else {
+            openGitPanel(session.tab_id);
+          }
           return true;
         }
         case "logs": {
@@ -869,9 +899,23 @@ export const SessionPane = memo(function SessionPane({
     setApprovalCenterOpen,
     cancelSession,
     closeSession,
+    fetchTurnChanges,
+    fetchGitStatus,
+    openTurnChangesPanel,
+    setTurnChangesPanelOpen,
+    openGitPanel,
+    setGitPanelOpen,
   } = useHubActions();
 
   const session = useHubSelector((s) => (tabId ? s.sessions[tabId] : undefined));
+  const turnChanges = useHubSelector((s) =>
+    tabId ? (s.turnChangesByTab[tabId] ?? null) : null
+  );
+  const gitStatus = useHubSelector((s) => (tabId ? (s.gitStatusByTab[tabId] ?? null) : null));
+  const turnChangesPanelOpen = useHubSelector((s) => s.turnChangesPanelOpen);
+  const turnChangesTabId = useHubSelector((s) => s.turnChangesTabId);
+  const gitPanelOpen = useHubSelector((s) => s.gitPanelOpen);
+  const gitPanelTabId = useHubSelector((s) => s.gitPanelTabId);
   const timeline = useHubSelector((s) =>
     tabId ? (s.timelines[tabId] ?? EMPTY_TIMELINE) : EMPTY_TIMELINE
   );
@@ -931,6 +975,13 @@ export const SessionPane = memo(function SessionPane({
   const closeArmed = useArmedAction(() => {
     if (session) void closeSession(session.tab_id);
   });
+
+  // Hydrate turn changes & git status when session loads or settles back to idle
+  useEffect(() => {
+    if (!session) return;
+    void fetchTurnChanges(session.tab_id);
+    void fetchGitStatus(session.tab_id);
+  }, [session?.tab_id, session?.status, fetchTurnChanges, fetchGitStatus]);
 
   useEffect(() => {
     if (!ctxDetailOpen) return;
@@ -1142,6 +1193,64 @@ export const SessionPane = memo(function SessionPane({
 
           {/* Primary actions */}
           <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                if (
+                  turnChangesPanelOpen &&
+                  (turnChangesTabId ?? activeTabId) === session.tab_id
+                ) {
+                  setTurnChangesPanelOpen(false);
+                } else {
+                  openTurnChangesPanel(session.tab_id);
+                }
+              }}
+              className={`hmux-btn hmux-btn-sm ${
+                turnChangesPanelOpen &&
+                (turnChangesTabId ?? activeTabId) === session.tab_id
+                  ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
+                  : "hmux-btn-secondary"
+              }`}
+              title="查看每轮对话修改的文件内容 (Alt+D)"
+            >
+              <IconFileDiff size={13} />
+              <span className="hidden sm:inline">变更</span>
+              {(turnChanges?.cumulative_files.length ?? 0) > 0 && (
+                <span className="rounded bg-indigo-500/15 px-1 font-mono text-[10px] font-semibold text-indigo-600 dark:text-indigo-300">
+                  {turnChanges!.cumulative_files.length}
+                </span>
+              )}
+            </button>
+
+            {gitStatus?.is_git_repo && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (gitPanelOpen && (gitPanelTabId ?? activeTabId) === session.tab_id) {
+                    setGitPanelOpen(false);
+                  } else {
+                    openGitPanel(session.tab_id);
+                  }
+                }}
+                className={`hmux-btn hmux-btn-sm ${
+                  gitPanelOpen && (gitPanelTabId ?? activeTabId) === session.tab_id
+                    ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
+                    : "hmux-btn-secondary"
+                }`}
+                title={`查看 Git 工作区状态与提交历史 (Alt+I) · 分支: ${gitStatus.branch ?? "HEAD"}`}
+              >
+                <IconGitBranch size={13} className="text-emerald-500" />
+                <span className="hidden max-w-[96px] truncate font-mono text-[11px] md:inline">
+                  {gitStatus.branch ?? "HEAD"}
+                </span>
+                {gitStatus.total_dirty > 0 && (
+                  <span className="rounded bg-amber-500/15 px-1 font-mono text-[10px] font-semibold text-amber-600 dark:text-amber-300">
+                    {gitStatus.total_dirty}
+                  </span>
+                )}
+              </button>
+            )}
+
             {!splitMode && (
               <button
                 type="button"

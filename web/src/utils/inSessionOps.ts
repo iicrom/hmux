@@ -28,6 +28,8 @@ const ALWAYS_LOCAL_SLASH_COMMANDS = new Set([
   "new",
   "history",
   "split",
+  "changes",
+  "git",
   "logs",
   "agents",
   "close",

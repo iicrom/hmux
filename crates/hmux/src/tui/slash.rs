@@ -256,6 +256,8 @@ pub fn build_slash_entries(
                 ("new", "打开新建 ACP 会话弹窗", SlashActionMode::LocalAction),
                 ("history", "打开 ACP 历史会话浏览器", SlashActionMode::LocalAction),
                 ("split", "切换左右/上下双屏并列视图", SlashActionMode::LocalAction),
+                ("changes", "打开/关闭每轮文件变更面板 (Alt+D)", SlashActionMode::LocalAction),
+                ("git", "打开/关闭 Git 状态与提交历史面板 (Alt+I)", SlashActionMode::LocalAction),
                 ("logs", "展开/收起底部 ACP & Stderr 调试日志抽屉", SlashActionMode::LocalAction),
                 ("agents", "打开全局 Agents 配置管理", SlashActionMode::LocalAction),
                 ("quota", "查看全局 Agent 额度总览", SlashActionMode::LocalAction),
@@ -338,10 +340,10 @@ pub fn build_help_markdown(session: &SessionSnapshot) -> String {
             .collect();
         lines.push(format!("- `/mode <id>` — 切换会话模式 (可选: {})", choices.join(", ")));
     }
-    lines.push("- `/collab` · `/clear` · `/stop` · `/new` · `/history` · `/split` · `/logs` · `/agents` · `/approval` · `/close` · `/detach`".to_string());
+    lines.push("- `/collab` · `/changes` · `/git` · `/clear` · `/stop` · `/new` · `/history` · `/split` · `/logs` · `/agents` · `/approval` · `/close` · `/detach`".to_string());
     lines.push(String::new());
     lines.push("**TUI 双态快捷键 (完全避开 tmux `Ctrl+B`):**".to_string());
-    lines.push("- **全局**: `Ctrl+P` 命令面板 · `Alt+N/H/G/S/A/L/B/T` 快捷开关 · `Ctrl+Q` 退出 TUI（后台保活）".to_string());
+    lines.push("- **全局**: `Ctrl+P` 命令面板 · `Alt+N/H/G/S/D/I/A/L/B/T` 快捷开关 · `Ctrl+Q` 退出 TUI（后台保活）".to_string());
     lines.push("- **输入态**: Emacs Readline (`Ctrl+A/E/K/U/W/Y/T`, `Alt+F/B/D`) · `Enter` 发送 · `Shift+Enter` / `Ctrl+J` 换行 · `Esc` 进入导航态".to_string());
     lines.push("- **导航态**: `Tab` 切焦点 · `j/k` 滚屏/移动 · `Space/Enter` 折叠/输入 · `y` 复制 · `m` 切换鼠标捕获 · `q` 退出 TUI".to_string());
     lines.join("\n")

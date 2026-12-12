@@ -11,10 +11,11 @@ pub mod ui;
 use crate::config::AgentQuotaConfig;
 use crate::protocol::{
     AgentQuotaSnapshot, AgentQuotasListResponse, AgentUpsertRequest, ConfigOptionInputValue,
-    ElicitationDecisionRequest, FsBrowseResponse, ListHistoricalSessionsResponse,
+    ElicitationDecisionRequest, FsBrowseResponse, GitCommitDetailResponse, GitDiffDetailResponse,
+    GitDiffScope, GitLogResponse, GitStatusResponse, ListHistoricalSessionsResponse,
     LoadHistoricalSessionRequest, PermissionDecisionRequest, ProjectCheckResponse,
-    ServerRuntimeInfo, SessionRestoreMode, SessionSnapshot, SetConfigOptionRequest, TabStatus,
-    TestAgentQuotaRequest, WsEnvelope,
+    ServerRuntimeInfo, SessionRestoreMode, SessionSnapshot, SessionTurnChangesSummary,
+    SetConfigOptionRequest, TabStatus, TestAgentQuotaRequest, TurnFileDiffResponse, WsEnvelope,
 };
 use crate::tui::client::{AgentInfo, HubApiClient, WsStreamEvent};
 use crate::tui::selection::{HitMap, HitTarget, PaneSelection, ScrollTarget};
@@ -25,10 +26,11 @@ use crate::tui::slash::{
 use crate::tui::state::{
     ActiveModal, ActiveUrlElicitation, AgentModalFocus, AgentsConfigModalState,
     ApprovalCenterState, CommandPaletteState, ConfigSelectModalState, DirPickerFocus,
-    DirectoryPickerState, ElicitationFieldValue, FocusZone, InteractionMode,
-    NewModalFocus, NewModalTab, NewSessionModalState, PaneTarget, QuotaOverviewModalState,
-    SessionCollabModalState, TimelineItem, TuiState,
+    DirectoryPickerState, ElicitationFieldValue, FocusZone, GitPanelState, GitPanelTab,
+    InteractionMode, NewModalFocus, NewModalTab, NewSessionModalState, PaneTarget,
+    QuotaOverviewModalState, SessionCollabModalState, SidePanelKind, TimelineItem, TuiState,
 };
+use crate::turn_changes::CUMULATIVE_TURN_ID;
 use crate::tui::ui::modals::filtered_command_palette_items;
 use crate::tui::ui::{UiRenderOutcome, render_app};
 use agent_client_protocol::v1::schema::{
@@ -112,6 +114,30 @@ enum AsyncEvent {
     },
     AgentQuotaTested(Result<AgentQuotaSnapshot, String>),
     SessionCollabUpdated(Result<SessionSnapshot, String>),
+    TurnChangesLoaded {
+        tab_id: String,
+        result: Result<SessionTurnChangesSummary, String>,
+    },
+    TurnFileDiffLoaded {
+        tab_id: String,
+        result: Result<TurnFileDiffResponse, String>,
+    },
+    GitStatusLoaded {
+        tab_id: String,
+        result: Result<GitStatusResponse, String>,
+    },
+    GitLogLoaded {
+        tab_id: String,
+        result: Result<GitLogResponse, String>,
+    },
+    GitCommitDetailLoaded {
+        tab_id: String,
+        result: Result<GitCommitDetailResponse, String>,
+    },
+    GitFileDiffLoaded {
+        tab_id: String,
+        result: Result<GitDiffDetailResponse, String>,
+    },
     ActionError(String),
 }
 
@@ -274,9 +300,30 @@ pub async fn run_tui(opts: TuiLaunchOptions) -> Result<()> {
                     WsStreamEvent::Envelope(env) => {
                         let tid = env.tab_id.clone();
                         let created = matches!(env.event_type, crate::protocol::WsEventType::SessionCreated);
+                        let status_ev = matches!(env.event_type, crate::protocol::WsEventType::SessionStatus);
+                        let changes_ev = matches!(env.event_type, crate::protocol::WsEventType::TurnChangesUpdated);
                         state.apply_ws_envelope(env, false);
                         if created && !state.hydrated_tabs.contains(&tid) {
-                            spawn_hydrate_tab(&api, &async_tx, tid);
+                            spawn_hydrate_tab(&api, &async_tx, tid.clone());
+                        }
+                        if status_ev
+                            && state
+                                .sessions
+                                .get(&tid)
+                                .is_some_and(|s| s.status == TabStatus::Idle)
+                        {
+                            spawn_fetch_git_status(&api, &async_tx, tid.clone());
+                        }
+                        if changes_ev
+                            && state.side_panel == SidePanelKind::TurnChanges
+                            && state
+                                .turn_changes_panel
+                                .tab_id
+                                .as_deref()
+                                .or(state.active_tab_id.as_deref())
+                                == Some(tid.as_str())
+                        {
+                            spawn_fetch_selected_turn_diff(&mut state, &api, &async_tx);
                         }
                     }
                 }
@@ -321,6 +368,8 @@ fn spawn_hydrate_tab(
     tx: &mpsc::UnboundedSender<AsyncEvent>,
     tab_id: String,
 ) {
+    spawn_fetch_turn_changes(api, tx, tab_id.clone(), false);
+    spawn_fetch_git_status(api, tx, tab_id.clone());
     let api_c = Arc::clone(api);
     let tx_c = tx.clone();
     tokio::spawn(async move {
@@ -750,6 +799,139 @@ fn handle_async_event(
                 }
             }
         },
+        AsyncEvent::TurnChangesLoaded { tab_id, result } => match result {
+            Ok(summary) => {
+                state.turn_changes_by_tab.insert(tab_id.clone(), summary);
+                if state.side_panel == SidePanelKind::TurnChanges
+                    && state
+                        .turn_changes_panel
+                        .tab_id
+                        .as_deref()
+                        .or(state.active_tab_id.as_deref())
+                        == Some(tab_id.as_str())
+                {
+                    spawn_fetch_selected_turn_diff(state, api, tx);
+                }
+            }
+            Err(err) => {
+                if state.side_panel == SidePanelKind::TurnChanges {
+                    state.turn_changes_panel.loading = false;
+                    state.turn_changes_panel.error = Some(err);
+                }
+            }
+        },
+        AsyncEvent::TurnFileDiffLoaded { tab_id, result } => {
+            if state
+                .turn_changes_panel
+                .tab_id
+                .as_deref()
+                .or(state.active_tab_id.as_deref())
+                == Some(tab_id.as_str())
+            {
+                state.turn_changes_panel.loading = false;
+                match result {
+                    Ok(diff) => {
+                        state.turn_changes_panel.error = None;
+                        state.turn_changes_panel.loaded_diff = Some(diff);
+                    }
+                    Err(err) => {
+                        state.turn_changes_panel.error = Some(err);
+                    }
+                }
+            }
+        }
+        AsyncEvent::GitStatusLoaded { tab_id, result } => match result {
+            Ok(status) => {
+                state.git_status_by_tab.insert(tab_id.clone(), status);
+                if state.side_panel == SidePanelKind::GitStatus
+                    && state.git_panel.view_tab == GitPanelTab::WorkingTree
+                    && state
+                        .git_panel
+                        .tab_id
+                        .as_deref()
+                        .or(state.active_tab_id.as_deref())
+                        == Some(tab_id.as_str())
+                {
+                    spawn_fetch_selected_git_diff(state, api, tx);
+                }
+            }
+            Err(err) => {
+                if state.side_panel == SidePanelKind::GitStatus {
+                    state.git_panel.loading = false;
+                    state.git_panel.error = Some(err);
+                }
+            }
+        },
+        AsyncEvent::GitLogLoaded { tab_id, result } => {
+            if state
+                .git_panel
+                .tab_id
+                .as_deref()
+                .or(state.active_tab_id.as_deref())
+                == Some(tab_id.as_str())
+            {
+                match result {
+                    Ok(log) => {
+                        state.git_panel.commits = log.commits;
+                        state.git_panel.commit_idx = state
+                            .git_panel
+                            .commit_idx
+                            .min(state.git_panel.commits.len().saturating_sub(1));
+                        if state.side_panel == SidePanelKind::GitStatus
+                            && state.git_panel.view_tab == GitPanelTab::Commits
+                        {
+                            spawn_fetch_selected_git_commit_detail(state, api, tx);
+                        }
+                    }
+                    Err(err) => {
+                        state.git_panel.error = Some(err);
+                    }
+                }
+            }
+        }
+        AsyncEvent::GitCommitDetailLoaded { tab_id, result } => {
+            if state
+                .git_panel
+                .tab_id
+                .as_deref()
+                .or(state.active_tab_id.as_deref())
+                == Some(tab_id.as_str())
+            {
+                match result {
+                    Ok(detail) => {
+                        state.git_panel.commit_file_idx = state
+                            .git_panel
+                            .commit_file_idx
+                            .min(detail.files.len().saturating_sub(1));
+                        state.git_panel.commit_detail = Some(detail);
+                        spawn_fetch_selected_git_diff(state, api, tx);
+                    }
+                    Err(err) => {
+                        state.git_panel.error = Some(err);
+                    }
+                }
+            }
+        }
+        AsyncEvent::GitFileDiffLoaded { tab_id, result } => {
+            if state
+                .git_panel
+                .tab_id
+                .as_deref()
+                .or(state.active_tab_id.as_deref())
+                == Some(tab_id.as_str())
+            {
+                state.git_panel.loading = false;
+                match result {
+                    Ok(diff) => {
+                        state.git_panel.error = None;
+                        state.git_panel.loaded_diff = Some(diff);
+                    }
+                    Err(err) => {
+                        state.git_panel.error = Some(err);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1010,6 +1192,16 @@ fn handle_key_event(
                 state.split_mode = !state.split_mode;
                 return;
             }
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                let target_tab = state.active_tab_id.clone();
+                toggle_turn_changes_panel(state, api, tx, target_tab);
+                return;
+            }
+            KeyCode::Char('i') | KeyCode::Char('I') => {
+                let target_tab = state.active_tab_id.clone();
+                toggle_git_status_panel(state, api, tx, target_tab);
+                return;
+            }
             KeyCode::Char('a') | KeyCode::Char('A') => {
                 state.modal = ActiveModal::ApprovalCenter(ApprovalCenterState::default());
                 return;
@@ -1037,6 +1229,12 @@ fn handle_key_event(
     // 4. Active Modal Keyboard Handling
     if !matches!(state.modal, ActiveModal::None) {
         handle_modal_key(key, state, api, tx);
+        return;
+    }
+
+    // 4.5. Focused SidePanel Keyboard Handling (Turn Changes / Git Status)
+    if state.side_panel != SidePanelKind::None && state.focus == FocusZone::SidePanel {
+        handle_side_panel_key(key, state, api, tx);
         return;
     }
 
@@ -1486,8 +1684,11 @@ fn cycle_focus(state: &mut TuiState, forward: bool) {
         zones.push(FocusZone::Sidebar);
     }
     zones.push(FocusZone::PrimaryPane);
-    if state.split_mode {
+    if state.split_mode && state.side_panel == SidePanelKind::None {
         zones.push(FocusZone::SecondaryPane);
+    }
+    if state.side_panel != SidePanelKind::None {
+        zones.push(FocusZone::SidePanel);
     }
     if state.drawer_open {
         zones.push(FocusZone::LogDrawer);
@@ -1523,6 +1724,31 @@ fn scroll_focused_zone(state: &mut TuiState, delta: isize) {
                 state.log_scroll_offset = next_off.max(0) as usize;
             }
         }
+        FocusZone::SidePanel => {
+            if state.side_panel == SidePanelKind::TurnChanges {
+                if delta < 0 {
+                    state.turn_changes_panel.diff_scroll = state
+                        .turn_changes_panel
+                        .diff_scroll
+                        .saturating_sub(delta.unsigned_abs());
+                } else {
+                    state.turn_changes_panel.diff_scroll = state
+                        .turn_changes_panel
+                        .diff_scroll
+                        .saturating_add(delta as usize);
+                }
+            } else if state.side_panel == SidePanelKind::GitStatus {
+                if delta < 0 {
+                    state.git_panel.diff_scroll = state
+                        .git_panel
+                        .diff_scroll
+                        .saturating_sub(delta.unsigned_abs());
+                } else {
+                    state.git_panel.diff_scroll =
+                        state.git_panel.diff_scroll.saturating_add(delta as usize);
+                }
+            }
+        }
         FocusZone::PrimaryPane | FocusZone::SecondaryPane => {
             let pane = state.focused_pane_target();
             let ps = state.pane_state_mut(pane);
@@ -1553,6 +1779,13 @@ fn jump_focused_zone(state: &mut TuiState, top: bool) {
                 state.log_selected_idx = 0;
             } else {
                 state.log_auto_scroll = true;
+            }
+        }
+        FocusZone::SidePanel => {
+            if state.side_panel == SidePanelKind::TurnChanges {
+                state.turn_changes_panel.diff_scroll = if top { 0 } else { usize::MAX / 2 };
+            } else if state.side_panel == SidePanelKind::GitStatus {
+                state.git_panel.diff_scroll = if top { 0 } else { usize::MAX / 2 };
             }
         }
         FocusZone::PrimaryPane | FocusZone::SecondaryPane => {
@@ -3813,6 +4046,12 @@ fn execute_palette_item(
             &state.agents,
             None,
         ));
+    } else if id == "toggle-turn-changes" {
+        let target_tab = state.active_tab_id.clone();
+        toggle_turn_changes_panel(state, api, tx, target_tab);
+    } else if id == "toggle-git-status" {
+        let target_tab = state.active_tab_id.clone();
+        toggle_git_status_panel(state, api, tx, target_tab);
     } else if id == "toggle-split" {
         state.split_mode = !state.split_mode;
     } else if id == "swap-panes" {
@@ -3943,6 +4182,18 @@ fn submit_prompt_or_local_slash(
                 "split" => {
                     state.pane_state_mut(pane).composer.clear();
                     state.split_mode = !state.split_mode;
+                    return;
+                }
+                "changes" => {
+                    state.pane_state_mut(pane).composer.clear();
+                    let tid = Some(tab_id.to_string());
+                    toggle_turn_changes_panel(state, api, tx, tid);
+                    return;
+                }
+                "git" => {
+                    state.pane_state_mut(pane).composer.clear();
+                    let tid = Some(tab_id.to_string());
+                    toggle_git_status_panel(state, api, tx, tid);
                     return;
                 }
                 "logs" => {
@@ -4257,6 +4508,506 @@ fn submit_prompt_or_local_slash(
     });
 }
 
+fn spawn_fetch_turn_changes(
+    api: &Arc<HubApiClient>,
+    tx: &mpsc::UnboundedSender<AsyncEvent>,
+    tab_id: String,
+    refresh: bool,
+) {
+    let api_c = Arc::clone(api);
+    let tx_c = tx.clone();
+    tokio::spawn(async move {
+        let res = if refresh {
+            api_c.refresh_turn_changes(&tab_id).await
+        } else {
+            api_c.fetch_turn_changes(&tab_id).await
+        }
+        .map_err(|e| e.to_string());
+        let _ = tx_c.send(AsyncEvent::TurnChangesLoaded {
+            tab_id,
+            result: res,
+        });
+    });
+}
+
+fn spawn_fetch_git_status(
+    api: &Arc<HubApiClient>,
+    tx: &mpsc::UnboundedSender<AsyncEvent>,
+    tab_id: String,
+) {
+    let api_c = Arc::clone(api);
+    let tx_c = tx.clone();
+    tokio::spawn(async move {
+        let res = api_c.fetch_git_status(&tab_id).await.map_err(|e| e.to_string());
+        let _ = tx_c.send(AsyncEvent::GitStatusLoaded {
+            tab_id,
+            result: res,
+        });
+    });
+}
+
+fn spawn_fetch_git_log(
+    api: &Arc<HubApiClient>,
+    tx: &mpsc::UnboundedSender<AsyncEvent>,
+    tab_id: String,
+) {
+    let api_c = Arc::clone(api);
+    let tx_c = tx.clone();
+    tokio::spawn(async move {
+        let res = api_c.fetch_git_log(&tab_id, 40).await.map_err(|e| e.to_string());
+        let _ = tx_c.send(AsyncEvent::GitLogLoaded {
+            tab_id,
+            result: res,
+        });
+    });
+}
+
+fn spawn_fetch_selected_turn_diff(
+    state: &mut TuiState,
+    api: &Arc<HubApiClient>,
+    tx: &mpsc::UnboundedSender<AsyncEvent>,
+) {
+    let Some(tab_id) = state
+        .turn_changes_panel
+        .tab_id
+        .clone()
+        .or_else(|| state.active_tab_id.clone())
+    else {
+        return;
+    };
+    let Some(summary) = state.turn_changes_by_tab.get(&tab_id) else {
+        return;
+    };
+    let total_choices = summary.turns.len() + 1;
+    let clamped_turn_idx = state
+        .turn_changes_panel
+        .turn_idx
+        .min(total_choices.saturating_sub(1));
+    state.turn_changes_panel.turn_idx = clamped_turn_idx;
+
+    let (turn_id, files) = if clamped_turn_idx == 0 {
+        (CUMULATIVE_TURN_ID.to_string(), &summary.cumulative_files)
+    } else {
+        let rev_pos = summary.turns.len().saturating_sub(clamped_turn_idx);
+        let t = &summary.turns[rev_pos];
+        (t.turn_id.clone(), &t.files)
+    };
+    if files.is_empty() {
+        state.turn_changes_panel.loading = false;
+        state.turn_changes_panel.error = None;
+        state.turn_changes_panel.loaded_diff = None;
+        return;
+    }
+    let fidx = state
+        .turn_changes_panel
+        .file_idx
+        .min(files.len().saturating_sub(1));
+    state.turn_changes_panel.file_idx = fidx;
+    let path = files[fidx].path.clone();
+
+    state.turn_changes_panel.loading = true;
+    state.turn_changes_panel.error = None;
+    let api_c = Arc::clone(api);
+    let tx_c = tx.clone();
+    tokio::spawn(async move {
+        let res = api_c
+            .fetch_turn_file_diff(&tab_id, &turn_id, &path)
+            .await
+            .map_err(|e| e.to_string());
+        let _ = tx_c.send(AsyncEvent::TurnFileDiffLoaded {
+            tab_id,
+            result: res,
+        });
+    });
+}
+
+fn spawn_fetch_selected_git_commit_detail(
+    state: &mut TuiState,
+    api: &Arc<HubApiClient>,
+    tx: &mpsc::UnboundedSender<AsyncEvent>,
+) {
+    let Some(tab_id) = state
+        .git_panel
+        .tab_id
+        .clone()
+        .or_else(|| state.active_tab_id.clone())
+    else {
+        return;
+    };
+    if state.git_panel.commits.is_empty() {
+        state.git_panel.commit_detail = None;
+        state.git_panel.loaded_diff = None;
+        return;
+    }
+    let cidx = state
+        .git_panel
+        .commit_idx
+        .min(state.git_panel.commits.len().saturating_sub(1));
+    state.git_panel.commit_idx = cidx;
+    let oid = state.git_panel.commits[cidx].oid.clone();
+    state.git_panel.loading = true;
+    let api_c = Arc::clone(api);
+    let tx_c = tx.clone();
+    tokio::spawn(async move {
+        let res = api_c
+            .fetch_git_commit_detail(&tab_id, &oid)
+            .await
+            .map_err(|e| e.to_string());
+        let _ = tx_c.send(AsyncEvent::GitCommitDetailLoaded {
+            tab_id,
+            result: res,
+        });
+    });
+}
+
+fn spawn_fetch_selected_git_diff(
+    state: &mut TuiState,
+    api: &Arc<HubApiClient>,
+    tx: &mpsc::UnboundedSender<AsyncEvent>,
+) {
+    let Some(tab_id) = state
+        .git_panel
+        .tab_id
+        .clone()
+        .or_else(|| state.active_tab_id.clone())
+    else {
+        return;
+    };
+
+    match state.git_panel.view_tab {
+        GitPanelTab::WorkingTree => {
+            let Some(status) = state.git_status_by_tab.get(&tab_id) else {
+                return;
+            };
+            let files = GitPanelState::flattened_status_files(status);
+            if files.is_empty() {
+                state.git_panel.loading = false;
+                state.git_panel.error = None;
+                state.git_panel.loaded_diff = None;
+                return;
+            }
+            let fidx = state.git_panel.file_idx.min(files.len().saturating_sub(1));
+            state.git_panel.file_idx = fidx;
+            let path = files[fidx].path.clone();
+            let scope: GitDiffScope = files[fidx].scope;
+            state.git_panel.loading = true;
+            state.git_panel.error = None;
+            let api_c = Arc::clone(api);
+            let tx_c = tx.clone();
+            tokio::spawn(async move {
+                let res = api_c
+                    .fetch_git_file_diff(&tab_id, &path, scope)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx_c.send(AsyncEvent::GitFileDiffLoaded {
+                    tab_id,
+                    result: res,
+                });
+            });
+        }
+        GitPanelTab::Commits => {
+            let Some(detail) = state.git_panel.commit_detail.as_ref() else {
+                return;
+            };
+            if detail.files.is_empty() {
+                state.git_panel.loading = false;
+                state.git_panel.error = None;
+                state.git_panel.loaded_diff = None;
+                return;
+            }
+            let fidx = state
+                .git_panel
+                .commit_file_idx
+                .min(detail.files.len().saturating_sub(1));
+            state.git_panel.commit_file_idx = fidx;
+            let oid = detail.commit.oid.clone();
+            let path = detail.files[fidx].path.clone();
+            state.git_panel.loading = true;
+            state.git_panel.error = None;
+            let api_c = Arc::clone(api);
+            let tx_c = tx.clone();
+            tokio::spawn(async move {
+                let res = api_c
+                    .fetch_git_commit_file_diff(&tab_id, &oid, &path)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx_c.send(AsyncEvent::GitFileDiffLoaded {
+                    tab_id,
+                    result: res,
+                });
+            });
+        }
+    }
+}
+
+fn toggle_turn_changes_panel(
+    state: &mut TuiState,
+    api: &Arc<HubApiClient>,
+    tx: &mpsc::UnboundedSender<AsyncEvent>,
+    target_tab: Option<String>,
+) {
+    if state.side_panel == SidePanelKind::TurnChanges {
+        state.side_panel = SidePanelKind::None;
+        if state.focus == FocusZone::SidePanel {
+            state.focus = FocusZone::PrimaryPane;
+        }
+        return;
+    }
+    let Some(tid) = target_tab.or_else(|| state.active_tab_id.clone()) else {
+        state.set_toast("请先打开或选择一个会话");
+        return;
+    };
+    state.side_panel = SidePanelKind::TurnChanges;
+    state.focus = FocusZone::SidePanel;
+    state.mode = InteractionMode::Normal;
+    if state.turn_changes_panel.tab_id.as_deref() != Some(tid.as_str()) {
+        state.turn_changes_panel.tab_id = Some(tid.clone());
+        state.turn_changes_panel.turn_idx = 1; // prefer newest turn when available
+        state.turn_changes_panel.file_idx = 0;
+        state.turn_changes_panel.diff_scroll = 0;
+        state.turn_changes_panel.loaded_diff = None;
+    }
+    spawn_fetch_turn_changes(api, tx, tid, false);
+    spawn_fetch_selected_turn_diff(state, api, tx);
+}
+
+fn toggle_git_status_panel(
+    state: &mut TuiState,
+    api: &Arc<HubApiClient>,
+    tx: &mpsc::UnboundedSender<AsyncEvent>,
+    target_tab: Option<String>,
+) {
+    if state.side_panel == SidePanelKind::GitStatus {
+        state.side_panel = SidePanelKind::None;
+        if state.focus == FocusZone::SidePanel {
+            state.focus = FocusZone::PrimaryPane;
+        }
+        return;
+    }
+    let Some(tid) = target_tab.or_else(|| state.active_tab_id.clone()) else {
+        state.set_toast("请先打开或选择一个会话");
+        return;
+    };
+    state.side_panel = SidePanelKind::GitStatus;
+    state.focus = FocusZone::SidePanel;
+    state.mode = InteractionMode::Normal;
+    if state.git_panel.tab_id.as_deref() != Some(tid.as_str()) {
+        state.git_panel.tab_id = Some(tid.clone());
+        state.git_panel.file_idx = 0;
+        state.git_panel.commit_idx = 0;
+        state.git_panel.commit_file_idx = 0;
+        state.git_panel.diff_scroll = 0;
+        state.git_panel.loaded_diff = None;
+    }
+    spawn_fetch_git_status(api, tx, tid.clone());
+    spawn_fetch_git_log(api, tx, tid);
+}
+
+fn handle_side_panel_key(
+    key: KeyEvent,
+    state: &mut TuiState,
+    api: &Arc<HubApiClient>,
+    tx: &mpsc::UnboundedSender<AsyncEvent>,
+) {
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            state.side_panel = SidePanelKind::None;
+            state.focus = FocusZone::PrimaryPane;
+        }
+        KeyCode::Char('i') => {
+            // Return to composer input while keeping side panel docked on wide screens
+            state.focus = FocusZone::PrimaryPane;
+            state.mode = InteractionMode::Input;
+        }
+        KeyCode::BackTab => {
+            cycle_focus(state, false);
+        }
+        KeyCode::Char('v') | KeyCode::Char('V') => match state.side_panel {
+            SidePanelKind::TurnChanges => {
+                state.turn_changes_panel.show_snapshot = !state.turn_changes_panel.show_snapshot;
+                state.turn_changes_panel.diff_scroll = 0;
+            }
+            SidePanelKind::GitStatus => {
+                state.git_panel.show_full_text = !state.git_panel.show_full_text;
+                state.git_panel.diff_scroll = 0;
+            }
+            SidePanelKind::None => {}
+        },
+        KeyCode::Char('r') | KeyCode::Char('R') => match state.side_panel {
+            SidePanelKind::TurnChanges => {
+                if let Some(tid) = state
+                    .turn_changes_panel
+                    .tab_id
+                    .clone()
+                    .or_else(|| state.active_tab_id.clone())
+                {
+                    spawn_fetch_turn_changes(api, tx, tid, true);
+                    state.set_toast("正在刷新本轮文件变更…");
+                }
+            }
+            SidePanelKind::GitStatus => {
+                if let Some(tid) = state
+                    .git_panel
+                    .tab_id
+                    .clone()
+                    .or_else(|| state.active_tab_id.clone())
+                {
+                    spawn_fetch_git_status(api, tx, tid.clone());
+                    spawn_fetch_git_log(api, tx, tid);
+                    state.set_toast("正在刷新 Git 状态…");
+                }
+            }
+            SidePanelKind::None => {}
+        },
+        KeyCode::Char('j') => scroll_focused_zone(state, 3),
+        KeyCode::Char('k') => scroll_focused_zone(state, -3),
+        KeyCode::PageDown => scroll_focused_zone(state, 15),
+        KeyCode::PageUp => scroll_focused_zone(state, -15),
+        KeyCode::Char('g') => jump_focused_zone(state, true),
+        KeyCode::Char('G') => jump_focused_zone(state, false),
+        KeyCode::Tab => match state.side_panel {
+            SidePanelKind::GitStatus => {
+                state.git_panel.view_tab = match state.git_panel.view_tab {
+                    GitPanelTab::WorkingTree => GitPanelTab::Commits,
+                    GitPanelTab::Commits => GitPanelTab::WorkingTree,
+                };
+                state.git_panel.diff_scroll = 0;
+                state.git_panel.loaded_diff = None;
+                if state.git_panel.view_tab == GitPanelTab::Commits {
+                    if state.git_panel.commits.is_empty() {
+                        if let Some(tid) = state
+                            .git_panel
+                            .tab_id
+                            .clone()
+                            .or_else(|| state.active_tab_id.clone())
+                        {
+                            spawn_fetch_git_log(api, tx, tid);
+                        }
+                    } else {
+                        spawn_fetch_selected_git_commit_detail(state, api, tx);
+                    }
+                } else {
+                    spawn_fetch_selected_git_diff(state, api, tx);
+                }
+            }
+            SidePanelKind::TurnChanges => {
+                cycle_focus(state, true);
+            }
+            SidePanelKind::None => {}
+        },
+        KeyCode::Char('[') | KeyCode::Left => match state.side_panel {
+            SidePanelKind::TurnChanges => {
+                let max_idx = state
+                    .turn_changes_panel
+                    .tab_id
+                    .as_deref()
+                    .or(state.active_tab_id.as_deref())
+                    .and_then(|id| state.turn_changes_by_tab.get(id))
+                    .map(|s| s.turns.len())
+                    .unwrap_or(0);
+                if max_idx > 0 {
+                    state.turn_changes_panel.turn_idx = if state.turn_changes_panel.turn_idx == 0 {
+                        max_idx
+                    } else {
+                        state.turn_changes_panel.turn_idx - 1
+                    };
+                    state.turn_changes_panel.file_idx = 0;
+                    state.turn_changes_panel.diff_scroll = 0;
+                    spawn_fetch_selected_turn_diff(state, api, tx);
+                }
+            }
+            SidePanelKind::GitStatus => {
+                if state.git_panel.view_tab == GitPanelTab::Commits
+                    && !state.git_panel.commits.is_empty()
+                {
+                    let len = state.git_panel.commits.len();
+                    state.git_panel.commit_idx = (state.git_panel.commit_idx + len - 1) % len;
+                    state.git_panel.commit_file_idx = 0;
+                    state.git_panel.diff_scroll = 0;
+                    spawn_fetch_selected_git_commit_detail(state, api, tx);
+                }
+            }
+            SidePanelKind::None => {}
+        },
+        KeyCode::Char(']') | KeyCode::Right => match state.side_panel {
+            SidePanelKind::TurnChanges => {
+                let max_idx = state
+                    .turn_changes_panel
+                    .tab_id
+                    .as_deref()
+                    .or(state.active_tab_id.as_deref())
+                    .and_then(|id| state.turn_changes_by_tab.get(id))
+                    .map(|s| s.turns.len())
+                    .unwrap_or(0);
+                if max_idx > 0 {
+                    state.turn_changes_panel.turn_idx =
+                        (state.turn_changes_panel.turn_idx + 1) % (max_idx + 1);
+                    state.turn_changes_panel.file_idx = 0;
+                    state.turn_changes_panel.diff_scroll = 0;
+                    spawn_fetch_selected_turn_diff(state, api, tx);
+                }
+            }
+            SidePanelKind::GitStatus => {
+                if state.git_panel.view_tab == GitPanelTab::Commits
+                    && !state.git_panel.commits.is_empty()
+                {
+                    let len = state.git_panel.commits.len();
+                    state.git_panel.commit_idx = (state.git_panel.commit_idx + 1) % len;
+                    state.git_panel.commit_file_idx = 0;
+                    state.git_panel.diff_scroll = 0;
+                    spawn_fetch_selected_git_commit_detail(state, api, tx);
+                }
+            }
+            SidePanelKind::None => {}
+        },
+        KeyCode::Up => match state.side_panel {
+            SidePanelKind::TurnChanges => {
+                state.turn_changes_panel.file_idx =
+                    state.turn_changes_panel.file_idx.saturating_sub(1);
+                state.turn_changes_panel.diff_scroll = 0;
+                spawn_fetch_selected_turn_diff(state, api, tx);
+            }
+            SidePanelKind::GitStatus => {
+                match state.git_panel.view_tab {
+                    GitPanelTab::WorkingTree => {
+                        state.git_panel.file_idx = state.git_panel.file_idx.saturating_sub(1);
+                    }
+                    GitPanelTab::Commits => {
+                        state.git_panel.commit_file_idx =
+                            state.git_panel.commit_file_idx.saturating_sub(1);
+                    }
+                }
+                state.git_panel.diff_scroll = 0;
+                spawn_fetch_selected_git_diff(state, api, tx);
+            }
+            SidePanelKind::None => {}
+        },
+        KeyCode::Down => match state.side_panel {
+            SidePanelKind::TurnChanges => {
+                state.turn_changes_panel.file_idx =
+                    state.turn_changes_panel.file_idx.saturating_add(1);
+                state.turn_changes_panel.diff_scroll = 0;
+                spawn_fetch_selected_turn_diff(state, api, tx);
+            }
+            SidePanelKind::GitStatus => {
+                match state.git_panel.view_tab {
+                    GitPanelTab::WorkingTree => {
+                        state.git_panel.file_idx = state.git_panel.file_idx.saturating_add(1);
+                    }
+                    GitPanelTab::Commits => {
+                        state.git_panel.commit_file_idx =
+                            state.git_panel.commit_file_idx.saturating_add(1);
+                    }
+                }
+                state.git_panel.diff_scroll = 0;
+                spawn_fetch_selected_git_diff(state, api, tx);
+            }
+            SidePanelKind::None => {}
+        },
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4443,5 +5194,27 @@ mod tests {
             .unwrap();
         let narrow_str = buffer_to_text(term_narrow.backend().buffer());
         assert!(narrow_str.contains("全局命令面板"));
+
+        // Render TurnChanges & GitStatus side panels at both wide (docked) and narrow (modal) sizes
+        state.modal = ActiveModal::None;
+        state.drawer_open = false;
+        state.side_panel = SidePanelKind::TurnChanges;
+        state.focus = FocusZone::SidePanel;
+        let mut term_tc_wide = Terminal::new(TestBackend::new(150, 40)).unwrap();
+        term_tc_wide
+            .draw(|f| {
+                render_app(f, &state, &mut hits, None);
+            })
+            .unwrap();
+        assert!(buffer_to_text(term_tc_wide.backend().buffer()).contains("每轮文件变更"));
+
+        state.side_panel = SidePanelKind::GitStatus;
+        let mut term_git_narrow = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term_git_narrow
+            .draw(|f| {
+                render_app(f, &state, &mut hits, None);
+            })
+            .unwrap();
+        assert!(buffer_to_text(term_git_narrow.backend().buffer()).contains("Git 状态"));
     }
 }

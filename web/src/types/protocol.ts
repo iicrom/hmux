@@ -443,6 +443,7 @@ export type WsEventType =
   | "approvals_synced"
   | "agent_stderr"
   | "agent_quota_updated"
+  | "turn_changes_updated"
   | "session_closed";
 
 export interface WsEnvelope<T = unknown> {
@@ -775,4 +776,148 @@ export interface DebugLogEntry {
   timestamp: number;
   summary: string;
   raw: unknown;
+}
+
+export type ChangeSource = "git_snapshot" | "acp_tool_call";
+
+export type FileChangeStatus =
+  | "added"
+  | "modified"
+  | "deleted"
+  | "renamed"
+  | "untracked"
+  | "conflicted";
+
+export type TurnChangeStatus = "running" | "completed" | "cancelled" | "error";
+
+export interface TurnFileChangeSummary {
+  path: string;
+  old_path?: string | null;
+  status: FileChangeStatus;
+  additions: number;
+  deletions: number;
+  is_binary?: boolean;
+  truncated?: boolean;
+  has_snapshot?: boolean;
+  source: ChangeSource;
+}
+
+export interface TurnChangeRecord {
+  turn_id: string;
+  turn_index: number;
+  prompt_preview: string;
+  user_message_id?: string | null;
+  status: TurnChangeStatus;
+  source: ChangeSource;
+  started_at: number;
+  ended_at?: number | null;
+  files: TurnFileChangeSummary[];
+  total_additions: number;
+  total_deletions: number;
+}
+
+export interface SessionTurnChangesSummary {
+  tab_id: string;
+  is_git_repo: boolean;
+  tracking_mode: ChangeSource;
+  turns: TurnChangeRecord[];
+  cumulative_files: TurnFileChangeSummary[];
+  cumulative_additions: number;
+  cumulative_deletions: number;
+  updated_at: number;
+}
+
+export interface TurnFileDiffResponse {
+  turn_id: string;
+  path: string;
+  old_path?: string | null;
+  status: FileChangeStatus;
+  additions: number;
+  deletions: number;
+  is_binary?: boolean;
+  truncated?: boolean;
+  language?: string | null;
+  unified_diff: string;
+  snapshot_text?: string | null;
+  snapshot_truncated?: boolean;
+  source: ChangeSource;
+}
+
+export type GitDiffScope = "staged" | "unstaged" | "untracked" | "conflicted";
+
+export interface GitStatusFile {
+  path: string;
+  old_path?: string | null;
+  status: FileChangeStatus;
+  scope: GitDiffScope;
+  index_status: string;
+  worktree_status: string;
+}
+
+export interface GitStatusResponse {
+  is_git_repo: boolean;
+  repo_root?: string | null;
+  branch?: string | null;
+  detached?: boolean;
+  head_oid?: string | null;
+  head_short_oid?: string | null;
+  head_subject?: string | null;
+  upstream?: string | null;
+  ahead: number;
+  behind: number;
+  staged: GitStatusFile[];
+  unstaged: GitStatusFile[];
+  untracked: GitStatusFile[];
+  conflicted: GitStatusFile[];
+  total_dirty: number;
+  checked_at: number;
+}
+
+export interface GitDiffDetailResponse {
+  path: string;
+  old_path?: string | null;
+  status: FileChangeStatus;
+  additions: number;
+  deletions: number;
+  is_binary?: boolean;
+  truncated?: boolean;
+  language?: string | null;
+  unified_diff: string;
+  full_text?: string | null;
+  full_text_truncated?: boolean;
+}
+
+export interface GitCommitSummary {
+  oid: string;
+  short_oid: string;
+  subject: string;
+  author_name: string;
+  author_email: string;
+  timestamp: number;
+  relative_time: string;
+  files_changed: number;
+  insertions: number;
+  deletions: number;
+}
+
+export interface GitLogResponse {
+  is_git_repo: boolean;
+  commits: GitCommitSummary[];
+}
+
+export interface GitCommitFileSummary {
+  path: string;
+  old_path?: string | null;
+  status: FileChangeStatus;
+  additions: number;
+  deletions: number;
+  is_binary?: boolean;
+}
+
+export interface GitCommitDetailResponse {
+  commit: GitCommitSummary;
+  body: string;
+  files: GitCommitFileSummary[];
+  total_additions: number;
+  total_deletions: number;
 }

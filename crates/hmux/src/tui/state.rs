@@ -3,9 +3,11 @@ use crate::config::{
     tui_state_path,
 };
 use crate::protocol::{
-    AgentSessionCapabilities, FsBrowseResponse, HistoricalSessionItem, ProjectCheckResponse,
-    SessionCost, SessionModesSnapshot, SessionOrigin, SessionRestoreMode, SessionSnapshot,
-    SubAgentSummary, TabStatus, TokenUsageBreakdown, WsEnvelope, WsEventType, now_millis,
+    AgentSessionCapabilities, FsBrowseResponse, GitCommitDetailResponse, GitCommitSummary,
+    GitDiffDetailResponse, GitStatusFile, GitStatusResponse, HistoricalSessionItem,
+    ProjectCheckResponse, SessionCost, SessionModesSnapshot, SessionOrigin, SessionRestoreMode,
+    SessionSnapshot, SessionTurnChangesSummary, SubAgentSummary, TabStatus, TokenUsageBreakdown,
+    TurnFileDiffResponse, WsEnvelope, WsEventType, now_millis,
 };
 use crate::tui::client::AgentInfo;
 use crate::tui::readline::TextBuffer;
@@ -37,6 +39,62 @@ pub enum FocusZone {
     PrimaryPane,
     SecondaryPane,
     LogDrawer,
+    SidePanel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidePanelKind {
+    None,
+    TurnChanges,
+    GitStatus,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TurnChangesPanelState {
+    pub tab_id: Option<String>,
+    /// 0 = cumulative, 1..=turns.len() = turns in newest-first order
+    pub turn_idx: usize,
+    pub file_idx: usize,
+    pub diff_scroll: usize,
+    pub show_snapshot: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub loaded_diff: Option<TurnFileDiffResponse>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GitPanelTab {
+    #[default]
+    WorkingTree,
+    Commits,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GitPanelState {
+    pub tab_id: Option<String>,
+    pub view_tab: GitPanelTab,
+    pub file_idx: usize,
+    pub commit_idx: usize,
+    pub commit_file_idx: usize,
+    pub commits: Vec<GitCommitSummary>,
+    pub commit_detail: Option<GitCommitDetailResponse>,
+    pub diff_scroll: usize,
+    pub show_full_text: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub loaded_diff: Option<GitDiffDetailResponse>,
+}
+
+impl GitPanelState {
+    pub fn flattened_status_files<'a>(status: &'a GitStatusResponse) -> Vec<&'a GitStatusFile> {
+        status
+            .conflicted
+            .iter()
+            .chain(status.staged.iter())
+            .chain(status.unstaged.iter())
+            .chain(status.untracked.iter())
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1373,6 +1431,11 @@ pub struct TuiState {
     pub pending_elicitations: HashMap<String, Vec<ElicitationRequestPayload>>,
     pub active_url_elicitations: HashMap<String, Vec<ActiveUrlElicitation>>,
     pub logs: HashMap<String, Vec<DebugLogEntry>>,
+    pub turn_changes_by_tab: HashMap<String, SessionTurnChangesSummary>,
+    pub git_status_by_tab: HashMap<String, GitStatusResponse>,
+    pub side_panel: SidePanelKind,
+    pub turn_changes_panel: TurnChangesPanelState,
+    pub git_panel: GitPanelState,
     pub hydrated_tabs: HashSet<String>,
     pub modal: ActiveModal,
     pub toast: Option<(String, u64)>,
@@ -1444,6 +1507,11 @@ impl TuiState {
             pending_elicitations: HashMap::new(),
             active_url_elicitations: HashMap::new(),
             logs: HashMap::new(),
+            turn_changes_by_tab: HashMap::new(),
+            git_status_by_tab: HashMap::new(),
+            side_panel: SidePanelKind::None,
+            turn_changes_panel: TurnChangesPanelState::default(),
+            git_panel: GitPanelState::default(),
             hydrated_tabs: HashSet::new(),
             modal: ActiveModal::None,
             toast: None,
@@ -2534,6 +2602,14 @@ impl TuiState {
                     serde_json::from_value::<crate::protocol::AgentQuotaSnapshot>(envelope.payload)
                 {
                     self.quotas_by_agent.insert(snap.agent_id.clone(), snap);
+                }
+            }
+            WsEventType::TurnChangesUpdated => {
+                if let Ok(summary) =
+                    serde_json::from_value::<SessionTurnChangesSummary>(envelope.payload)
+                {
+                    self.turn_changes_by_tab
+                        .insert(summary.tab_id.clone(), summary);
                 }
             }
         }
