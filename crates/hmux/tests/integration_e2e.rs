@@ -1313,7 +1313,9 @@ async fn phase4_collaboration_mcp_relay_and_anti_recursion() {
         .unwrap();
     relay_in.flush().await.unwrap();
     drop(relay_in);
-    let _init_line = relay_out.next_line().await.unwrap().unwrap();
+    let init_line = relay_out.next_line().await.unwrap().unwrap();
+    let init_val: Value = serde_json::from_str(&init_line).unwrap();
+    assert!(init_val["result"].get("instructions").is_none());
     let tools_line = relay_out.next_line().await.unwrap().unwrap();
     let tools_val: Value = serde_json::from_str(&tools_line).unwrap();
     assert_eq!(tools_val["result"]["tools"], json!([]));
@@ -3474,7 +3476,13 @@ async fn async_sub_agents_parallel_wait_lru_idle_eviction_and_mcp_cancel_propaga
         .await
         .unwrap();
     relay_in.flush().await.unwrap();
-    let _ = relay_out.next_line().await.unwrap().unwrap();
+    let init_line = relay_out.next_line().await.unwrap().unwrap();
+    let init_val: Value = serde_json::from_str(&init_line).unwrap();
+    let instructions = init_val["result"]["instructions"]
+        .as_str()
+        .expect("mcp-relay initialize should include instructions when below depth limit");
+    assert!(instructions.contains("list_agents"));
+    assert!(instructions.contains("wait_sub_agents"));
 
     // Wait until a `worker` child enters `running`
     let run_deadline = tokio::time::Instant::now() + Duration::from_secs(5);

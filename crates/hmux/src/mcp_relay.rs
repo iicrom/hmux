@@ -59,6 +59,50 @@ struct JsonRpcIncoming {
     params: Value,
 }
 
+pub fn build_server_instructions(env: &RelayEnv) -> Option<String> {
+    // Layer 1 defense: if depth >= max_depth, omit instructions so child has zero context pollution.
+    if env.depth_limit_reached() {
+        return None;
+    }
+
+    Some(format!(
+        "hmux provides sub-agent collaboration tools for this session (delegation depth {}/{}).\n\
+         Workflow guidelines:\n\
+         - Call `list_agents` first if you do not yet know the allowed `agent_id`s, active permission ceiling (`read-only` vs `read-write`), model policy (`default_model` / `allowed_models`), or current quota (`include_quota: true`).\n\
+         - Use `delegate_task` for a single sequential task whose result you need before continuing. For multiple independent tasks, fan out with `start_sub_agent`, block with `wait_sub_agents` (never poll `get_sub_agent` in a loop), and read full outputs with `get_sub_agent`.\n\
+         - Sub-agents do not share your conversation history: make each `prompt` self-contained (relevant files, goals, constraints) and set a concise `title`. Pass `sub_session_id` to continue an idle sub-agent's context.\n\
+         - Use `mode: \"read-only\"` for research, analysis, or review; only request `mode: \"read-write\"` when edits or state-changing commands are needed and allowed by the session ceiling.\n\
+         - Set `auto_close: true` for one-shot tasks, or call `close_sub_agent` once a retained sub-agent is no longer needed; use `cancel_sub_agent` to abort a stuck or unneeded running turn.",
+        env.depth, env.max_depth
+    ))
+}
+
+pub fn build_initialize_payload(env: &RelayEnv, requested_version: Option<&str>) -> Value {
+    let protocol_version = match requested_version.unwrap_or("2024-11-05") {
+        v @ ("2024-11-05" | "2025-03-26" | "2025-06-18") => v,
+        _ => "2024-11-05",
+    };
+
+    let mut payload = json!({
+        "protocolVersion": protocol_version,
+        "capabilities": {
+            "tools": {
+                "listChanged": false
+            }
+        },
+        "serverInfo": {
+            "name": "hmux",
+            "version": env!("CARGO_PKG_VERSION")
+        }
+    });
+
+    if let Some(instructions) = build_server_instructions(env) {
+        payload["instructions"] = Value::String(instructions);
+    }
+
+    payload
+}
+
 pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
     // Layer 1 defense: if depth >= max_depth, expose zero tools so child has zero context pollution.
     if env.depth_limit_reached() {
@@ -69,7 +113,7 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
         "tools": [
             {
                 "name": "list_agents",
-                "description": "List available sub-agents allowed for delegation in the current session, including mode ceiling, configured ACP session modes, sub-agent default_model / allowed_models policy, and optional account quota status.",
+                "description": "Call first before delegating to inspect allowed sub-agents for this session, including mode ceiling, configured ACP session modes, sub-agent default_model / allowed_models policy, and optional account quota status.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -87,7 +131,7 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
             },
             {
                 "name": "delegate_task",
-                "description": "Synchronously delegate a task to an allowed sub-agent and wait for its turn to complete.",
+                "description": "Synchronously delegate a single task (or follow-up turn via sub_session_id) to an allowed sub-agent and wait for its turn to complete. Sub-agents do not share your conversation history, so write a self-contained prompt. Prefer start_sub_agent + wait_sub_agents when running multiple independent tasks in parallel, and set auto_close=true for one-shot tasks.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -97,7 +141,7 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
                         },
                         "prompt": {
                             "type": "string",
-                            "description": "Prompt/instructions for the sub-agent"
+                            "description": "Self-contained prompt/instructions for the sub-agent (include relevant paths, goals, and constraints)"
                         },
                         "title": {
                             "type": "string",
@@ -106,7 +150,7 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
                         "mode": {
                             "type": "string",
                             "enum": ["read-only", "read-write"],
-                            "description": "Optional permission mode within the session's allowed ceiling"
+                            "description": "Optional permission mode within the session's allowed ceiling (use 'read-only' for analysis/review; 'read-write' only when edits are required)"
                         },
                         "model": {
                             "type": "string",
@@ -127,7 +171,7 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
             },
             {
                 "name": "start_sub_agent",
-                "description": "Non-blocking: start a sub-agent task or follow-up turn in the background and immediately return its sub_session_id for parallel fan-out.",
+                "description": "Non-blocking: start a sub-agent task or follow-up turn in the background and immediately return its sub_session_id for parallel fan-out. Sub-agents do not share your conversation history, so write a self-contained prompt. Synchronize with wait_sub_agents rather than polling get_sub_agent in a loop, and set auto_close=true for one-shot tasks.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -137,7 +181,7 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
                         },
                         "prompt": {
                             "type": "string",
-                            "description": "Prompt/instructions for the sub-agent"
+                            "description": "Self-contained prompt/instructions for the sub-agent (include relevant paths, goals, and constraints)"
                         },
                         "title": {
                             "type": "string",
@@ -146,7 +190,7 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
                         "mode": {
                             "type": "string",
                             "enum": ["read-only", "read-write"],
-                            "description": "Optional permission mode within the session's allowed ceiling"
+                            "description": "Optional permission mode within the session's allowed ceiling (use 'read-only' for analysis/review; 'read-write' only when edits are required)"
                         },
                         "model": {
                             "type": "string",
@@ -167,7 +211,7 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
             },
             {
                 "name": "wait_sub_agents",
-                "description": "Wait until at least one running sub-agent completes or requires user approval, or until timeout_ms elapses.",
+                "description": "Wait until at least one running sub-agent completes or requires user approval, or until timeout_ms elapses. Prefer this over polling get_sub_agent in a loop; if waiting_approval is returned, notify the user or wait again after approval.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -188,7 +232,7 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
             },
             {
                 "name": "get_sub_agent",
-                "description": "Inspect the current status, latest output, and token usage of a sub-agent without blocking.",
+                "description": "Inspect the current status, full final_response, and token usage of a sub-agent without blocking. Use after wait_sub_agents or list_sub_sessions to read full output; avoid calling in a polling loop.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -203,7 +247,7 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
             },
             {
                 "name": "list_sub_sessions",
-                "description": "List all sub-agent sessions spawned by the current session with compact status summaries and truncated response previews (use get_sub_agent to fetch full final_response).",
+                "description": "List all sub-agent sessions spawned by the current session with compact status summaries and truncated response previews (useful for reusing an idle sub_session_id or finding idle sub-agents to close; use get_sub_agent for full final_response).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -212,7 +256,7 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
             },
             {
                 "name": "cancel_sub_agent",
-                "description": "Cancel the currently running turn of a sub-agent and reject any pending approval requests.",
+                "description": "Cancel the currently running turn of a sub-agent and reject any pending approval requests (keeps the sub-session alive for inspection or follow-up until closed).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -227,7 +271,7 @@ pub fn build_tools_list_payload(env: &RelayEnv) -> Value {
             },
             {
                 "name": "close_sub_agent",
-                "description": "Terminate a sub-agent subprocess to free resources while preserving its settled summary (returns a compact status summary).",
+                "description": "Terminate a sub-agent subprocess to free resources while preserving its settled summary (returns a compact status summary). Call when a retained sub-agent is no longer needed for follow-up turns.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -365,28 +409,9 @@ pub async fn run_mcp_relay() -> Result<()> {
                 let requested_version = incoming
                     .params
                     .get("protocolVersion")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("2024-11-05");
-                let protocol_version = match requested_version {
-                    "2024-11-05" | "2025-03-26" | "2025-06-18" => requested_version,
-                    _ => "2024-11-05",
-                };
-                let resp = jsonrpc_ok(
-                    id,
-                    json!({
-                        "protocolVersion": protocol_version,
-                        "capabilities": {
-                            "tools": {
-                                "listChanged": false
-                            }
-                        },
-                        "serverInfo": {
-                            "name": "hmux",
-                            "version": env!("CARGO_PKG_VERSION")
-                        }
-                    }),
-                );
-                write_jsonrpc_line(&stdout_writer, &resp).await?;
+                    .and_then(|v| v.as_str());
+                let payload = build_initialize_payload(&env, requested_version);
+                write_jsonrpc_line(&stdout_writer, &jsonrpc_ok(id, payload)).await?;
             }
             "ping" => {
                 write_jsonrpc_line(&stdout_writer, &jsonrpc_ok(id, json!({}))).await?;
@@ -871,6 +896,42 @@ mod tests {
                 .unwrap()
                 .len(),
             8
+        );
+    }
+
+    #[test]
+    fn initialize_payload_injects_instructions_only_below_depth_limit() {
+        let base = RelayEnv {
+            internal_url: "http://127.0.0.1:4321/internal/mcp".to_string(),
+            session_token: "tok".to_string(),
+            depth: 0,
+            max_depth: 2,
+        };
+
+        let root_init = build_initialize_payload(&base, Some("2025-06-18"));
+        assert_eq!(root_init["protocolVersion"], "2025-06-18");
+        let instructions = root_init["instructions"]
+            .as_str()
+            .expect("instructions should be present when below depth limit");
+        assert!(instructions.contains("delegation depth 0/2"));
+        assert!(instructions.contains("list_agents"));
+        assert!(instructions.contains("start_sub_agent"));
+        assert!(instructions.contains("wait_sub_agents"));
+        assert!(instructions.contains("close_sub_agent"));
+
+        let fallback_init = build_initialize_payload(&base, Some("1999-01-01"));
+        assert_eq!(fallback_init["protocolVersion"], "2024-11-05");
+        assert!(fallback_init["instructions"].is_string());
+
+        let ceiling_env = RelayEnv {
+            depth: 2,
+            max_depth: 2,
+            ..base
+        };
+        let ceiling_init = build_initialize_payload(&ceiling_env, Some("2024-11-05"));
+        assert!(
+            ceiling_init.get("instructions").is_none(),
+            "instructions must be omitted at depth ceiling for zero context pollution"
         );
     }
 }
