@@ -1,3 +1,4 @@
+use crate::git_ops::{TextDiffLineKind, compute_text_diff};
 use crate::protocol::{SessionSnapshot, TabStatus};
 use crate::tui::markdown::{render_markdown, sanitize_terminal_text, truncate_to_width, wrap_plain_text};
 use crate::tui::selection::{HitMap, HitTarget, ScrollTarget, SelectablePane};
@@ -46,18 +47,9 @@ fn spans_width(spans: &[Span<'static>]) -> u16 {
         .sum()
 }
 
-fn diff_line_stats(old: &str, new: &str) -> (usize, usize) {
-    let o: Vec<&str> = if old.is_empty() { Vec::new() } else { old.lines().collect() };
-    let n: Vec<&str> = new.lines().collect();
-    let mut pre = 0;
-    while pre < o.len() && pre < n.len() && o[pre] == n[pre] {
-        pre += 1;
-    }
-    let mut suf = 0;
-    while suf < o.len() - pre && suf < n.len() - pre && o[o.len() - 1 - suf] == n[n.len() - 1 - suf] {
-        suf += 1;
-    }
-    (n.len() - pre - suf, o.len() - pre - suf)
+fn diff_line_stats(old: Option<&str>, new: &str) -> (usize, usize) {
+    let diff = compute_text_diff(old, new, 3);
+    (diff.additions, diff.deletions)
 }
 
 fn current_select_label(session: &SessionSnapshot, target: SessionConfigOptionCategory, fallback: &str) -> Option<String> {
@@ -1068,7 +1060,7 @@ fn render_chat_stream(
                 let mut diff_stats: Option<(usize, usize)> = None;
                 for c in &tool.content {
                     if c.get("type").and_then(|v| v.as_str()) == Some("diff") {
-                        let old_txt = c.get("oldText").and_then(|v| v.as_str()).unwrap_or("");
+                        let old_txt = c.get("oldText").and_then(|v| v.as_str());
                         let new_txt = c.get("newText").and_then(|v| v.as_str()).unwrap_or("");
                         diff_stats = Some(diff_line_stats(old_txt, new_txt));
                         break;
@@ -1124,7 +1116,7 @@ fn render_chat_stream(
                         let ctype = c.get("type").and_then(|v| v.as_str()).unwrap_or("");
                         if ctype == "diff" {
                             let dpath = c.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                            let old_txt = c.get("oldText").and_then(|v| v.as_str()).unwrap_or("");
+                            let old_txt = c.get("oldText").and_then(|v| v.as_str());
                             let new_txt = c.get("newText").and_then(|v| v.as_str()).unwrap_or("");
                             let mode_lbl = if *diff_split {
                                 "切换合并"
@@ -1142,62 +1134,141 @@ fn render_chat_stream(
                             ]));
                             line_hits.push(Some(HitTarget::PaneToggleDiffMode { pane, item_idx: idx }));
 
-                            let old_lines: Vec<&str> =
-                                if old_txt.is_empty() { vec![] } else { old_txt.lines().collect() };
-                            let new_lines: Vec<&str> = new_txt.lines().collect();
+                            let diff = compute_text_diff(old_txt, new_txt, 3);
 
                             if *diff_split && inner_w >= 40 {
                                 let col_w = (inner_w.saturating_sub(6)) / 2;
-                                let max_l = old_lines.len().max(new_lines.len()).min(40);
-                                for i in 0..max_l {
-                                    let l_txt = old_lines.get(i).copied().unwrap_or("");
-                                    let r_txt = new_lines.get(i).copied().unwrap_or("");
-                                    let l_clip = truncate_to_width(l_txt, col_w);
-                                    let r_clip = truncate_to_width(r_txt, col_w);
-                                    let l_pad = " ".repeat(col_w.saturating_sub(UnicodeWidthStr::width(l_clip.as_str())));
-                                    all_lines.push(Line::from(vec![
-                                        Span::styled("  ", Style::default()),
-                                        Span::styled(
-                                            format!("-{l_clip}{l_pad}"),
-                                            if i < old_lines.len() {
-                                                Style::default().fg(th.diff_del_fg).bg(th.diff_del_bg)
-                                            } else {
-                                                Style::default().fg(th.text_muted)
-                                            },
-                                        ),
-                                        Span::styled(" │ ", Style::default().fg(th.divider)),
-                                        Span::styled(
-                                            format!("+{r_clip}"),
-                                            if i < new_lines.len() {
-                                                Style::default().fg(th.diff_add_fg).bg(th.diff_add_bg)
-                                            } else {
-                                                Style::default().fg(th.text_muted)
-                                            },
-                                        ),
-                                    ]));
-                                    line_hits.push(None);
-                                }
-                            } else {
-                                for (i, line) in old_lines.iter().take(25).enumerate() {
-                                    for wl in wrap_plain_text(line, inner_w.saturating_sub(9)) {
-                                        all_lines.push(Line::from(Span::styled(
-                                            format!("  {:>3} - {wl}", i + 1),
-                                            Style::default()
-                                                .fg(th.diff_del_fg)
-                                                .bg(th.diff_del_bg),
-                                        )));
-                                        line_hits.push(None);
+                                let mut emitted = 0usize;
+                                let mut i = 0usize;
+                                while i < diff.lines.len() && emitted < 40 {
+                                    let cur = &diff.lines[i];
+                                    match cur.kind {
+                                        TextDiffLineKind::Hunk => {
+                                            all_lines.push(Line::from(Span::styled(
+                                                truncate_to_width(&format!("  {}", cur.text), inner_w),
+                                                Style::default().fg(th.accent),
+                                            )));
+                                            line_hits.push(None);
+                                            emitted += 1;
+                                            i += 1;
+                                        }
+                                        TextDiffLineKind::Context => {
+                                            let l_clip = truncate_to_width(&cur.text, col_w);
+                                            let r_clip = truncate_to_width(&cur.text, col_w);
+                                            let l_pad = " ".repeat(col_w.saturating_sub(UnicodeWidthStr::width(l_clip.as_str())));
+                                            all_lines.push(Line::from(vec![
+                                                Span::styled("  ", Style::default()),
+                                                Span::styled(
+                                                    format!(" {l_clip}{l_pad}"),
+                                                    Style::default().fg(th.text_muted),
+                                                ),
+                                                Span::styled(" │ ", Style::default().fg(th.divider)),
+                                                Span::styled(
+                                                    format!(" {r_clip}"),
+                                                    Style::default().fg(th.text_muted),
+                                                ),
+                                            ]));
+                                            line_hits.push(None);
+                                            emitted += 1;
+                                            i += 1;
+                                        }
+                                        TextDiffLineKind::Del | TextDiffLineKind::Add => {
+                                            let mut dels = Vec::new();
+                                            let mut adds = Vec::new();
+                                            while i < diff.lines.len() && diff.lines[i].kind == TextDiffLineKind::Del {
+                                                dels.push(diff.lines[i].text.as_str());
+                                                i += 1;
+                                            }
+                                            while i < diff.lines.len() && diff.lines[i].kind == TextDiffLineKind::Add {
+                                                adds.push(diff.lines[i].text.as_str());
+                                                i += 1;
+                                            }
+                                            let pair_len = dels.len().max(adds.len());
+                                            for k in 0..pair_len {
+                                                if emitted >= 40 {
+                                                    break;
+                                                }
+                                                let l_opt = dels.get(k).copied();
+                                                let r_opt = adds.get(k).copied();
+                                                let l_clip = truncate_to_width(l_opt.unwrap_or(""), col_w);
+                                                let r_clip = truncate_to_width(r_opt.unwrap_or(""), col_w);
+                                                let l_pad = " ".repeat(col_w.saturating_sub(UnicodeWidthStr::width(l_clip.as_str())));
+                                                all_lines.push(Line::from(vec![
+                                                    Span::styled("  ", Style::default()),
+                                                    Span::styled(
+                                                        format!(
+                                                            "{}{l_clip}{l_pad}",
+                                                            if l_opt.is_some() { "-" } else { " " }
+                                                        ),
+                                                        if l_opt.is_some() {
+                                                            Style::default().fg(th.diff_del_fg).bg(th.diff_del_bg)
+                                                        } else {
+                                                            Style::default().fg(th.text_muted)
+                                                        },
+                                                    ),
+                                                    Span::styled(" │ ", Style::default().fg(th.divider)),
+                                                    Span::styled(
+                                                        format!(
+                                                            "{}{r_clip}",
+                                                            if r_opt.is_some() { "+" } else { " " }
+                                                        ),
+                                                        if r_opt.is_some() {
+                                                            Style::default().fg(th.diff_add_fg).bg(th.diff_add_bg)
+                                                        } else {
+                                                            Style::default().fg(th.text_muted)
+                                                        },
+                                                    ),
+                                                ]));
+                                                line_hits.push(None);
+                                                emitted += 1;
+                                            }
+                                        }
                                     }
                                 }
-                                for (i, line) in new_lines.iter().take(25).enumerate() {
-                                    for wl in wrap_plain_text(line, inner_w.saturating_sub(9)) {
-                                        all_lines.push(Line::from(Span::styled(
-                                            format!("  {:>3} + {wl}", i + 1),
-                                            Style::default()
-                                                .fg(th.diff_add_fg)
-                                                .bg(th.diff_add_bg),
-                                        )));
-                                        line_hits.push(None);
+                            } else {
+                                for dl in diff.lines.iter().take(50) {
+                                    match dl.kind {
+                                        TextDiffLineKind::Hunk => {
+                                            all_lines.push(Line::from(Span::styled(
+                                                truncate_to_width(&format!("  {}", dl.text), inner_w),
+                                                Style::default().fg(th.accent),
+                                            )));
+                                            line_hits.push(None);
+                                        }
+                                        TextDiffLineKind::Context => {
+                                            let ln = dl.new_line.or(dl.old_line).unwrap_or(0);
+                                            for wl in wrap_plain_text(&dl.text, inner_w.saturating_sub(9)) {
+                                                all_lines.push(Line::from(Span::styled(
+                                                    format!("  {ln:>3}   {wl}"),
+                                                    Style::default().fg(th.text_muted),
+                                                )));
+                                                line_hits.push(None);
+                                            }
+                                        }
+                                        TextDiffLineKind::Del => {
+                                            let ln = dl.old_line.unwrap_or(0);
+                                            for wl in wrap_plain_text(&dl.text, inner_w.saturating_sub(9)) {
+                                                all_lines.push(Line::from(Span::styled(
+                                                    format!("  {ln:>3} - {wl}"),
+                                                    Style::default()
+                                                        .fg(th.diff_del_fg)
+                                                        .bg(th.diff_del_bg),
+                                                )));
+                                                line_hits.push(None);
+                                            }
+                                        }
+                                        TextDiffLineKind::Add => {
+                                            let ln = dl.new_line.unwrap_or(0);
+                                            for wl in wrap_plain_text(&dl.text, inner_w.saturating_sub(9)) {
+                                                all_lines.push(Line::from(Span::styled(
+                                                    format!("  {ln:>3} + {wl}"),
+                                                    Style::default()
+                                                        .fg(th.diff_add_fg)
+                                                        .bg(th.diff_add_bg),
+                                                )));
+                                                line_hits.push(None);
+                                            }
+                                        }
                                     }
                                 }
                             }

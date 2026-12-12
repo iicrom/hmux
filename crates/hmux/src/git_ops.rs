@@ -735,22 +735,43 @@ pub fn synthesize_added_file_diff(path: &str, text: &str) -> (String, usize) {
     (out, count)
 }
 
-/// Compute a real line-level unified diff between `old_text` and `new_text` (used for ACP fallback diffs).
-pub fn build_unified_diff_from_texts(
-    path: &str,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextDiffLineKind {
+    Hunk,
+    Context,
+    Add,
+    Del,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextDiffLine {
+    pub kind: TextDiffLineKind,
+    pub old_line: Option<usize>,
+    pub new_line: Option<usize>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputedTextDiff {
+    pub lines: Vec<TextDiffLine>,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+const MAX_MYERS_D: usize = 2000;
+
+/// Compute a real line-level diff with unified hunk grouping between `old_text`
+/// and `new_text` using common prefix/suffix trimming + Myers O(ND) diff.
+pub fn compute_text_diff(
     old_text: Option<&str>,
     new_text: &str,
-) -> (String, usize, usize) {
-    let Some(old) = old_text else {
-        let (diff, adds) = synthesize_added_file_diff(path, new_text);
-        return (diff, adds, 0);
-    };
-    let old_norm = old.replace("\r\n", "\n");
+    context_lines: usize,
+) -> ComputedTextDiff {
+    let old_norm = old_text.map(|s| s.replace("\r\n", "\n"));
     let new_norm = new_text.replace("\r\n", "\n");
-    let old_lines: Vec<&str> = if old_norm.is_empty() {
-        Vec::new()
-    } else {
-        old_norm.lines().collect()
+    let old_lines: Vec<&str> = match old_norm.as_deref() {
+        Some(s) if !s.is_empty() => s.lines().collect(),
+        _ => Vec::new(),
     };
     let new_lines: Vec<&str> = if new_norm.is_empty() {
         Vec::new()
@@ -758,48 +779,126 @@ pub fn build_unified_diff_from_texts(
         new_norm.lines().collect()
     };
 
-    // Guard LCS matrix size for very large inputs (fallback to simple replace hunk).
-    let max_cells = 600_000usize;
-    let ops: Vec<(char, &str)> = if old_lines.len().saturating_mul(new_lines.len()) <= max_cells {
-        lcs_diff_lines(&old_lines, &new_lines)
-    } else {
-        let mut v = Vec::with_capacity(old_lines.len() + new_lines.len());
-        for l in &old_lines {
-            v.push(('-', *l));
+    if old_lines.is_empty() && new_lines.is_empty() {
+        return ComputedTextDiff {
+            lines: Vec::new(),
+            additions: 0,
+            deletions: 0,
+        };
+    }
+
+    if old_lines.is_empty() {
+        let mut lines = Vec::with_capacity(new_lines.len() + 1);
+        lines.push(TextDiffLine {
+            kind: TextDiffLineKind::Hunk,
+            old_line: None,
+            new_line: None,
+            text: format!("@@ -0,0 +1,{} @@", new_lines.len()),
+        });
+        for (idx, line) in new_lines.iter().enumerate() {
+            lines.push(TextDiffLine {
+                kind: TextDiffLineKind::Add,
+                old_line: None,
+                new_line: Some(idx + 1),
+                text: (*line).to_string(),
+            });
         }
-        for l in &new_lines {
-            v.push(('+', *l));
+        return ComputedTextDiff {
+            lines,
+            additions: new_lines.len(),
+            deletions: 0,
+        };
+    }
+
+    if new_lines.is_empty() {
+        let mut lines = Vec::with_capacity(old_lines.len() + 1);
+        lines.push(TextDiffLine {
+            kind: TextDiffLineKind::Hunk,
+            old_line: None,
+            new_line: None,
+            text: format!("@@ -1,{} +0,0 @@", old_lines.len()),
+        });
+        for (idx, line) in old_lines.iter().enumerate() {
+            lines.push(TextDiffLine {
+                kind: TextDiffLineKind::Del,
+                old_line: Some(idx + 1),
+                new_line: None,
+                text: (*line).to_string(),
+            });
         }
-        v
-    };
+        return ComputedTextDiff {
+            lines,
+            additions: 0,
+            deletions: old_lines.len(),
+        };
+    }
+
+    let min_len = old_lines.len().min(new_lines.len());
+    let mut prefix = 0usize;
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < old_lines.len() - prefix
+        && suffix < new_lines.len() - prefix
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    if prefix + suffix == old_lines.len() && prefix + suffix == new_lines.len() {
+        return ComputedTextDiff {
+            lines: Vec::new(),
+            additions: 0,
+            deletions: 0,
+        };
+    }
+
+    let mid_old = &old_lines[prefix..old_lines.len() - suffix];
+    let mid_new = &new_lines[prefix..new_lines.len() - suffix];
+    let mid_ops = myers_diff_lines(mid_old, mid_new);
+
+    let pre_keep = prefix.min(context_lines);
+    let suf_keep = suffix.min(context_lines);
+    let mut ops: Vec<(char, &str)> = Vec::with_capacity(pre_keep + mid_ops.len() + suf_keep);
+    for line in &old_lines[prefix - pre_keep..prefix] {
+        ops.push((' ', *line));
+    }
+    ops.extend(mid_ops);
+    let suf_start = old_lines.len() - suffix;
+    for line in &old_lines[suf_start..suf_start + suf_keep] {
+        ops.push((' ', *line));
+    }
 
     let mut additions = 0usize;
     let mut deletions = 0usize;
-    for (tag, _) in &ops {
-        if *tag == '+' {
-            additions += 1;
-        } else if *tag == '-' {
-            deletions += 1;
-        }
-    }
-
-    if additions == 0 && deletions == 0 {
-        return (String::new(), 0, 0);
-    }
-
-    // Group ops into unified hunks with 3 lines of context.
-    const CONTEXT: usize = 3;
     let mut changed_indices = Vec::new();
     for (idx, (tag, _)) in ops.iter().enumerate() {
-        if *tag != ' ' {
-            changed_indices.push(idx);
+        match *tag {
+            '+' => {
+                additions += 1;
+                changed_indices.push(idx);
+            }
+            '-' => {
+                deletions += 1;
+                changed_indices.push(idx);
+            }
+            _ => {}
         }
+    }
+
+    if changed_indices.is_empty() {
+        return ComputedTextDiff {
+            lines: Vec::new(),
+            additions: 0,
+            deletions: 0,
+        };
     }
 
     let mut hunks: Vec<(usize, usize)> = Vec::new();
     for idx in changed_indices {
-        let start = idx.saturating_sub(CONTEXT);
-        let end = (idx + CONTEXT + 1).min(ops.len());
+        let start = idx.saturating_sub(context_lines);
+        let end = (idx + context_lines + 1).min(ops.len());
         if let Some(last) = hunks.last_mut()
             && start <= last.1
         {
@@ -809,11 +908,11 @@ pub fn build_unified_diff_from_texts(
         hunks.push((start, end));
     }
 
-    // Precompute 1-based old/new line coordinates at each op index.
+    let base_line = prefix - pre_keep + 1;
     let mut old_pos = Vec::with_capacity(ops.len() + 1);
     let mut new_pos = Vec::with_capacity(ops.len() + 1);
-    let mut o_line = 1usize;
-    let mut n_line = 1usize;
+    let mut o_line = base_line;
+    let mut n_line = base_line;
     for (tag, _) in &ops {
         old_pos.push(o_line);
         new_pos.push(n_line);
@@ -830,67 +929,217 @@ pub fn build_unified_diff_from_texts(
     old_pos.push(o_line);
     new_pos.push(n_line);
 
-    let mut out = String::new();
-    out.push_str(&format!("diff --git a/{path} b/{path}\n"));
-    out.push_str(&format!("--- a/{path}\n"));
-    out.push_str(&format!("+++ b/{path}\n"));
-
+    let mut lines = Vec::new();
     for (start, end) in hunks {
         let o_start = old_pos[start];
         let n_start = new_pos[start];
         let o_count = old_pos[end].saturating_sub(o_start);
         let n_count = new_pos[end].saturating_sub(n_start);
-        out.push_str(&format!(
-            "@@ -{o_start},{o_count} +{n_start},{n_count} @@\n"
-        ));
+        lines.push(TextDiffLine {
+            kind: TextDiffLineKind::Hunk,
+            old_line: None,
+            new_line: None,
+            text: format!("@@ -{o_start},{o_count} +{n_start},{n_count} @@"),
+        });
+
+        let mut cur_old = o_start;
+        let mut cur_new = n_start;
         for (tag, line) in &ops[start..end] {
-            out.push(*tag);
-            out.push_str(line);
-            out.push('\n');
+            match *tag {
+                ' ' => {
+                    lines.push(TextDiffLine {
+                        kind: TextDiffLineKind::Context,
+                        old_line: Some(cur_old),
+                        new_line: Some(cur_new),
+                        text: (*line).to_string(),
+                    });
+                    cur_old += 1;
+                    cur_new += 1;
+                }
+                '-' => {
+                    lines.push(TextDiffLine {
+                        kind: TextDiffLineKind::Del,
+                        old_line: Some(cur_old),
+                        new_line: None,
+                        text: (*line).to_string(),
+                    });
+                    cur_old += 1;
+                }
+                '+' => {
+                    lines.push(TextDiffLine {
+                        kind: TextDiffLineKind::Add,
+                        old_line: None,
+                        new_line: Some(cur_new),
+                        text: (*line).to_string(),
+                    });
+                    cur_new += 1;
+                }
+                _ => {}
+            }
         }
     }
 
-    (out, additions, deletions)
+    ComputedTextDiff {
+        lines,
+        additions,
+        deletions,
+    }
 }
 
-fn lcs_diff_lines<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<(char, &'a str)> {
-    let m = old.len();
-    let n = new.len();
-    let mut dp = vec![0u32; (m + 1) * (n + 1)];
-    let stride = n + 1;
-    for i in (0..m).rev() {
-        for j in (0..n).rev() {
-            dp[i * stride + j] = if old[i] == new[j] {
-                dp[(i + 1) * stride + (j + 1)] + 1
+/// Compute a real line-level unified diff between `old_text` and `new_text` (used for ACP fallback diffs).
+pub fn build_unified_diff_from_texts(
+    path: &str,
+    old_text: Option<&str>,
+    new_text: &str,
+) -> (String, usize, usize) {
+    let Some(old) = old_text else {
+        let (diff, adds) = synthesize_added_file_diff(path, new_text);
+        return (diff, adds, 0);
+    };
+
+    let diff = compute_text_diff(Some(old), new_text, 3);
+    if diff.additions == 0 && diff.deletions == 0 {
+        return (String::new(), 0, 0);
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!("diff --git a/{path} b/{path}\n"));
+    out.push_str(&format!("--- a/{path}\n"));
+    out.push_str(&format!("+++ b/{path}\n"));
+
+    for line in &diff.lines {
+        match line.kind {
+            TextDiffLineKind::Hunk => {
+                out.push_str(&line.text);
+                out.push('\n');
+            }
+            TextDiffLineKind::Context => {
+                out.push(' ');
+                out.push_str(&line.text);
+                out.push('\n');
+            }
+            TextDiffLineKind::Del => {
+                out.push('-');
+                out.push_str(&line.text);
+                out.push('\n');
+            }
+            TextDiffLineKind::Add => {
+                out.push('+');
+                out.push_str(&line.text);
+                out.push('\n');
+            }
+        }
+    }
+
+    (out, diff.additions, diff.deletions)
+}
+
+fn myers_diff_lines<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<(char, &'a str)> {
+    let n = old.len();
+    let m = new.len();
+    if n == 0 && m == 0 {
+        return Vec::new();
+    }
+    if n == 0 {
+        return new.iter().map(|l| ('+', *l)).collect();
+    }
+    if m == 0 {
+        return old.iter().map(|l| ('-', *l)).collect();
+    }
+
+    let max_d = (n + m).min(MAX_MYERS_D);
+    let offset = max_d as isize;
+    let mut v = vec![0usize; 2 * max_d + 1];
+    let mut trace: Vec<Vec<usize>> = Vec::new();
+    let mut found_d: Option<usize> = None;
+
+    'outer: for d in 0..=max_d {
+        let d_isize = d as isize;
+        let mut k = -d_isize;
+        while k <= d_isize {
+            let idx = (offset + k) as usize;
+            let mut x = if k == -d_isize
+                || (k != d_isize && v[(offset + k - 1) as usize] < v[(offset + k + 1) as usize])
+            {
+                v[(offset + k + 1) as usize]
             } else {
-                dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+                v[(offset + k - 1) as usize] + 1
             };
+            let mut y = (x as isize - k) as usize;
+            while x < n && y < m && old[x] == new[y] {
+                x += 1;
+                y += 1;
+            }
+            v[idx] = x;
+            if x == n && y == m {
+                found_d = Some(d);
+                break 'outer;
+            }
+            k += 2;
         }
+        let mut snap = vec![0usize; 2 * d + 1];
+        let mut k = -d_isize;
+        while k <= d_isize {
+            snap[(k + d_isize) as usize] = v[(offset + k) as usize];
+            k += 2;
+        }
+        trace.push(snap);
     }
-    let mut ops = Vec::with_capacity(m + n);
-    let mut i = 0;
-    let mut j = 0;
-    while i < m && j < n {
-        if old[i] == new[j] {
-            ops.push((' ', old[i]));
-            i += 1;
-            j += 1;
-        } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
-            ops.push(('-', old[i]));
-            i += 1;
+
+    let Some(end_d) = found_d else {
+        let mut fallback = Vec::with_capacity(n + m);
+        for l in old {
+            fallback.push(('-', *l));
+        }
+        for l in new {
+            fallback.push(('+', *l));
+        }
+        return fallback;
+    };
+
+    let mut ops = Vec::with_capacity(n + m);
+    let mut x = n;
+    let mut y = m;
+
+    for d in (1..=end_d).rev() {
+        let prev = &trace[d - 1];
+        let prev_offset = (d - 1) as isize;
+        let d_isize = d as isize;
+        let k = x as isize - y as isize;
+
+        let prev_k = if k == -d_isize
+            || (k != d_isize
+                && prev[(k - 1 + prev_offset) as usize] < prev[(k + 1 + prev_offset) as usize])
+        {
+            k + 1
         } else {
-            ops.push(('+', new[j]));
-            j += 1;
+            k - 1
+        };
+        let prev_x = prev[(prev_k + prev_offset) as usize];
+        let prev_y = (prev_x as isize - prev_k) as usize;
+
+        while x > prev_x && y > prev_y {
+            ops.push((' ', old[x - 1]));
+            x -= 1;
+            y -= 1;
+        }
+
+        if x == prev_x {
+            ops.push(('+', new[y - 1]));
+            y -= 1;
+        } else {
+            ops.push(('-', old[x - 1]));
+            x -= 1;
         }
     }
-    while i < m {
-        ops.push(('-', old[i]));
-        i += 1;
+
+    while x > 0 && y > 0 {
+        ops.push((' ', old[x - 1]));
+        x -= 1;
+        y -= 1;
     }
-    while j < n {
-        ops.push(('+', new[j]));
-        j += 1;
-    }
+
+    ops.reverse();
     ops
 }
 
@@ -1424,5 +1673,24 @@ mod tests {
         assert!(diff.contains("-b\n"));
         assert!(diff.contains("+B\n"));
         assert!(diff.contains("+d\n"));
+    }
+
+    #[test]
+    fn unified_diff_from_large_file_with_distant_edits_does_not_mark_whole_file() {
+        let old_lines: Vec<String> = (1..=1500).map(|i| format!("line_{i}")).collect();
+        let mut new_lines = old_lines.clone();
+        new_lines[19] = "line_20_edited".to_string();
+        new_lines[1449] = "line_1450_edited".to_string();
+
+        let old_text = format!("{}\n", old_lines.join("\n"));
+        let new_text = format!("{}\n", new_lines.join("\n"));
+        let (diff, adds, dels) =
+            build_unified_diff_from_texts("src/big.rs", Some(&old_text), &new_text);
+        assert_eq!(adds, 2);
+        assert_eq!(dels, 2);
+        assert!(diff.contains("@@ -17,7 +17,7 @@"));
+        assert!(diff.contains("@@ -1447,7 +1447,7 @@"));
+        assert!(diff.contains("-line_20\n+line_20_edited\n"));
+        assert!(diff.contains("-line_1450\n+line_1450_edited\n"));
     }
 }

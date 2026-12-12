@@ -7,6 +7,7 @@ import {
   getBasename,
   parseFileLinkHref,
 } from "../utils/fileLinks";
+import { buildSplitDiffRows, computeLineDiff } from "../utils/unifiedDiff";
 import {
   IconCheck,
   IconChevronDown,
@@ -47,6 +48,8 @@ function CopyButton({ text, label = "复制" }: { text: string; label?: string }
   );
 }
 
+const DIFF_LINE_PREVIEW_LIMIT = 300;
+
 function DiffBlock({
   path,
   oldText,
@@ -59,8 +62,28 @@ function DiffBlock({
   onPreviewFile?: () => void;
 }) {
   const [viewMode, setViewMode] = useState<"unified" | "split">("unified");
-  const oldLines = useMemo(() => (oldText ? oldText.split("\n") : []), [oldText]);
-  const newLines = useMemo(() => newText.split("\n"), [newText]);
+  const [showAllLines, setShowAllLines] = useState(false);
+
+  const diff = useMemo(() => computeLineDiff(oldText, newText, 3), [oldText, newText]);
+  const splitRows = useMemo(
+    () => (viewMode === "split" ? buildSplitDiffRows(diff.lines) : []),
+    [viewMode, diff.lines]
+  );
+
+  const totalUnifiedCount = diff.lines.length;
+  const totalSplitCount = splitRows.length;
+  const displayedUnifiedLines =
+    showAllLines || totalUnifiedCount <= DIFF_LINE_PREVIEW_LIMIT
+      ? diff.lines
+      : diff.lines.slice(0, DIFF_LINE_PREVIEW_LIMIT);
+  const displayedSplitRows =
+    showAllLines || totalSplitCount <= DIFF_LINE_PREVIEW_LIMIT
+      ? splitRows
+      : splitRows.slice(0, DIFF_LINE_PREVIEW_LIMIT);
+  const hiddenCount =
+    viewMode === "unified"
+      ? Math.max(0, totalUnifiedCount - displayedUnifiedLines.length)
+      : Math.max(0, totalSplitCount - displayedSplitRows.length);
 
   return (
     <div className="@container mt-2 overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-panel)] text-xs font-mono">
@@ -81,12 +104,14 @@ function DiffBlock({
           ) : (
             <span className="truncate font-semibold text-[var(--text-primary)]">{path}</span>
           )}
-          <span className="rounded bg-emerald-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
-            +{newLines.length}
-          </span>
-          {oldLines.length > 0 && (
+          {(diff.additions > 0 || diff.deletions === 0) && (
+            <span className="rounded bg-emerald-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+              +{diff.additions}
+            </span>
+          )}
+          {diff.deletions > 0 && (
             <span className="rounded bg-rose-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-rose-600 dark:text-rose-400">
-              -{oldLines.length}
+              -{diff.deletions}
             </span>
           )}
         </div>
@@ -131,67 +156,127 @@ function DiffBlock({
         </div>
       </div>
 
-      {viewMode === "unified" ? (
-        <div className="max-h-72 overflow-auto py-1.5 text-[11px] leading-5">
-          {oldLines.map((line, i) => (
-            <div
-              key={`old-${i}`}
-              className="flex bg-[var(--diff-del-bg)] px-2 text-[var(--diff-del-text)]"
-            >
-              <span className="w-8 shrink-0 select-none text-right pr-2 opacity-50">
-                {i + 1}
-              </span>
-              <span className="w-4 shrink-0 select-none">-</span>
-              <span className="whitespace-pre-wrap break-all">{line}</span>
+      {diff.lines.length === 0 ? (
+        <div className="px-3 py-3 text-center font-sans text-[11px] text-[var(--text-muted)]">
+          {diff.hasLineEndingOnlyChange ? "(仅换行符格式变化)" : "(无文本差异)"}
+        </div>
+      ) : viewMode === "unified" ? (
+        <div className="max-h-72 overflow-auto py-1 text-[11px] leading-5">
+          {displayedUnifiedLines.map((line, i) => {
+            if (line.kind === "hunk") {
+              return (
+                <div
+                  key={`hunk-${i}`}
+                  className="border-y border-[var(--border-subtle)] bg-indigo-500/10 px-2.5 py-0.5 text-[10.5px] font-medium text-indigo-500 dark:text-indigo-300"
+                >
+                  {line.text}
+                </div>
+              );
+            }
+            const rowClass =
+              line.kind === "add"
+                ? "bg-[var(--diff-add-bg)] text-[var(--diff-add-text)]"
+                : line.kind === "del"
+                  ? "bg-[var(--diff-del-bg)] text-[var(--diff-del-text)]"
+                  : "text-[var(--text-secondary)]";
+            const sign = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
+            return (
+              <div key={`line-${i}`} className={`flex px-2 ${rowClass}`}>
+                <span className="w-8 shrink-0 select-none pr-1.5 text-right opacity-50">
+                  {line.oldLine ?? ""}
+                </span>
+                <span className="w-8 shrink-0 select-none pr-2 text-right opacity-50">
+                  {line.newLine ?? ""}
+                </span>
+                <span className="w-4 shrink-0 select-none">{sign}</span>
+                <span className="whitespace-pre-wrap break-all">{line.text || "\u00A0"}</span>
+              </div>
+            );
+          })}
+          {hiddenCount > 0 && (
+            <div className="border-t border-[var(--border-subtle)] px-3 py-1.5 text-center font-sans">
+              <button
+                type="button"
+                onClick={() => setShowAllLines(true)}
+                className="rounded px-2 py-0.5 text-[10.5px] font-medium text-indigo-500 transition-colors hover:bg-indigo-500/10"
+              >
+                展开剩余 {hiddenCount} 行差异
+              </button>
             </div>
-          ))}
-          {newLines.map((line, i) => (
-            <div
-              key={`new-${i}`}
-              className="flex bg-[var(--diff-add-bg)] px-2 text-[var(--diff-add-text)]"
-            >
-              <span className="w-8 shrink-0 select-none text-right pr-2 opacity-50">
-                {i + 1}
-              </span>
-              <span className="w-4 shrink-0 select-none">+</span>
-              <span className="whitespace-pre-wrap break-all">{line}</span>
-            </div>
-          ))}
+          )}
         </div>
       ) : (
-        <div className="grid max-h-72 grid-cols-1 divide-y divide-[var(--border-subtle)] overflow-auto text-[11px] leading-5 @[42rem]:grid-cols-2 @[42rem]:divide-x @[42rem]:divide-y-0">
-          <div className="overflow-x-auto py-1.5">
-            {oldLines.length === 0 ? (
-              <div className="px-3 py-4 text-center font-sans text-[var(--text-muted)]">
-                (新文件 / 无旧内容)
-              </div>
-            ) : (
-              oldLines.map((line, i) => (
+        <div className="max-h-72 overflow-auto py-1 text-[11px] leading-5">
+          {displayedSplitRows.map((row, i) => {
+            if (row.type === "hunk") {
+              return (
                 <div
-                  key={`split-old-${i}`}
-                  className="flex bg-[var(--diff-del-bg)] px-2 text-[var(--diff-del-text)]"
+                  key={`shunk-${i}`}
+                  className="border-y border-[var(--border-subtle)] bg-indigo-500/10 px-2.5 py-0.5 text-[10.5px] font-medium text-indigo-500 dark:text-indigo-300"
                 >
-                  <span className="w-7 shrink-0 select-none pr-2 text-right opacity-50">
-                    {i + 1}
-                  </span>
-                  <span className="whitespace-pre-wrap break-all">{line}</span>
+                  {row.hunkHeader}
                 </div>
-              ))
-            )}
-          </div>
-          <div className="overflow-x-auto py-1.5">
-            {newLines.map((line, i) => (
+              );
+            }
+            const left = row.left!;
+            const right = row.right!;
+            return (
               <div
-                key={`split-new-${i}`}
-                className="flex bg-[var(--diff-add-bg)] px-2 text-[var(--diff-add-text)]"
+                key={`srow-${i}`}
+                className="grid grid-cols-1 divide-y divide-[var(--border-subtle)] @[42rem]:grid-cols-2 @[42rem]:divide-x @[42rem]:divide-y-0"
               >
-                <span className="w-7 shrink-0 select-none pr-2 text-right opacity-50">
-                  {i + 1}
-                </span>
-                <span className="whitespace-pre-wrap break-all">{line}</span>
+                <div
+                  className={`flex min-w-0 px-2 ${
+                    left.kind === "del"
+                      ? "bg-[var(--diff-del-bg)] text-[var(--diff-del-text)]"
+                      : left.kind === "empty"
+                        ? "bg-[var(--bg-surface)]/40 text-transparent"
+                        : "text-[var(--text-secondary)]"
+                  }`}
+                >
+                  <span className="w-8 shrink-0 select-none pr-1.5 text-right opacity-50">
+                    {left.lineNumber ?? ""}
+                  </span>
+                  <span className="w-3.5 shrink-0 select-none">
+                    {left.kind === "del" ? "-" : " "}
+                  </span>
+                  <span className="min-w-0 flex-1 whitespace-pre-wrap break-all">
+                    {left.text || "\u00A0"}
+                  </span>
+                </div>
+                <div
+                  className={`flex min-w-0 px-2 ${
+                    right.kind === "add"
+                      ? "bg-[var(--diff-add-bg)] text-[var(--diff-add-text)]"
+                      : right.kind === "empty"
+                        ? "bg-[var(--bg-surface)]/40 text-transparent"
+                        : "text-[var(--text-secondary)]"
+                  }`}
+                >
+                  <span className="w-8 shrink-0 select-none pr-1.5 text-right opacity-50">
+                    {right.lineNumber ?? ""}
+                  </span>
+                  <span className="w-3.5 shrink-0 select-none">
+                    {right.kind === "add" ? "+" : " "}
+                  </span>
+                  <span className="min-w-0 flex-1 whitespace-pre-wrap break-all">
+                    {right.text || "\u00A0"}
+                  </span>
+                </div>
               </div>
-            ))}
-          </div>
+            );
+          })}
+          {hiddenCount > 0 && (
+            <div className="border-t border-[var(--border-subtle)] px-3 py-1.5 text-center font-sans">
+              <button
+                type="button"
+                onClick={() => setShowAllLines(true)}
+                className="rounded px-2 py-0.5 text-[10.5px] font-medium text-indigo-500 transition-colors hover:bg-indigo-500/10"
+              >
+                展开剩余 {hiddenCount} 行对比
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>
